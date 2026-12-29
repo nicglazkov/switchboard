@@ -29,6 +29,8 @@ const TWICE_CHAT: &str =
     "The message may already have arrived. Check the chat first. Sending again could duplicate it.";
 
 pub struct Waiting {
+    home: String,
+    parked: std::collections::HashMap<String, (Vec<Edit>, Option<ScheduleForm>)>,
     sent_work: Vec<later::Dispatch>,
     sent_epoch: u64,
     sent_loading: bool,
@@ -146,8 +148,21 @@ fn press(
     cx: &Context<Waiting>,
     f: impl Fn(&mut Waiting, &ClickEvent, &mut Window, &mut Context<Waiting>) + 'static,
 ) -> impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static {
-    cx.listener(move |this, ev: &ClickEvent, window, cx| {
+    on_visit(cx, move |this, ev, window, cx| {
         if !this.quiet.dead(Some(ev)) {
+            f(this, ev, window, cx)
+        }
+    })
+}
+
+fn on_visit(
+    cx: &Context<Waiting>,
+    f: impl Fn(&mut Waiting, &ClickEvent, &mut Window, &mut Context<Waiting>) + 'static,
+) -> impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static {
+    // follow_home can run before the old row's click is delivered.
+    let visit = crate::state::app(cx).read(cx).prefs_epoch;
+    cx.listener(move |this, ev: &ClickEvent, window, cx| {
+        if this.current_visit(visit, cx) {
             f(this, ev, window, cx)
         }
     })
@@ -197,10 +212,13 @@ fn waiting_detail(it: &Item, snap: &sb_core::Snapshot, now: f64) -> String {
 impl Waiting {
     pub fn new(app: Entity<AppState>, cx: &mut Context<Self>) -> Waiting {
         let sub = cx.observe(&app, |this, _, cx| {
+            this.follow_home(cx);
             this.saved(cx);
             cx.notify()
         });
         Waiting {
+            home: app.read(cx).chat_home(),
+            parked: Default::default(),
             sent_work: Vec::new(),
             sent_epoch: 0,
             sent_loading: false,
@@ -219,6 +237,40 @@ impl Waiting {
             quiet: Default::default(),
             scroll: ScrollHandle::new(),
             _sub: sub,
+        }
+    }
+
+    fn current_visit(&self, visit: u64, cx: &gpui::App) -> bool {
+        let app = self.app.read(cx);
+        visit == app.prefs_epoch && self.home == app.settings.chat_scope
+    }
+
+    fn follow_home(&mut self, cx: &mut Context<Self>) {
+        let home = self.app.read(cx).chat_home();
+        if self.home == home {
+            return;
+        }
+        let old = std::mem::replace(&mut self.home, home);
+        if self.creating.is_some() || !self.edits.is_empty() {
+            for edit in &mut self.edits {
+                edit.sent = None;
+            }
+            if let Some(form) = &mut self.creating {
+                form.sent = None;
+            }
+            self.parked.insert(old, (std::mem::take(&mut self.edits), self.creating.take()));
+        }
+        (self.edits, self.creating) = self.parked.remove(&self.home).unwrap_or_default();
+        self.asks = None;
+        self.schedule_epoch += 1;
+        self.sent_epoch += 1;
+        self.sent_work.clear();
+        self.sent_notice = None;
+        self.sent_loading = false;
+        self.stopping.clear();
+        self.hist_open.clear();
+        if self.open {
+            self.read_sent(cx);
         }
     }
 
@@ -253,11 +305,12 @@ impl Waiting {
         self.sent_epoch += 1;
         self.sent_loading = true;
         let epoch = self.sent_epoch;
-        let core = self.app.read(cx).core.clone();
+        let visit = self.app.read(cx).prefs_epoch;
+        let core = self.app.read(cx).page_core.clone();
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { core.sent_work() }).await;
             let _ = this.update(cx, |v, cx| {
-                if !v.open || epoch != v.sent_epoch {
+                if visit != v.app.read(cx).prefs_epoch || !v.open || epoch != v.sent_epoch {
                     return;
                 }
                 v.sent_loading = false;
@@ -278,12 +331,16 @@ impl Waiting {
             return;
         }
         self.sent_epoch += 1;
-        let core = self.app.read(cx).core.clone();
+        let visit = self.app.read(cx).prefs_epoch;
+        let core = self.app.read(cx).page_core.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let key = id.clone();
             let result = cx.background_executor().spawn(async move { core.stop_sent_work(&key) }).await;
             let _ = this.update(cx, |v, cx| {
+                if visit != v.app.read(cx).prefs_epoch {
+                    return;
+                }
                 v.stopping.remove(&id);
                 v.sent_notice = Some(match result {
                     Ok(reply) => {
@@ -355,7 +412,8 @@ impl Waiting {
             return self.open_edit_schedule_loaded(sc.clone(), window, cx);
         }
         let id = sc.id.clone();
-        let core = self.app.read(cx).core.clone();
+        let visit = self.app.read(cx).prefs_epoch;
+        let core = self.app.read(cx).page_core.clone();
         let got = cx.background_executor().spawn({
             let id = id.clone();
             async move { core.schedule_item(&id) }
@@ -363,7 +421,7 @@ impl Waiting {
         cx.spawn_in(window, async move |this, cx| {
             let got = got.await;
             let _ = this.update_in(cx, |this, window, cx| match got {
-                _ if epoch != this.schedule_epoch => {}
+                _ if visit != this.app.read(cx).prefs_epoch || epoch != this.schedule_epoch => {}
                 Ok(full) => this.open_edit_schedule_loaded(full, window, cx),
                 Err(e) => {
                     this.app.update(cx, |s, cx| s.toast("Couldn't open the schedule.", Some(e.to_string()), true, cx))
@@ -506,6 +564,9 @@ impl Waiting {
     }
 
     fn save_schedule(&mut self, cx: &mut Context<Self>) {
+        if self.home != self.app.read(cx).settings.chat_scope {
+            return;
+        }
         let Some(f) = &mut self.creating else { return };
         let prompt = f.prompt.read(cx).value().trim().to_string();
         if prompt.is_empty() {
@@ -743,7 +804,7 @@ impl Waiting {
                     .aria_label(lbl.clone())
                     .child(ui::machine_icon(&id_m, 14., if on { t.on_accent } else { t.dim }))
                     .child(lbl)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    .on_click(on_visit(cx, move |this, _: &ClickEvent, window, cx| {
                         if let Some(c) = &mut this.creating {
                             c.machine = pick.clone();
                             c.account = None;
@@ -765,7 +826,7 @@ impl Waiting {
                         .role(Role::Button)
                         .aria_label(agent_label(ag))
                         .child(agent_label(ag))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        .on_click(on_visit(cx, move |this, _: &ClickEvent, window, cx| {
                             if let Some(c) = &mut this.creating {
                                 c.agent = pick.clone();
                                 if c.agent != "claude"
@@ -795,7 +856,7 @@ impl Waiting {
                                 .role(Role::Button)
                                 .aria_label("Default account")
                                 .child("Default account")
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                .on_click(on_visit(cx, |this, _: &ClickEvent, window, cx| {
                                     if let Some(c) = &mut this.creating {
                                         c.account = None;
                                         c.model_input.update(cx, |i, cx| i.set_value("", window, cx));
@@ -814,7 +875,7 @@ impl Waiting {
                                 .role(Role::Button)
                                 .aria_label(lbl.clone())
                                 .child(lbl)
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                .on_click(on_visit(cx, move |this, _: &ClickEvent, window, cx| {
                                     if let Some(c) = &mut this.creating {
                                         c.account = Some(pick.clone());
                                         c.model_input.update(cx, |i, cx| i.set_value("", window, cx));
@@ -838,7 +899,7 @@ impl Waiting {
                                 .role(Role::Button)
                                 .aria_label("Default model")
                                 .child("Default model")
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                .on_click(on_visit(cx, |this, _: &ClickEvent, window, cx| {
                                     if let Some(c) = &mut this.creating {
                                         c.model_input.update(cx, |i, cx| i.set_value("", window, cx));
                                         cx.notify();
@@ -856,7 +917,7 @@ impl Waiting {
                                 .role(Role::Button)
                                 .aria_label(lbl.clone())
                                 .child(lbl)
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                .on_click(on_visit(cx, move |this, _: &ClickEvent, window, cx| {
                                     if let Some(c) = &mut this.creating {
                                         c.model_input.update(cx, |i, cx| i.set_value(pick.clone(), window, cx));
                                         cx.notify();
@@ -894,7 +955,8 @@ impl Waiting {
                     .flex()
                     .flex_wrap()
                     .gap(px(4.))
-                    .child(chip("sch-k-once", "Once", f.kind == SchKind::Once).on_click(cx.listener(
+                    .child(chip("sch-k-once", "Once", f.kind == SchKind::Once).on_click(on_visit(
+                        cx,
                         |this, _: &ClickEvent, _, cx| {
                             if let Some(c) = &mut this.creating {
                                 c.kind = SchKind::Once;
@@ -902,7 +964,8 @@ impl Waiting {
                             }
                         },
                     )))
-                    .child(chip("sch-k-daily", "Daily", f.kind == SchKind::Daily).on_click(cx.listener(
+                    .child(chip("sch-k-daily", "Daily", f.kind == SchKind::Daily).on_click(on_visit(
+                        cx,
                         |this, _: &ClickEvent, _, cx| {
                             if let Some(c) = &mut this.creating {
                                 c.kind = SchKind::Daily;
@@ -910,7 +973,8 @@ impl Waiting {
                             }
                         },
                     )))
-                    .child(chip("sch-k-weekly", "Weekly", f.kind == SchKind::Weekly).on_click(cx.listener(
+                    .child(chip("sch-k-weekly", "Weekly", f.kind == SchKind::Weekly).on_click(on_visit(
+                        cx,
                         |this, _: &ClickEvent, _, cx| {
                             if let Some(c) = &mut this.creating {
                                 c.kind = SchKind::Weekly;
@@ -918,7 +982,8 @@ impl Waiting {
                             }
                         },
                     )))
-                    .child(chip("sch-k-custom", "Custom", f.kind == SchKind::Custom).on_click(cx.listener(
+                    .child(chip("sch-k-custom", "Custom", f.kind == SchKind::Custom).on_click(on_visit(
+                        cx,
                         |this, _: &ClickEvent, _, cx| {
                             if let Some(c) = &mut this.creating {
                                 c.kind = SchKind::Custom;
@@ -940,7 +1005,7 @@ impl Waiting {
                         .role(Role::Button)
                         .aria_label(day_names[idx])
                         .child(day_names[idx])
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        .on_click(on_visit(cx, move |this, _: &ClickEvent, _, cx| {
                             if let Some(c) = &mut this.creating {
                                 c.days[idx] = !c.days[idx];
                                 cx.notify();
@@ -998,7 +1063,8 @@ impl Waiting {
                 div()
                     .flex()
                     .gap(px(6.))
-                    .child(chip("sch-miss-skip", "Skip if missed", !f.missed_run).on_click(cx.listener(
+                    .child(chip("sch-miss-skip", "Skip if missed", !f.missed_run).on_click(on_visit(
+                        cx,
                         |this, _: &ClickEvent, _, cx| {
                             if let Some(c) = &mut this.creating {
                                 c.missed_run = false;
@@ -1006,7 +1072,8 @@ impl Waiting {
                             }
                         },
                     )))
-                    .child(chip("sch-miss-run", "Run late if missed", f.missed_run).on_click(cx.listener(
+                    .child(chip("sch-miss-run", "Run late if missed", f.missed_run).on_click(on_visit(
+                        cx,
                         |this, _: &ClickEvent, _, cx| {
                             if let Some(c) = &mut this.creating {
                                 c.missed_run = true;
@@ -1026,7 +1093,7 @@ impl Waiting {
                             .aria_label(save_label)
                             .child(save_label)
                             .when(!can_save, |d| d.opacity(ui::OFF).cursor_default())
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            .on_click(on_visit(cx, move |this, _: &ClickEvent, _, cx| {
                                 if can_save {
                                     this.save_schedule(cx)
                                 }
@@ -1037,7 +1104,7 @@ impl Waiting {
                             .h(crate::ui::font(28.))
                             .role(Role::Button)
                             .aria_label("Cancel schedule changes")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            .on_click(on_visit(cx, |this, _: &ClickEvent, _, cx| {
                                 this.cancel_schedule_form();
                                 cx.notify();
                             })),
@@ -1221,7 +1288,8 @@ impl Waiting {
         if let Some(text) = complete_prompt(it, &id) {
             return self.write_in(id, text, window, cx);
         }
-        let core = self.app.read(cx).core.clone();
+        let visit = self.app.read(cx).prefs_epoch;
+        let core = self.app.read(cx).page_core.clone();
         let got = cx.background_executor().spawn({
             let id = id.clone();
             async move { core.later_item(&id) }
@@ -1229,6 +1297,7 @@ impl Waiting {
         cx.spawn_in(window, async move |this, cx| {
             let got = got.await;
             let _ = this.update_in(cx, |this, window, cx| match got.map(|i| complete_prompt(&i, &id)) {
+                _ if visit != this.app.read(cx).prefs_epoch => {}
                 Ok(Some(text)) => this.write_in(id, text, window, cx),
                 Ok(None) => {
                     this.app.update(cx, |s, cx| s.toast("Couldn't read the whole message. Try again.", None, true, cx))
@@ -1434,12 +1503,16 @@ impl Waiting {
                             sent: None,
                         });
                         if fetch_prompt {
-                            let core = v.app.read(cx).core.clone();
+                            let visit = v.app.read(cx).prefs_epoch;
+                            let core = v.app.read(cx).page_core.clone();
                             let id = key.clone();
                             cx.spawn(async move |this, cx| {
                                 let target = id.clone();
                                 let got = cx.background_executor().spawn(async move { core.later_item(&target) }).await;
                                 let _ = this.update(cx, |v, cx| {
+                                    if visit != v.app.read(cx).prefs_epoch {
+                                        return;
+                                    }
                                     if let Some(text) = got.ok().and_then(|i| complete_prompt(&i, &id)) {
                                         if let Some(edit) =
                                             v.edits.iter_mut().find(|e| e.id == id && e.timing.is_some())
@@ -1725,6 +1798,131 @@ impl Waiting {
         let schedules = &snap.schedules;
         let (look, live, over) = later::parts(items);
         let mut rows: Vec<AnyElement> = Vec::new();
+        let app = self.app.read(cx);
+        for (u, key) in app.waiting_messages() {
+            let chat = snap.session(key);
+            let name = chat.map_or("Chat", |s| s.topic.as_str());
+            let status = if app.delivering.contains(&u.id) {
+                "Sending message"
+            } else if u.why.is_some() {
+                "Message refused"
+            } else {
+                "Message unconfirmed"
+            };
+            let mut row =
+                div().flex().gap(px(6.)).px(px(14.)).py(px(6.)).child(small(&t, format!("{status} · {name}")).flex_1());
+            if chat.is_some() {
+                let key = key.to_owned();
+                let home = app.chat_home();
+                row = row.child(
+                    ui::line_btn(&t, SharedString::from(format!("pending-{}", u.id)), 28.)
+                        .role(Role::Button)
+                        .aria_label(format!("Open {name} to check message"))
+                        .child("Open chat")
+                        .on_click(press(cx, move |v, _, window, cx| {
+                            if v.app.read(cx).chat_home() != home {
+                                return;
+                            }
+                            v.close(window, cx);
+                            v.app.update(cx, |_, cx| cx.emit(AppEvent::OpenTerm { key: key.clone(), resume: false }));
+                        })),
+                );
+            } else if !app.delivering.contains(&u.id) {
+                let id = u.id.clone();
+                let text = u.text.clone();
+                row = row.child(
+                    ui::line_btn(&t, SharedString::from(format!("copy-message-{id}")), 28.)
+                        .role(Role::Button)
+                        .aria_label("Copy waiting message")
+                        .child("Copy message")
+                        .on_click(press(cx, move |v, _, _, cx| {
+                            if v.app.read(cx).waiting_messages().any(|(u, _)| u.id == id) {
+                                crate::state::copy_text(cx, text.clone());
+                            }
+                        })),
+                );
+            }
+            rows.push(row.into_any_element());
+        }
+        for w in self.app.read(cx).waiting_work() {
+            let title = format!("{} · {}", w.action, w.label);
+            let status = if w.uploaded.is_some() {
+                "Uploaded. Copy the path to put it in the chat."
+            } else if w.active {
+                "Waiting for an answer"
+            } else if w.retryable(AppState::now()) {
+                "No answer yet. Retry uses the same request."
+            } else {
+                "No answer. Check the result before trying again."
+            };
+            let mut row = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .px(px(14.))
+                .py(px(8.))
+                .child(ui::wrap(title.clone()))
+                .child(small(&t, status));
+            if !w.active {
+                let mut buttons = div().flex().gap(px(6.));
+                if w.action == "Account change" {
+                    let home = w.home.clone();
+                    buttons = buttons.child(
+                        ui::line_btn(&t, SharedString::from(format!("check-{}", w.id)), 28.)
+                            .role(Role::Button)
+                            .aria_label("Refresh accounts")
+                            .child("Refresh accounts")
+                            .on_click(press(cx, move |v, _, _, cx| {
+                                v.app.update(cx, |s, cx| {
+                                    if s.chat_home() != home {
+                                        return;
+                                    }
+                                    s.reload_accounts(cx);
+                                    s.refresh_accounts(cx);
+                                });
+                            })),
+                    );
+                }
+                if let Some(path) = w.uploaded.clone() {
+                    let id = w.id.clone();
+                    buttons = buttons.child(
+                        ui::line_btn(&t, SharedString::from(format!("copy-{id}")), 28.)
+                            .role(Role::Button)
+                            .aria_label(format!("Copy path for {}", w.label))
+                            .child("Copy path")
+                            .on_click(press(cx, move |v, _, _, cx| {
+                                if !v
+                                    .app
+                                    .read(cx)
+                                    .outstanding()
+                                    .any(|r| r.id == id && r.uploaded.as_ref() == Some(&path))
+                                {
+                                    return;
+                                }
+                                crate::state::copy_text(cx, path.clone());
+                                v.app.update(cx, |s, cx| s.revisit(&id, false, cx));
+                            })),
+                    );
+                }
+                for (label, retry) in [("Retry", true), ("Dismiss", false)] {
+                    if retry && !w.retryable(AppState::now()) {
+                        continue;
+                    }
+                    let id = w.id.clone();
+                    buttons = buttons.child(
+                        ui::line_btn(&t, SharedString::from(format!("work-{label}-{id}")), 28.)
+                            .role(Role::Button)
+                            .aria_label(format!("{label} {title}"))
+                            .child(label)
+                            .on_click(press(cx, move |v, _, _, cx| {
+                                v.app.update(cx, |s, cx| s.revisit(&id, retry, cx));
+                            })),
+                    );
+                }
+                row = row.child(buttons);
+            }
+            rows.push(row.into_any_element());
+        }
         if let Some(form) = &self.creating {
             rows.push(self.create_form(&t, form, cx));
         }
@@ -1837,7 +2035,11 @@ impl Waiting {
         } else if !any && self.sent_notice.is_none() {
             rows.push(div().px(px(14.)).py(px(16.)).child(small(&t, "No other sent tasks.")).into_any_element());
         }
-        let title = "Scheduled work";
+        let title = if app.waiting_work().next().is_some() || app.waiting_messages().next().is_some() {
+            "Waiting and scheduled work"
+        } else {
+            "Scheduled work"
+        };
         let mut shadow = t.drop();
         shadow.push(Theme::ring(t.line2));
         let panel = div()
@@ -1893,7 +2095,7 @@ impl Waiting {
                             .text_size(crate::ui::font(12.))
                             .role(Role::Button)
                             .child(if self.creating.is_some() { "Close form" } else { "New schedule" })
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_create(window, cx))),
+                            .on_click(on_visit(cx, |this, _: &ClickEvent, window, cx| this.open_create(window, cx))),
                     )
                     .child(
                         ui::icon_btn(&t, "wt-close", "close", 26.)
@@ -1943,13 +2145,19 @@ impl Render for Waiting {
             format!("{} {} {asks} {edit} {} {}", i.id, i.state, i.can.join(" "), i.says())
         });
         let sent = self.sent_work.iter().map(|r| format!("{} {} {}", r.id, r.state, r.stopping));
-        let rows: Vec<String> = rows.chain(sent).chain([self.open.to_string()]).collect();
+        let work = self.app.read(cx).waiting_work().map(|w| format!("{} {}", w.id, w.active));
+        let messages = self.app.read(cx).waiting_messages().map(|(u, _)| u.id.clone());
+        let rows: Vec<String> =
+            rows.chain(sent).chain(work).chain(messages).chain([self.open.to_string(), self.home.clone()]).collect();
         self.quiet.see(rows);
         let snap = &self.app.read(cx).snap;
         let items = &snap.later;
-        let word = later::button_with_schedules(items, &snap.schedules)
+        let pending = self.app.read(cx).waiting_work().count() + self.app.read(cx).waiting_messages().count();
+        let word = (pending > 0)
+            .then(|| format!("Waiting · {pending}"))
+            .or_else(|| later::button_with_schedules(items, &snap.schedules))
             .or_else(|| (!snap.machines.is_empty() || self.open).then(|| "Scheduled work".to_string()));
-        let look = items.iter().any(|i| i.wants_look());
+        let look = self.app.read(cx).waiting_work().any(|w| !w.active) || items.iter().any(|i| i.wants_look());
         let open = self.open;
         let size = window.viewport_size();
         let panel = open.then(|| self.panel((f32::from(size.width), f32::from(size.height)), cx));
@@ -2041,6 +2249,7 @@ pub fn limit_card(t: &Theme, app: &Entity<AppState>, st: &AppState, s: &Session,
                 });
             })
     });
+    let visit = st.prefs_epoch;
     let button = it.is_none_or(|i| i.can("cancel")).then(|| {
         ui::line_btn(t, id(act), 30.)
             .flex_none()
@@ -2052,7 +2261,7 @@ pub fn limit_card(t: &Theme, app: &Entity<AppState>, st: &AppState, s: &Session,
             .on_click(move |ev: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 app.update(cx, |s, cx| {
-                    if !off && !s.limit_quiet.dead(Some(ev)) {
+                    if visit == s.prefs_epoch && !off && !s.limit_quiet.dead(Some(ev)) {
                         s.later_op(op.clone(), cx)
                     }
                 });
@@ -2226,6 +2435,31 @@ mod tests {
             input.update(cx, |i, cx| i.set_value(text, window, cx));
         });
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn waiting_edits_follow_their_home_even_with_the_same_task_id(cx: &mut TestAppContext) {
+        let (w, cx) = list(wait("waiting", &["change"]), cx);
+        w.update_in(cx, |w, window, cx| {
+            w.write_in("q-1".into(), "Personal".into(), window, cx);
+            let first = w.home.clone();
+            w.stopping.insert("q-1".into());
+            w.sent_notice = Some("Personal".into());
+            let visit = w.app.read(cx).prefs_epoch;
+            assert!(w.current_visit(visit, cx));
+            w.app.update(cx, |a, _| {
+                a.settings.chat_scope = "Work".into();
+                a.prefs_epoch += 1;
+            });
+            w.follow_home(cx);
+            assert!(!w.current_visit(visit, cx));
+            assert!(w.current_visit(visit + 1, cx));
+            assert!(w.edits.is_empty() && w.stopping.is_empty() && w.sent_notice.is_none());
+            w.write_in("q-1".into(), "Work".into(), window, cx);
+            w.app.update(cx, |a, _| a.settings.chat_scope = first);
+            w.follow_home(cx);
+            assert_eq!(w.edits[0].text.read(cx).value().to_string(), "Personal");
+        });
     }
 
     #[gpui::test]

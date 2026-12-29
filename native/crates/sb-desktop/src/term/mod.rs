@@ -4043,6 +4043,10 @@ impl TermTab {
         })
     }
 
+    pub(crate) fn typing_message(&self, window: &Window, cx: &App) -> bool {
+        self.visible_page().or_else(|| self.asleep.shown_page()).is_some_and(|page| page.read(cx).at_box(window, cx))
+    }
+
     fn visible_page(&self) -> Option<Entity<ChatPage>> {
         self.page.clone().or_else(|| {
             let (key, chat) = self.view_choice.as_ref()?;
@@ -4238,10 +4242,13 @@ impl Render for TermTab {
             });
         }
         if let Some(v) = self.changes_over(window, cx) {
+            self.grid_view.update(cx, |g, _| g.hidden = true);
             return v;
         }
         self.sync_conversation(cx);
         if let Some(page) = self.visible_page() {
+            // The view choice can change during render, after the tab observer.
+            self.grid_view.update(cx, |g, _| g.hidden = true);
             if self.conversation.is_some() {
                 self.asleep_left(window, cx);
             }
@@ -4280,6 +4287,7 @@ impl Render for TermTab {
                 .into_any_element();
         }
         if self.sleeping() {
+            self.grid_view.update(cx, |g, _| g.hidden = true);
             return self.asleep_view(window, cx);
         }
         self.asleep_left(window, cx);
@@ -4693,7 +4701,10 @@ pub struct GridView {
 
 impl GridView {
     fn new(tab: Entity<TermTab>, cx: &mut Context<Self>) -> GridView {
-        let _sub = cx.observe(&tab, |grid, _, cx| {
+        let _sub = cx.observe(&tab, |grid, tab, cx| {
+            if tab.read(cx).visible_page().is_some() {
+                grid.hidden = true;
+            }
             if !grid.hidden {
                 cx.notify();
             }
@@ -5619,10 +5630,16 @@ mod held_paste_tests {
                 let page = t.visible_page().unwrap();
                 assert!(page.read(cx).at_box(window, cx));
                 assert_eq!(page.read(cx).typed(), "a");
+                assert!(t.grid_view.read(cx).hidden);
                 t.choose_view(&key, false, window, cx);
             })
         });
         cx.run_until_parked();
+        tab.read_with(cx, |t, cx| {
+            let grid = t.grid_view.read(cx);
+            assert!(!grid.hidden);
+            assert_eq!(grid.drawn, t.content);
+        });
         sent(&rx);
         cx.simulate_keystrokes("b");
         assert_eq!(sent(&rx), "b");
@@ -5880,7 +5897,13 @@ mod held_paste_tests {
             assert_eq!(sent(&rx), "\r", "and the terminal has the keyboard again");
 
             ask(cx);
-            cx.simulate_keystrokes("tab escape");
+            let dialog = cx.update(|window, cx| window.focused(cx));
+            cx.simulate_keystrokes("tab");
+            let first = cx.update(|window, cx| window.focused(cx));
+            assert_ne!(first, dialog);
+            cx.simulate_keystrokes("tab tab tab");
+            assert_eq!(cx.update(|window, cx| window.focused(cx)), first);
+            cx.simulate_keystrokes("escape");
             assert!(!asked(cx));
             cx.simulate_keystrokes("enter");
             assert_eq!(sent(&rx), "\r", "also when Tab moved it on (sheet: {float})");
@@ -5928,6 +5951,60 @@ mod held_paste_tests {
             cx.simulate_keystrokes("enter");
             assert_eq!(sent(&rx), "\r");
         }
+    }
+
+    #[gpui::test]
+    fn an_incoming_question_leaves_the_draft_at_the_keyboard(cx: &mut TestAppContext) {
+        use crate::view::BoardView;
+        let (tab, _rx) = attached_chat(cx);
+        let app = tab.read_with(cx, |t, _| t.app.clone());
+        let (v, cx) = cx.add_window_view(|window, cx| BoardView::new(None, window, cx));
+        v.update(cx, |v, cx| {
+            v.tabs.push(tab.clone());
+            v.tab = v.tabs.len();
+            v.focus_tab = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        tab.update_in(cx, |t, window, cx| {
+            let key = t.key.clone().unwrap();
+            t.sync_conversation(cx);
+            t.choose_view(&key, true, window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("a");
+        app.update(cx, |a, cx| {
+            a.busy_ask = Some(crate::state::BusyAsk {
+                what: "Stop",
+                message: "Working".into(),
+                busy: vec![],
+                retry: crate::state::BusyRetry::Relaunch { key: "none".into(), body: Default::default() },
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("b");
+        assert!(app.read_with(cx, |a, _| a.busy_ask.is_some()));
+        let composer = cx.update(|window, cx| window.focused(cx));
+        cx.simulate_keystrokes("tab");
+        assert_ne!(cx.update(|window, cx| window.focused(cx)), composer);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!app.read_with(cx, |a, _| a.busy_ask.is_some()));
+        assert_eq!(cx.update(|window, cx| window.focused(cx)), composer);
+        cx.simulate_keystrokes("c");
+        let voice = v.read_with(cx, |v, _| v.voice.clone());
+        for open in [true, false] {
+            v.update(cx, |_, cx| {
+                voice.update(cx, |v, _| v.open = open);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        }
+        tab.update_in(cx, |t, window, cx| {
+            assert!(t.typing_message(window, cx));
+            assert_eq!(t.visible_page().unwrap().read(cx).typed(), "abc");
+        });
     }
 
     /// The list of what the agent needs is open with the keyboard on Yes, and a question comes up in front of it.
@@ -6338,6 +6415,29 @@ mod held_paste_tests {
             t.window_visibility(true, cx);
             assert_eq!(t.hidden_since, before);
         });
+    }
+
+    #[gpui::test]
+    fn a_chat_covering_the_terminal_does_not_repaint_the_grid(cx: &mut TestAppContext) {
+        let (tab, _rx) = attached_chat(cx);
+        let grid = tab.update(cx, |t, cx| {
+            let key = t.key.clone().unwrap();
+            t.app.update(cx, |app, _| {
+                app.settings.chat_views.insert(key);
+            });
+            t.view_choice = None;
+            t.sync_conversation(cx);
+            assert!(t.visible_page().is_some());
+            t.grid_view.clone()
+        });
+        let count = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = count.clone();
+        let _sub = tab.update(cx, |_, cx| cx.observe(&grid, move |_, _, _| seen.set(seen.get() + 1)));
+        for _ in 0..8 {
+            tab.update(cx, |_, cx| cx.notify());
+        }
+        assert_eq!(count.get(), 0);
+        grid.update(cx, |g, _| assert!(g.hidden));
     }
 
     #[gpui::test]

@@ -30,6 +30,22 @@ fn usage_reserves_both_scaled_controls_and_window_edges() {
     }
 }
 
+fn usage_failure(checking: bool, error: Option<&str>) -> Option<String> {
+    if checking {
+        return None;
+    }
+    error.map(|why| format!("Couldn't refresh usage. {why} Figures may be out of date. Try Refresh again."))
+}
+
+#[test]
+fn usage_failure_explains_stale_figures_until_retry() {
+    let error = Some("Home is offline.");
+    let message = usage_failure(false, error).unwrap();
+    assert!(message.contains("Home is offline.") && message.contains("out of date") && message.contains("Refresh"));
+    assert!(usage_failure(true, error).is_none());
+    assert!(usage_failure(false, None).is_none());
+}
+
 impl BoardView {
     pub fn plan_popover(&self, c: &Ctx, right: f32, win_h: f32) -> impl IntoElement {
         use gpui::AnimationExt;
@@ -47,6 +63,10 @@ impl BoardView {
         let (width, room) = panel_size(self.win_w, win_h, ui::text_scale(c.app.settings.ui_text_scale));
         let epoch = self.plan_epoch;
         let mut list = div().flex().flex_col().p(px(8.));
+        let checking = c.app.usage_asking || c.app.usage_loading;
+        if let Some(message) = usage_failure(checking, c.app.usage_error.as_deref()) {
+            list = list.child(ui::wrap(message).p(px(8.)).text_size(ui::font(13.)).text_color(t.bad));
+        }
         for (i, a) in rows.iter().enumerate() {
             if i > 0 {
                 list = list.child(div().flex_none().h(px(1.)).my(px(4.)).ml(px(64.)).mr(px(8.)).bg(t.line));
@@ -96,7 +116,7 @@ impl BoardView {
                             .child("Usage"),
                     )
                     .child(ui::spacer())
-                    .when(c.app.usage_asking && c.now - c.app.usage_loaded < 30., |d| d.child("Checking…"))
+                    .when(checking, |d| d.child("Checking…"))
                     .child(if c.app.accounts_list.is_none() {
                         let failed = c.app.accounts_err.is_some();
                         let loading = c.app.accounts_loading;

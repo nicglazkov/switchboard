@@ -140,21 +140,77 @@ fn delay(s: &str, duration: f64) -> f64 {
                 | "second"
                 | "third"
         )
-        || (!complete && last.chars().all(char::is_numeric))
+        || (!complete && !last.is_empty() && last.chars().all(char::is_numeric))
+        || (s.ends_with(['?', '？'])
+            && matches!(
+                last,
+                "is" | "are"
+                    | "can"
+                    | "could"
+                    | "would"
+                    | "should"
+                    | "was"
+                    | "were"
+                    | "do"
+                    | "did"
+                    | "does"
+                    | "of"
+                    | "from"
+                    | "at"
+                    | "in"
+                    | "on"
+                    | "i"
+                    | "we"
+                    | "you"
+                    | "they"
+                    | "without"
+                    | "whether"
+                    | "while"
+                    | "before"
+                    | "after"
+                    | "until"
+                    | "unless"
+                    | "which"
+                    | "whose"
+                    | "between"
+                    | "into"
+                    | "through"
+                    | "instead"
+                    | "than"
+                    | "also"
+            ))
     {
-        if duration > 12. { 2.5 } else { 1.8 }
-    } else if duration > 12. {
+        if duration >= 12. { 2.5 } else { 1.8 }
+    } else if duration >= 12. {
         1.2
     } else if complete
         || stops_work(&tail)
         || matches!(
             tail.as_str(),
-            "yes" | "go" | "go ahead" | "go for it" | "no" | "sure" | "cancel" | "okay" | "yeah" | "yep" | "absolutely"
+            "yes"
+                | "go"
+                | "go ahead"
+                | "go for it"
+                | "no"
+                | "sure"
+                | "cancel"
+                | "okay"
+                | "yeah"
+                | "yep"
+                | "absolutely"
+                | "thanks"
+                | "thank you"
+                | "go back"
+                | "goodbye"
+                | "hang up"
+                | "end call"
+                | "all chats"
+                | "never mind"
         )
     {
         0.3
     } else {
-        0.7
+        0.9
     }
 }
 
@@ -397,7 +453,7 @@ impl Mind {
             && if self.locked {
                 self.release && now - self.changed >= 0.8
             } else if let Some(at) = self.manual_end {
-                now - at.max(self.changed) >= 0.4
+                now - at.max(self.changed) >= 0.12
             } else {
                 self.settled(now)
             }
@@ -669,7 +725,12 @@ mod tests {
     #[test]
     fn pauses_follow_the_words_and_long_turns() {
         for (text, seconds, expected) in [
-            ("Check this", 1., 0.7),
+            ("Check this", 1., 0.9),
+            ("Can we move it to another chat instead?", 1., 1.8),
+            ("Who is working on?", 1., 1.8),
+            ("Thanks", 1., 0.3),
+            ("Go back", 1., 0.3),
+            ("Never mind", 1., 0.3),
             ("Ready?", 0., 0.3),
             ("Go for it", 0., 0.3),
             ("Absolutely", 0., 0.3),
@@ -745,8 +806,8 @@ mod tests {
         m.recognize("Draft", 1., None);
         m.released(2.);
         m.recognize("Draft this", 2.3, None);
-        assert!(!m.due(2.5));
-        assert!(m.due(2.8));
+        assert!(!m.due(2.41));
+        assert!(m.due(2.43));
         m.hold();
         assert!(!m.due(20.));
     }

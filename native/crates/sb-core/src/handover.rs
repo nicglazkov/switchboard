@@ -28,8 +28,11 @@ pub const SAY_MAX: usize = 18_000;
 pub const NOTE_MAX: usize = 100_000;
 
 /// POST /api/handover
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct HandoverRequest {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub same_only: bool,
     pub machine: String,
     pub sid: String,
     /// claude | codex | antigravity | opencode | copilot
@@ -254,17 +257,23 @@ impl Group {
     /// The model the chat's next message goes to: the one picked for it, else the one it runs on.
     pub fn next(&self, s: &Session) -> Option<&ModelChoice> {
         let picked = s.flags.model.as_deref().and_then(|id| self.models.iter().find(|m| m.id == id));
-        picked.or_else(|| self.models.iter().find(|m| is_running(m, &s.model)))
+        let running = self.models.iter().find(|m| is_running(m, &s.model));
+        if self.agent.is_acp() {
+            // A pending choice can disappear from the list after an account change.
+            if s.flags.model.as_deref().is_some_and(|id| !id.is_empty()) { picked } else { running }
+        } else if known(&s.model) {
+            // A provider alias and a pinned version can have the same display
+            // name. Prefer the exact selection only if the running name agrees.
+            picked.filter(|m| is_running(m, &s.model)).or(running)
+        } else {
+            picked
+        }
     }
 
     /// The chat goes on with `m` if nothing is changed. Antigravity and OpenCode take another model at the chat's
     /// next message, so until then that is the one picked, not the one it ran on.
     pub fn is_on(&self, m: &ModelChoice, s: &Session) -> bool {
-        self.same
-            && match self.agent {
-                a if a.is_acp() => self.next(s).is_some_and(|n| n.id == m.id),
-                _ => is_running(m, &s.model),
-            }
+        self.same && self.next(s).is_some_and(|n| n.id == m.id)
     }
 }
 
@@ -324,7 +333,13 @@ pub fn name_of(s: &Session, runs: &Runs, accts: &[Account]) -> String {
 
 /// What the button and the panel call the chat's model. Until it's known there's only the provider.
 pub fn model_name(s: &Session, runs: &Runs, accts: &[Account]) -> String {
-    if known(&s.model) { s.model.clone() } else { name_of(s, runs, accts) }
+    if known(&s.model) {
+        s.model.clone()
+    } else if let Some(id) = s.flags.model.as_deref().filter(|id| !id.trim().is_empty()) {
+        id_name(agent_of(s, accts), id)
+    } else {
+        name_of(s, runs, accts)
+    }
 }
 
 /// Whether the board's name for a model names one.
@@ -477,7 +492,7 @@ pub fn takes_model(m: &Machine, agent: Agent) -> bool {
 /// Said where no model can be picked for a chat of `agent` on `m`: why, and what helps.
 pub fn no_pick(m: &Machine, agent: Agent) -> String {
     let name = provider(agent);
-    if m.os.as_deref() == Some("windows") {
+    if m.os.as_deref() == Some("windows") && agent != Agent::Antigravity {
         return format!("On Windows, {name} uses its default model. You can't choose a different model here yet.");
     }
     let note = m.acp(agent).and_then(|a| a.models_note.clone());
@@ -938,8 +953,26 @@ mod tests {
                 }
                 let own = g.iter().find(|g| g.same).unwrap_or_else(|| panic!("{agent:?} has no chat of its own"));
                 assert_eq!(own.agent, agent);
+                let expected = if agent.is_acp() { pick.unwrap_or(ran) } else { ran };
+                assert_eq!(own.next(chat).map(|m| m.id.as_str()), Some(expected));
                 let on: Vec<_> = own.models.iter().filter(|m| own.is_on(m, chat)).map(|m| m.id.as_str()).collect();
                 assert_eq!(on, [if agent.is_acp() { pick.unwrap_or(ran) } else { ran }], "{agent:?} {pick:?}");
+                let mut unreported = chat.clone();
+                unreported.model = fmt::model("");
+                let marked: Vec<_> =
+                    own.models.iter().filter(|m| own.is_on(m, &unreported)).map(|m| m.id.as_str()).collect();
+                assert_eq!(marked, pick.into_iter().collect::<Vec<_>>());
+                if !agent.is_acp() && pick.is_some() {
+                    let mut aliases = own.clone();
+                    let mut alias = aliases.next(chat).unwrap().clone();
+                    alias.id = picked.into();
+                    alias.name = chat.model.clone();
+                    aliases.models.retain(|m| m.id != picked);
+                    aliases.models.push(alias);
+                    let marked: Vec<_> =
+                        aliases.models.iter().filter(|m| aliases.is_on(m, chat)).map(|m| m.id.as_str()).collect();
+                    assert_eq!(marked, [picked]);
+                }
             }
         }
     }
@@ -963,7 +996,7 @@ mod tests {
             groups(m, chat, &[], &lists, &HashMap::new(), 1791782400.).remove(0)
         };
         let note = |more, list| group(more, list).note.unwrap_or_default();
-        assert!(note(serde_json::json!({"os": "windows"}), None).contains("On Windows"));
+        assert!(note(serde_json::json!({"os": "windows"}), None).contains("Check again"));
         assert!(note(serde_json::json!({}), None).contains("Check again"));
         let why = serde_json::json!({"antigravity": {"state": "ok", "signed_in": true, "models_note": "Ask it once."}});
         assert_eq!(note(why, None), "Ask it once.");

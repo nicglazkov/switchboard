@@ -250,6 +250,82 @@ class Evidence(ChangesBase):
             self.op('save', ticket=rid, version=pair['version'], ok=False)
             self.assertEqual(self.op('status')['version'], pair['version'])
 
+    def test_clip_chunks_are_pinned_to_chat_and_version(self):
+        source = self.top / 'preview.mp4'
+        data = b'\0\0\0\x18ftypisom' + bytes(900000)
+        source.write_bytes(data)
+        draft = self.op('clip-preview', source=source.name)['clip']
+        ticket = draft['ticket']
+        self.assertIsNone(self.op('status')['clip'])
+        self.op('clip-read', sid=SID2, ticket=ticket, ref='0', ok=False)
+        self.op('clip-save', sid=SID2, ticket=ticket, ok=False)
+        first = base64.b64decode(self.op('clip-read', ticket=ticket, ref='0')['chunk'])
+        self.assertLess(len(first), len(data))
+        stale = self.op('clip-preview', source=source.name)['clip']['ticket']
+        self.op('clip-save', ticket=ticket)
+        self.assertEqual(self.op('clip-save', ticket=ticket)['clip'], draft)
+        self.op('clip-save', ticket=stale, ok=False)
+        self.op('clip-discard', ticket=stale)
+        self.op('clip-read', ticket=stale, ref='0', ok=False)
+        source.write_bytes(b'changed')
+        self.assertEqual(self.op('status')['clip'], draft)
+        self.assertIsNone(self.op('status', sid=SID2)['clip'])
+        last = self.op('clip-read', ticket=ticket, ref=str(len(first)))['chunk']
+        self.assertEqual(first + base64.b64decode(last), data)
+        for bad in ('-1', '1.5', str(len(data))):
+            self.op('clip-read', ticket=ticket, ref=bad, ok=False)
+        self.op('clip-delete', ticket=stale, ok=False)
+        self.op('clip-delete', ticket=ticket)
+        self.op('clip-read', ticket=ticket, ref='0', ok=False)
+        self.assertIsNone(self.op('status')['clip'])
+        self.assertEqual(source.read_bytes(), b'changed')
+        self.launch.assert_not_called()
+
+    def test_clip_storage_failure_keeps_old_copy_and_pair(self):
+        source = self.top / 'view.mp4'
+        source.write_bytes(b'1234ftyp' + bytes(32))
+        (self.top / 'preview.png').write_bytes(control(3, False))
+        picture = self.op('before', source='preview.png', description='Light')
+        pair = self.op('save', ticket=picture['ticket'])
+        original = self.op('clip-preview', source=source.name)['clip']
+        self.op('clip-save', ticket=original['ticket'])
+        new = self.op('clip-preview', source=source.name)['clip']
+        replace = Path.replace
+        def no_space(path, target):
+            if path.suffix == '.clipdraft':
+                raise OSError('full')
+            return replace(path, target)
+        with mock.patch.object(Path, 'replace', no_space):
+            self.op('clip-save', ticket=new['ticket'], ok=False)
+        self.assertEqual(self.op('status')['clip'], original)
+        self.op('clip-delete', ticket=original['ticket'])
+        self.op('clip-read', ticket=new['ticket'], ref='0', ok=False)
+        self.assertEqual(self.op('status')['version'], pair['version'])
+
+    def test_clip_filename_guidance_keeps_the_original_name_private(self):
+        name = 'Screen Recording at 12.34.56.mov'
+        error = self.op('clip-preview', source=name, ok=False)['error']
+        self.assertIn('preview.mov', error)
+        self.assertNotIn(name, error)
+
+    def test_clip_limits_expiry_and_revision(self):
+        for name in ('../view.mov', '/view.mp4', 'view.html', 'view.mov'):
+            self.op('clip-preview', source=name, ok=False)
+        for name, header in [('view.MOV', b'1234moov'), ('view.webm', b'\x1aE\xdf\xa3webm')]:
+            p = self.top / name
+            p.write_bytes(b'incorrect format')
+            self.op('clip-preview', source=name, ok=False)
+            p.write_bytes(header + bytes(32))
+            with mock.patch.object(self.sb, 'UPLOAD_MAX', 20):
+                self.op('clip-preview', source=name, ok=False)
+            with mock.patch.object(self.sb, '_idea_revision', side_effect=[(str(self.top), 'a'), (str(self.top), 'b')]):
+                self.op('clip-preview', source=name, ok=False)
+            ticket = self.op('clip-preview', source=name)['clip']['ticket']
+            with mock.patch.object(self.sb, '_idea_recent', return_value=False):
+                self.op('clip-save', ticket=ticket, ok=False)
+            self.op('clip-discard', ticket=ticket)
+            self.assertFalse((self.sb.SB_HOME / 'chat-evidence' / SID / (ticket + '.clipdraft')).exists())
+
     def test_pair_discard_wrong_chat_reconnect_and_delete(self):
         source = self.top / 'preview.png'
         args = dict(source=source.name, description='Button in dark mode')

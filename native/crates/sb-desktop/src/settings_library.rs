@@ -610,7 +610,7 @@ impl SettingsView {
         let name = tool.name.clone();
         let mut st = lib.on_machine(&m.name, &name).cloned().unwrap_or_default();
         // This Mac: Set key saves straight into its keychain, and a key saved here stops showing as needed at once.
-        let here = local_keys(&m.name, m.os.as_deref());
+        let here = local_keys(&m.name, m.os.as_deref(), app.lib_machine.as_deref());
         if here {
             st.missing_secrets.retain(|s| !app.lib_keys_here.contains(&format!("{name}/{s}")));
         }

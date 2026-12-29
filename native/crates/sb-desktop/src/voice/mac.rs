@@ -134,6 +134,7 @@ fn pending_words_are_available_before_input_restart_or_mute() {
     assert!(before_wait.contains(r#"settling || [events.firstObject hasPrefix:@"T"]"#));
     assert!(before_wait.contains("return revision(event);"));
     assert!(before_wait.contains("return state.UTF8String;"));
+    assert!(source.contains(r#"if ([input setVoiceProcessingEnabled:YES error:NULL]) [self emit:@"C"]"#));
     let mute = source.split_once("+ (void)mute").unwrap().1.split_once("+ (void)seal").unwrap().0;
     assert!(mute.split_once("[events indexesOfObjectsPassingTest:").unwrap().0.contains("if (paused) return;"));
 }

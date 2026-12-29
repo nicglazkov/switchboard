@@ -28,6 +28,8 @@ pub mod cache;
 pub mod changes;
 pub mod chat_states;
 pub mod compact;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod desktop_file;
 pub mod discover;
 pub mod durable;
 pub mod failover;
@@ -118,6 +120,7 @@ pub struct Core {
     ua: String,
     dir: Option<PathBuf>,
     folders: Mutex<cache::FolderCache>,
+    folder_writer: Mutex<()>,
     /// When the snapshot was last saved, and from which server.
     saved: Mutex<Option<(f64, String)>>,
 }
@@ -159,6 +162,29 @@ fn removal_needs_a_readable_home_queue() {
     assert!(!check(r#","later":[{}]"#));
 }
 
+// Serialize writers before taking the snapshot so a slower old save cannot win.
+// The picker only needs the data lock, even while the disk is syncing.
+fn save_folders(folders: &Mutex<cache::FolderCache>, writer: &Mutex<()>, save: impl FnOnce(&cache::FolderCache)) {
+    let _writer = writer.lock().unwrap_or_else(|e| e.into_inner());
+    let snapshot = folders.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    save(&snapshot);
+}
+
+#[test]
+fn saving_folders_leaves_the_picker_free() {
+    let folders = Mutex::new(cache::FolderCache::default());
+    let writer = Mutex::new(());
+    save_folders(&folders, &writer, |snapshot| {
+        assert!(writer.try_lock().is_err());
+        folders.try_lock().unwrap().machines.entry("new".into()).or_default();
+        assert!(snapshot.machines.is_empty());
+    });
+    save_folders(&folders, &writer, |snapshot| {
+        assert!(snapshot.machines.contains_key("new"));
+    });
+    assert!(writer.try_lock().is_ok());
+}
+
 impl Core {
     pub fn new(config: CoreConfig) -> Core {
         let ua = config.user_agent.unwrap_or_else(|| format!("SwitchboardDesktop/{}", version()));
@@ -170,6 +196,7 @@ impl Core {
             ua,
             dir,
             folders: Mutex::new(folders),
+            folder_writer: Mutex::new(()),
             saved: Mutex::new(None),
         }
     }
@@ -183,6 +210,7 @@ impl Core {
             ua: self.ua.clone(),
             dir: None,
             folders: Mutex::default(),
+            folder_writer: Mutex::new(()),
             saved: Mutex::new(None),
         }
     }
@@ -371,9 +399,11 @@ impl Core {
     fn remember(&self, machine: &str, parent: Option<&str>, r: &api::ApiFolders) {
         if let Ok(mut f) = self.folders.lock() {
             f.take(machine, parent, r, fmt::now_epoch());
-            if let Some(dir) = &self.dir {
-                let _ = f.save(dir);
-            }
+        }
+        if let Some(dir) = &self.dir {
+            save_folders(&self.folders, &self.folder_writer, |snapshot| {
+                let _ = snapshot.save(dir);
+            });
         }
     }
 
@@ -571,6 +601,21 @@ impl Core {
         sent: &std::sync::atomic::AtomicU64,
     ) -> Result<api::ApiUpload, CoreError> {
         self.client.upload(machine, name, data, sent)
+    }
+
+    pub fn upload_once(
+        &self,
+        machine: &str,
+        name: &str,
+        data: &[u8],
+        sent: &std::sync::atomic::AtomicU64,
+        id: &str,
+    ) -> Result<api::ApiUpload, CoreError> {
+        self.client.upload_once(machine, name, data, sent, id)
+    }
+
+    pub fn desktop_action(&self, body: &serde_json::Value, id: &str) -> Result<Option<String>, CoreError> {
+        self.client.desktop_action(body, id)
     }
 
     /// v2: a newer build of this app on the download page, if there is one. Always None in a build with updates off
@@ -1332,4 +1377,30 @@ pub fn evidence_png(encoded: &str) -> Option<Vec<u8>> {
     let w = u32::from_be_bytes(data.get(16..20)?.try_into().ok()?);
     let h = u32::from_be_bytes(data.get(20..24)?.try_into().ok()?);
     (data.starts_with(b"\x89PNG\r\n\x1a\n") && w <= 4096 && h <= 4096 && w * h <= 9_000_000).then_some(data)
+}
+
+/// Evidence stays on the chosen server. A changed ticket stops the transfer.
+impl Core {
+    pub fn evidence_movie(&self, base: &str, mut body: serde_json::Value, size: usize) -> Option<Vec<u8>> {
+        use base64::Engine;
+        if !(16..=20 * 1024 * 1024).contains(&size) {
+            return None;
+        }
+        body["op"] = "clip-read".into();
+        let mut data = Vec::with_capacity(size);
+        while data.len() < size {
+            body["ref"] = data.len().to_string().into();
+            let result = self.evidence(base, &body).ok()?;
+            let chunk = result["chunk"].as_str()?;
+            if chunk.is_empty() || chunk.len() > 1_048_576 {
+                return None;
+            }
+            let part = base64::engine::general_purpose::STANDARD.decode(chunk).ok()?;
+            if part.is_empty() || part.len() > size - data.len() {
+                return None;
+            }
+            data.extend_from_slice(&part);
+        }
+        Some(data)
+    }
 }

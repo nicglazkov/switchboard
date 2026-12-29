@@ -48,6 +48,7 @@ fn to_disk(w: &Write) -> bool {
 
 #[derive(Default)]
 struct State {
+    revision: u64,
     waiting: VecDeque<(Write, Option<std::sync::mpsc::Sender<bool>>)>,
     /// The one being written now.
     writing: Option<Write>,
@@ -93,6 +94,7 @@ impl Saver {
 
     fn save(&self, mut w: Write) {
         let mut g = self.lock();
+        g.revision = g.revision.wrapping_add(1);
         match g.waiting.back_mut() {
             Some((q, None)) if q.path == w.path => {
                 w.force |= q.force;
@@ -111,9 +113,31 @@ impl Saver {
     // A later edit must never replace the snapshot a start is waiting for.
     fn tracked(&self, w: Write) -> Receipt {
         let (tx, rx) = std::sync::mpsc::channel();
-        self.lock().waiting.push_back((w, Some(tx)));
+        let mut g = self.lock();
+        g.revision = g.revision.wrapping_add(1);
+        g.waiting.push_back((w, Some(tx)));
         self.changed.notify_all();
         Receipt(rx)
+    }
+
+    // A background draft read may overlap a keystroke. Only enqueue removal if
+    // the snapshot is still current. Never hold the queue lock during the read.
+    fn remove_if(&self, path: &Path, current: impl Fn() -> bool) {
+        loop {
+            let revision = self.lock().revision;
+            if !current() {
+                return;
+            }
+            let mut g = self.lock();
+            if g.revision != revision {
+                continue;
+            }
+            g.revision = g.revision.wrapping_add(1);
+            let remove = Write { path: path.into(), bytes: None, bak: durable::Bak::None, force: false };
+            g.waiting.push_back((remove, None));
+            self.changed.notify_all();
+            return;
+        }
     }
 
     /// Waits until everything is written. False: the disk took longer than `limit`.
@@ -187,6 +211,12 @@ pub fn tracked(w: Write) -> Receipt {
     match SAVER.get_or_init(|| Saver::start(to_disk).ok()) {
         Some(s) => s.tracked(w),
         None => Receipt::failed(),
+    }
+}
+
+pub fn remove_if(path: &Path, current: impl Fn() -> bool) {
+    if let Some(saver) = SAVER.get_or_init(|| Saver::start(to_disk).ok()) {
+        saver.remove_if(path, current);
     }
 }
 
@@ -337,6 +367,25 @@ mod tests {
         go.send(()).unwrap();
         assert!(!waited, "the save waited for the disk");
         assert!(s.wait(LONG));
+    }
+
+    #[test]
+    fn a_retry_cannot_erase_an_edit_during_the_read() {
+        let (s, started, go) = slow();
+        let calls = std::cell::Cell::new(0);
+        s.remove_if(Path::new("draft"), || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                s.save(put("draft", "new edit", false));
+                return true;
+            }
+            false
+        });
+        assert_eq!(calls.get(), 2);
+        assert_eq!(started.recv_timeout(LONG).unwrap(), put("draft", "new edit", false));
+        go.send(()).unwrap();
+        assert!(s.wait(LONG));
+        assert!(started.try_recv().is_err());
     }
 
     #[test]

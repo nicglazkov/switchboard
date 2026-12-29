@@ -449,6 +449,10 @@ impl BoardView {
             })
             .collect();
         let run = pal_at(idx, runs.len()).and_then(|i| runs.into_iter().nth(i));
+        self.run_palette_action(run, window, cx);
+    }
+
+    fn run_palette_action(&mut self, run: Option<PalRun>, window: &mut Window, cx: &mut gpui::Context<Self>) {
         self.close_overlay(window, cx);
         let Some(run) = run else { return };
         match run {
@@ -514,6 +518,7 @@ impl BoardView {
             let n = items.len();
             let list_h = (n as f32 * PAL_ROW * scale + 12.).min(max_h);
             let items = std::rc::Rc::new(items);
+            let epoch = c.app.prefs_epoch;
             let list = gpui::uniform_list(
                 "pal-list",
                 n,
@@ -535,7 +540,7 @@ impl BoardView {
                             PalItem::Row(r) => {
                                 let i = ri;
                                 ri += 1;
-                                pal_row(&t, r, i, Some(i) == pal_at(this.pal_idx, rows), cx)
+                                pal_row(&t, r, i, Some(i) == pal_at(this.pal_idx, rows), epoch, cx)
                             }
                         });
                     }
@@ -671,8 +676,24 @@ fn enlarged_palette_keeps_the_footer_inside_a_short_window() {
     }
 }
 
+// Rows can reorder between painting and clicking. Only keyboard navigation uses the current index.
+fn palette_click(row: &PalRow, epoch: u64) -> impl Fn(u64) -> Option<PalRun> + use<> {
+    let run = row.run.clone();
+    move |current| (epoch == current).then(|| run.clone())
+}
+
+#[test]
+fn palette_click_keeps_the_painted_chat_after_reordering() {
+    let mut rows = ["one", "two"].map(|k| row(k, None, PalIcon::Icon(String::new()), None, PalRun::Select(k.into())));
+    let click = palette_click(&rows[0], 1);
+    rows.swap(0, 1);
+    assert!(matches!(click(1), Some(PalRun::Select(k)) if k == "one"));
+    assert!(click(2).is_none());
+}
+
 /// One palette row: its mark, its name (and the status after it), and its shortcut.
-fn pal_row(t: &Theme, r: &PalRow, i: usize, on: bool, cx: &mut gpui::Context<BoardView>) -> AnyElement {
+fn pal_row(t: &Theme, r: &PalRow, i: usize, on: bool, epoch: u64, cx: &mut gpui::Context<BoardView>) -> AnyElement {
+    let click = palette_click(r, epoch);
     let icon: AnyElement = match &r.icon {
         PalIcon::Icon(n) => ui::icon(n, 15., if on { t.ink2 } else { t.faint }).into_any_element(),
         PalIcon::Machine(m) => ui::machine_icon(m, 15., if on { t.ink2 } else { t.faint }).into_any_element(),
@@ -707,7 +728,11 @@ fn pal_row(t: &Theme, r: &PalRow, i: usize, on: bool, cx: &mut gpui::Context<Boa
                 cx.notify();
             }
         }))
-        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.pal_run(i, window, cx)))
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            if let Some(run) = click(this.app.read(cx).prefs_epoch) {
+                this.run_palette_action(Some(run), window, cx);
+            }
+        }))
         .overflow_hidden()
         .when(r.runs.is_none(), |d| d.child(icon))
         .children(r.runs.clone().map(|runs| crate::acct_ui::said_mark(t, runs, 20.)))

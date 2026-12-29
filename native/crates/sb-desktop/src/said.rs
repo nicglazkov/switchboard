@@ -79,6 +79,28 @@ fn paste_button(whole: bool, text: &str) -> &'static str {
     }
 }
 
+// Refresh and scroll restoration need only chat identity and order. Leave message text in the list.
+fn positions(chats: &[Chat]) -> Found {
+    let chats = chats
+        .iter()
+        .map(|c| Chat { machine: c.machine.clone(), sid: c.sid.clone(), last: c.last, ..Default::default() })
+        .collect();
+    Found { chats, ..Default::default() }
+}
+
+// A click needs one match, not a copy of every other match for each button.
+fn preview_chat(c: &Chat) -> Chat {
+    Chat {
+        machine: c.machine.clone(),
+        sid: c.sid.clone(),
+        label: c.label.clone(),
+        agent: c.agent.clone(),
+        title: c.title.clone(),
+        folder: c.folder.clone(),
+        ..Default::default()
+    }
+}
+
 impl SaidView {
     pub fn leave_messages(&mut self) {
         self.repeat = Default::default();
@@ -158,7 +180,7 @@ impl SaidView {
         self.repeat = Default::default();
         let wanted = std::sync::Arc::downgrade(&self.repeat);
         let (seq, more, q) = (self.seq, before.is_some(), self.query.clone());
-        let had = if quiet { self.found.chats.clone() } else { Vec::new() };
+        let had = if quiet { positions(&self.found.chats).chats } else { Vec::new() };
         let core = self.app.read(cx).core.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -201,10 +223,10 @@ impl SaidView {
             }
             Ok(f) if quiet => {
                 let mut top = self.list.logical_scroll_top();
-                let old = self.found.clone();
+                let old = (top.item_ix > 0 || top.offset_in_item > px(0.)).then(|| positions(&self.found.chats));
                 self.found.renew(f);
                 // (somebody at the very top wants to see what is newest)
-                if top.item_ix > 0 || top.offset_in_item > px(0.) {
+                if let Some(old) = old {
                     top.item_ix = old.place_in(top.item_ix, &self.found.chats);
                 }
                 self.list.reset(self.found.chats.len());
@@ -214,7 +236,7 @@ impl SaidView {
             Ok(f) => {
                 (self.found, self.here, self.error) = (f, true, None);
                 self.list.reset(self.found.chats.len());
-                let first = self.found.chats.first().and_then(|c| Some((c.clone(), c.hits.first()?.clone())));
+                let first = self.found.chats.first().and_then(|c| Some((preview_chat(c), c.hits.first()?.clone())));
                 match first {
                     Some((chat, hit)) => self.show(chat, hit, cx),
                     None => self.open = None,
@@ -372,7 +394,7 @@ impl SaidView {
         let (text, marks) = h.line();
         let who = if h.yours() { "You" } else { chat.agent_name() };
         let hover = t.hover;
-        let (c2, h2) = (chat.clone(), h.clone());
+        let (c2, h2) = (preview_chat(chat), h.clone());
         ui::focusable(div().id(SharedString::from(format!("said-{key}-{n}-{}", h.o))), t)
             .debug_selector(move || format!("said-hit-{n}"))
             .role(Role::Button)
@@ -889,6 +911,20 @@ mod tests {
         };
         let chats: Vec<_> = (from..from + n).map(chat).collect();
         found(serde_json::json!({"total": 90, "chats": chats, "next": next}))
+    }
+
+    #[test]
+    fn a_refresh_and_preview_leave_other_matches_in_the_list() {
+        let results = some(10, 30, None);
+        let old = positions(&results.chats);
+        assert_eq!(old.place_in(2, &some(5, 35, None).chats), 7);
+        assert_eq!(old.chats[29].last, results.chats[29].last);
+        assert!(old.chats.iter().all(|c| c.hits.is_empty()));
+        let first = &results.chats[0];
+        let preview = preview_chat(first);
+        assert_eq!(preview.key(), first.key());
+        assert_eq!(preview.title(), first.title());
+        assert!(preview.hits.is_empty() && !first.hits.is_empty());
     }
 
     fn reading(mut f: Found) -> Found {

@@ -387,7 +387,8 @@ impl Resolver {
 }
 
 /// POST /api/new
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct NewRequest {
     pub machine: String,
     pub folder: String,
@@ -438,7 +439,8 @@ pub struct NewRequest {
 }
 
 /// A Codex chat's start options (server/flags.py parse_codex). Only what is set is sent.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct CodexOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -488,6 +490,17 @@ impl Tools {
     }
 }
 
+impl<'de> serde::Deserialize<'de> for Tools {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
+        match value {
+            serde_json::Value::Null => Ok(Self::None),
+            serde_json::Value::String(s) if s == "auto" => Ok(Self::Auto),
+            other => serde_json::from_value(other).map(Self::Pick).map_err(serde::de::Error::custom),
+        }
+    }
+}
+
 impl Serialize for Tools {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -499,7 +512,8 @@ impl Serialize for Tools {
 }
 
 /// POST /api/continue
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ContinueRequest {
     pub machine: String,
     pub sid: String,
@@ -1247,6 +1261,17 @@ impl Client {
         data: &[u8],
         sent: &std::sync::atomic::AtomicU64,
     ) -> Result<crate::api::ApiUpload, CoreError> {
+        self.upload_once(machine, name, data, sent, &crate::talk::new_id())
+    }
+
+    pub fn upload_once(
+        &self,
+        machine: &str,
+        name: &str,
+        data: &[u8],
+        sent: &std::sync::atomic::AtomicU64,
+        id: &str,
+    ) -> Result<crate::api::ApiUpload, CoreError> {
         use std::sync::atomic::Ordering;
         self.with_base(|base| {
             sent.store(0, Ordering::Relaxed);
@@ -1265,6 +1290,7 @@ impl Client {
                 .stream_agent
                 .post(&url)
                 .header("X-Switchboard", "1")
+                .header("X-Request-Id", id)
                 .header("Content-Type", "application/octet-stream")
                 .header("Content-Length", &data.len().to_string())
                 .send(ureq::SendBody::from_reader(&mut reader))
@@ -1857,7 +1883,20 @@ impl Client {
         self.get_json(&format!("/api/summary/{}/{}", enc(machine), enc(sid)))
     }
 
-    /// v2: rename a chat (the machine writes it into a stopped chat's transcript too).
+    /// Stop returns an optional job. Rename returns an optional note from the helper.
+    pub fn desktop_action(&self, body: &serde_json::Value, id: &str) -> Result<Option<String>, CoreError> {
+        self.with_base(|base| {
+            let (status, out) = self.post_raw_as(base, "/api/action", body, Some(id))?;
+            check(status, &out)?;
+            let reply: serde_json::Value =
+                serde_json::from_slice(&out).map_err(|_| CoreError::Bad("No answer. Check the chat.".into()))?;
+            if reply["ok"] != true {
+                return Err(CoreError::Bad("Check the chat before trying again.".into()));
+            }
+            if body["verb"] == "rename" { Ok(action_note(&out)) } else { Ok(parse_reply(&out)?.job) }
+        })
+    }
+
     pub fn rename(&self, machine: &str, sid: &str, name: &str) -> Result<Option<String>, CoreError> {
         let body = ActionBody {
             machine,
@@ -2029,7 +2068,7 @@ impl Client {
         self.with_base(|base| {
             let (status, out) = self.post_raw_as(base, "/api/new", req, Some(id))?;
             check(status, &out)?;
-            parse_reply(&out)
+            chat_receipt(&out)
         })
     }
 
@@ -2367,7 +2406,7 @@ impl Client {
     }
 
     pub fn continue_session(&self, req: &ContinueRequest) -> Result<ApiPostReply, CoreError> {
-        self.with_base(|base| parse_reply(&self.post_json(base, "/api/continue", req)?))
+        self.with_base(|base| chat_receipt(&self.post_json(base, "/api/continue", req)?))
     }
 
     pub fn continue_preview(&self, req: &ContinueRequest) -> Result<crate::handover::Preview, CoreError> {
@@ -3124,7 +3163,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let client = client_at(&format!("http://{}", listener.local_addr().unwrap()));
         let server = thread::spawn(move || {
-            for stream in listener.incoming().take(6) {
+            for stream in listener.incoming().take(8) {
                 let mut stream = stream.unwrap();
                 let mut reader = std::io::BufReader::new(&stream);
                 let headers: Vec<_> = reader
@@ -3136,7 +3175,10 @@ mod tests {
                 if let Some(size) = headers.iter().find_map(|l| l.strip_prefix("content-length:")) {
                     reader.read_exact(&mut vec![0; size.trim().parse().unwrap()]).unwrap();
                 }
-                let expected = if headers[0].starts_with("post /api/prep ") {
+                let action = headers[0].starts_with("post /api/action ");
+                let expected = if action {
+                    "x-request-id: 0123456789abcdef0123456789abcdee"
+                } else if headers[0].starts_with("post /api/prep ") {
                     "x-request-id: 0123456789abcdef0123456789abcdef"
                 } else if headers[0].starts_with("post /api/later ") {
                     "x-request-id: 0123456789abcdef0000000000000000"
@@ -3144,7 +3186,9 @@ mod tests {
                     "x-request-id: fedcba9876543210fedcba9876543210"
                 };
                 assert!(headers.iter().any(|l| l == expected));
-                let reply = if headers[0].starts_with("post /api/prep ") {
+                let reply = if action {
+                    r#"{"ok":true,"job":"stop-1"}"#
+                } else if headers[0].starts_with("post /api/prep ") {
                     r#"{"ok":true}"#
                 } else if headers[0].starts_with("post /api/later ") {
                     r#"{"ok":true,"items":[]}"#
@@ -3170,6 +3214,9 @@ mod tests {
         };
         for _ in 0..2 {
             assert!(client.prep_run(&req, "0123456789abcdef0123456789abcdef").unwrap().ok);
+            let stop = serde_json::json!({"verb":"stop","machine":"desk","sid":"a","when":"idle"});
+            let result = client.desktop_action(&stop, "0123456789abcdef0123456789abcdee").unwrap();
+            assert_eq!(result.as_deref(), Some("stop-1"));
             let retry = serde_json::json!({"op":"retry","id":"q-1"});
             client.later_receipt(&retry, Some("0123456789abcdef0000000000000000")).unwrap();
             client.schedules_receipt(&serde_json::json!({"op":"create"}), "fedcba9876543210fedcba9876543210").unwrap();

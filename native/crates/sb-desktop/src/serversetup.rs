@@ -1203,7 +1203,7 @@ impl BoardView {
         let node = app.keys.node.as_ref().and_then(|n| n.machine.clone());
         let all = &app.snap.machines;
         let known = |n: &String| all.iter().any(|m| m.name == *n);
-        node.or_else(|| crate::library::this_mac().map(str::to_string))
+        node.or_else(|| app.lib_machine.clone().filter(|_| cfg!(target_os = "macos")))
             .filter(known)
             .or_else(|| (all.len() == 1).then(|| all[0].name.clone()))
     }
@@ -2543,6 +2543,18 @@ mod tests {
             v.update(cx, |v, cx| v.setup_enter(cx));
             assert_eq!(page(&v, cx), Some(Page::Connections));
         }
+    }
+
+    #[gpui::test]
+    fn tab_then_enter_returns_to_setup_with_the_picks(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        picked(&v, cx);
+        cx.simulate_keystrokes("escape tab");
+        let key = gpui::Keystroke::parse("enter").unwrap();
+        cx.simulate_event(gpui::KeyDownEvent { keystroke: key.clone(), is_held: false, prefer_character_input: false });
+        cx.simulate_event(gpui::KeyUpEvent { keystroke: key });
+        cx.run_until_parked();
+        v.read_with(cx, |v, _| assert!(v.confirm.is_none() && v.setup_unsaved()));
     }
 
     #[gpui::test]

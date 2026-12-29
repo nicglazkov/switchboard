@@ -215,6 +215,7 @@ impl Render for TermWindow {
         let mut keys = gpui::KeyContext::new_with_defaults();
         keys.add("TermWindow");
         *self.voice.read(cx).target.borrow_mut() = self.tab.read(cx).key.clone().filter(|key| !key.is_empty());
+        self.voice.update(cx, |v, cx| v.sync_focus(window, cx));
         keys.add(self.voice.read(cx).key(cx));
         let body = div()
             .key_context(keys)

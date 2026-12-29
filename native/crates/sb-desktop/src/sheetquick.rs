@@ -65,7 +65,7 @@ impl NewSheet {
     }
 
     pub fn is_sending(&self) -> bool {
-        self.sending || self.uploading || self.queued_files.is_some()
+        self.sending || self.upload_batches > 0 || self.queued_files.is_some()
     }
 
     pub fn message_focused(&self, window: &Window, cx: &App) -> bool {
@@ -80,7 +80,7 @@ impl NewSheet {
     /// Enter in the box. Unlike in the sheet, nothing typed starts nothing: Enter is too easy to press.
     /// After a start that got no answer the chat may well be running, so then only the button sends it again.
     pub fn start_quick(&mut self, clicked: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let typed = !self.msg.read(cx).value().trim().is_empty();
+        let typed = !self.message_text(cx).trim().is_empty();
         if typed && self.trust_ask.is_none() && (clicked || !self.in_doubt(cx)) {
             self.start(window, cx);
         }
@@ -142,21 +142,39 @@ impl NewSheet {
         cx: &mut Context<Self>,
     ) {
         let home = self.app.read(cx).chat_home();
-        if self.home != home || self.sending || self.uploading {
+        if self.home != home || self.sending || self.upload_batches > 0 {
             self.file_error = Some("Files were not added. Try attaching them again.".into());
             cx.notify();
             return;
+        }
+        // A queued transfer can already have files that need attaching again.
+        if self.queued_files.is_none() {
+            self.file_error = None;
         }
         if self.is_auto() || self.queued_files.is_some() {
             let queued =
                 self.queued_files.get_or_insert_with(|| QueuedFiles { home, files: Vec::new(), images: Vec::new() });
             queued.files.extend(files);
             queued.images.extend(image);
-            self.file_error = None;
             cx.notify();
             return;
         }
         self.upload_quick(files, image.into_iter().collect(), window, cx);
+    }
+
+    // Reattaching on a new computer can overlap the previous computer's last batch.
+    fn finish_upload_batch(&mut self) {
+        self.upload_batches -= 1;
+    }
+
+    fn attachment_error(&mut self, error: String) {
+        match &mut self.file_error {
+            Some(previous) => {
+                previous.push(' ');
+                previous.push_str(&error);
+            }
+            None => self.file_error = Some(error),
+        }
     }
 
     fn upload_quick(
@@ -167,58 +185,93 @@ impl NewSheet {
         cx: &mut Context<Self>,
     ) {
         if self.offline(cx) {
-            self.file_error = Some(format!("{} is offline. Attach files when it reconnects.", self.label(cx)));
+            self.attachment_error(format!("{} is offline. Attach files when it reconnects.", self.label(cx)));
             cx.notify();
             return;
         }
         let home = self.app.read(cx).chat_home();
-        self.uploading = true;
-        self.file_error = None;
+        self.upload_batches += 1;
         cx.notify();
         let machine = self.machine.clone();
         let core = self.app.read(cx).page_core.clone();
+        let app = self.app.clone();
+        let names = files
+            .iter()
+            .map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string())
+            .chain(images.iter().map(|(name, _)| name.clone()));
+        let used: usize = self.upload_bytes.values().map(|(_, bytes)| bytes.len()).sum();
+        let mut room = (crate::term::upload::MAX as usize).saturating_sub(used);
+        let ids: Vec<_> = app.update(cx, |s, cx| names.map(|n| s.work_notice("Upload", n, cx)).collect());
         cx.spawn_in(window, async move |this, cx| {
             let target = machine.clone();
-            let (paths, failed) = cx
+            let tokens = ids.clone();
+            let (paths, failed, mut unsure, mut retained) = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut paths = Vec::new();
-                    let mut failed = false;
+                    let mut retained = HashMap::new();
+                    let mut unsure = std::collections::HashMap::new();
                     let files = files.into_iter().map(|file| {
-                        let name = file.file_name()?.to_str()?.to_owned();
-                        Some((name, crate::term::upload::read_file(&file).ok()?))
-                    });
-                    for item in files.chain(images.into_iter().map(Some)) {
-                        let Some((name, bytes)) = item else {
-                            failed = true;
-                            continue;
+                        let name = file.file_name().unwrap_or_default();
+                        let data = match name.to_str() {
+                            Some(_) => crate::term::upload::read_file(&file),
+                            None => Err("Rename the file and attach it again.".into()),
                         };
-                        if bytes.is_empty() || bytes.len() as u64 > crate::term::upload::MAX {
-                            failed = true;
-                            continue;
-                        }
-                        let sent = std::sync::atomic::AtomicU64::new(0);
-                        match core.upload(&target, &name, &bytes, &sent) {
-                            Ok(file) => paths.push(file.path),
-                            Err(_) => failed = true,
-                        }
-                    }
-                    (paths, failed)
+                        (name.to_string_lossy().into_owned(), data)
+                    });
+                    let items = files.chain(images.into_iter().map(|(name, data)| (name, Ok(data))));
+                    let (paths, failed) = attachment_results(items.zip(tokens).map(|((name, data), token)| {
+                        let result = data.and_then(|bytes| {
+                            if bytes.is_empty() {
+                                return Err("Choose a file that isn't empty.".into());
+                            }
+                            if bytes.len() as u64 > crate::term::upload::MAX {
+                                return Err("Choose a file no larger than 20 MB.".into());
+                            }
+                            let sent = std::sync::atomic::AtomicU64::new(0);
+                            let result = core.upload_once(&target, &name, &bytes, &sent, &token);
+                            if let Ok(file) = &result {
+                                if bytes.len() <= room {
+                                    room -= bytes.len();
+                                    retained.insert(file.path.clone(), (name.clone(), bytes));
+                                }
+                            } else if matches!(sb_core::talk::outcome(&result), sb_core::talk::Outcome::Unsure) {
+                                unsure.insert(token, (target.clone(), bytes));
+                            }
+                            result.map(|file| file.path).map_err(|e| e.to_string())
+                        });
+                        (name, result)
+                    }));
+                    (paths, failed, unsure, retained)
                 })
                 .await;
+            app.update(cx, |a, cx| {
+                for id in ids {
+                    a.upload_result(&id, unsure.remove(&id), cx);
+                }
+            });
             let _ = this.update_in(cx, |s, window, cx| {
-                s.uploading = false;
-                if !same_destination((&machine, &home), (&s.machine, &s.app.read(cx).chat_home())) {
-                    s.file_error = Some("Computer changed. Attach the files again.".into());
-                } else {
-                    s.uploads.extend(paths.iter().cloned());
-                    let text = append_paths(&s.msg.read(cx).value(), &paths);
+                s.finish_upload_batch();
+                if home != s.app.read(cx).chat_home() {
+                    s.file_error = Some("Home changed. Attach the files again.".into());
+                    return cx.notify();
+                }
+                if machine != s.machine {
+                    let room_exceeded = retained.len() < paths.len();
+                    for file in paths.iter().filter_map(|path| retained.remove(path)) {
+                        s.queue_upload(file);
+                    }
+                    if room_exceeded {
+                        s.attachment_error("Computer changed. Attach the remaining files again.".into());
+                    }
+                } else if !paths.is_empty() {
+                    let text = append_paths(&s.message_text(cx), &paths);
+                    s.upload_bytes.extend(retained);
+                    s.uploads.extend(paths);
                     s.msg.update(cx, |m, cx| m.set_value(text, window, cx));
                     s.keep_draft(cx);
-                    if failed {
-                        s.file_error =
-                            Some("Some files could not be attached. Check the paths and the 20 MB limit.".into());
-                    }
+                }
+                if let Some(error) = failed {
+                    s.attachment_error(error);
                 }
                 cx.notify();
             });
@@ -226,7 +279,62 @@ impl NewSheet {
         .detach();
     }
 
-    fn file_targets(&self, t: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
+    // The editor needs a Window, but destination changes can also come from account or agent picks.
+    // Drafts, previews and sends use the cleaned text even before the next paint.
+    pub(super) fn message_text(&self, cx: &App) -> String {
+        let mut text = self.msg.read(cx).value().to_string();
+        for path in &self.retired_paths {
+            text = without_upload(&text, path);
+        }
+        text
+    }
+
+    pub(super) fn sync_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.retired_paths.is_empty() {
+            let text = self.message_text(cx);
+            self.retired_paths.clear();
+            self.msg.update(cx, |m, cx| m.set_value(text, window, cx));
+        }
+    }
+
+    fn queue_upload(&mut self, file: (String, Vec<u8>)) {
+        let queue = self.queued_files.get_or_insert_with(|| QueuedFiles {
+            home: self.home.clone(),
+            files: Vec::new(),
+            images: Vec::new(),
+        });
+        queue.images.push(file);
+    }
+
+    pub(super) fn move_attachments(&mut self, cx: &App) {
+        if self.uploads.is_empty() {
+            return;
+        }
+        let mut text = self.message_text(cx);
+        let mut missing = Vec::new();
+        for path in std::mem::take(&mut self.uploads) {
+            if !has_path(&text, &path) {
+                continue;
+            }
+            text = without_upload(&text, &path);
+            if let Some(file) = self.upload_bytes.remove(&path) {
+                self.queue_upload(file);
+            } else {
+                missing.push(path.rsplit(['/', '\\']).next().unwrap_or_default().to_owned());
+            }
+            self.retired_paths.push(path);
+        }
+        self.upload_bytes.clear();
+        if !missing.is_empty() {
+            self.attachment_error(format!("Computer changed. Attach these files again: {}", missing.join(", ")));
+        }
+    }
+
+    pub(super) fn file_targets(&self, t: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
+        // Offer the whole batch once the upload in progress has returned.
+        if self.upload_batches > 0 {
+            return None;
+        }
         let pending = self.queued_files.as_ref()?;
         let app = self.app.read(cx);
         let mut row = div().flex().items_center().flex_wrap().gap(px(sb_core::chat_states::GAP));
@@ -258,19 +366,27 @@ impl NewSheet {
                     .aria_label(label.clone())
                     .child(label)
                     .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
-                        let Some((folder, false)) = s.target(cx) else { return };
+                        let folder = if s.is_auto() {
+                            let Some((folder, false)) = s.target(cx) else { return };
+                            Some(folder)
+                        } else {
+                            None
+                        };
                         let app = s.app.read(cx);
-                        if (!s.is_auto() && s.machine != name)
+                        if s.upload_batches > 0
+                            || (!s.is_auto() && s.machine != name)
                             || app.snap.machine(&name).and_then(|m| m.online) != Some(true)
                             || !s.queued_files.as_ref().is_some_and(|q| q.home == app.chat_home())
                         {
                             return;
                         }
                         let Some(q) = s.queued_files.take() else { return };
-                        s.set_machine(name.clone(), cx);
-                        s.newf.update(cx, |n, cx| n.set_value("", window, cx));
-                        s.newf_auto = false;
-                        s.pick_folder(folder, cx);
+                        if let Some(folder) = folder {
+                            s.set_machine(name.clone(), cx);
+                            s.newf.update(cx, |n, cx| n.set_value("", window, cx));
+                            s.newf_auto = false;
+                            s.pick_folder(folder, cx);
+                        }
                         s.upload_quick(q.files, q.images, window, cx);
                     })),
             );
@@ -292,7 +408,7 @@ impl NewSheet {
     pub(super) fn has_uploads(&self, cx: &App) -> bool {
         !self.uploads.is_empty() && {
             let message = self.msg.read(cx).value();
-            self.uploads.iter().any(|path| message.contains(path.as_str()))
+            self.uploads.iter().any(|path| has_path(&message, path))
         }
     }
 
@@ -511,7 +627,7 @@ impl NewSheet {
                     .child(
                         ui::line_btn(&t, "quick-files", 30.)
                             .aria_label("Attach files")
-                            .child(if self.uploading { "Uploading…" } else { "Attach files" })
+                            .child(if self.upload_batches > 0 { "Uploading…" } else { "Attach files" })
                             .on_click(cx.listener(|s, _: &ClickEvent, window, cx| {
                                 let original = (s.machine.clone(), s.home.clone());
                                 let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
@@ -620,6 +736,89 @@ fn a_pasted_file_stays_on_its_computer_and_home() {
     assert!(!same_destination(("a", "one"), ("b", "one")));
 }
 
+fn attachment_results(items: impl Iterator<Item = (String, Result<String, String>)>) -> (Vec<String>, Option<String>) {
+    let mut paths = Vec::new();
+    let mut error = None;
+    let mut more = 0;
+    for (name, result) in items {
+        match result {
+            Ok(path) => paths.push(path),
+            Err(why) if error.is_none() => error = Some(format!("Couldn't attach {name}. {why}")),
+            Err(_) => more += 1,
+        }
+    }
+    if let Some(first) = &mut error {
+        match more {
+            0 => {}
+            1 => first.push_str(" One other file failed."),
+            n => first.push_str(&format!(" {n} other files failed.")),
+        }
+    }
+    (paths, error)
+}
+
+#[test]
+fn a_failed_attachment_keeps_the_reason_and_later_successes() {
+    let (paths, error) = attachment_results(
+        [
+            ("notes".into(), Err("Choose the files inside it.".into())),
+            ("a.txt".into(), Ok("files/a.txt".into())),
+            ("b.txt".into(), Err("Offline.".into())),
+            ("c.txt".into(), Ok("files/c.txt".into())),
+        ]
+        .into_iter(),
+    );
+    assert_eq!(paths, vec!["files/a.txt", "files/c.txt"]);
+    assert_eq!(error.as_deref(), Some("Couldn't attach notes. Choose the files inside it. One other file failed."));
+}
+
+// An edited filename or a longer path typed by hand is not the attachment.
+fn path_at(text: &str, start: usize, path: &str) -> bool {
+    let before = &text[..start];
+    let mut after = text[start + path.len()..].chars();
+    !path.is_empty()
+        && before.chars().next_back().is_none_or(|c| c.is_whitespace() || "(\"'[`".contains(c))
+        && after.next().is_none_or(|c| {
+            c.is_whitespace()
+                || ")\"']`".contains(c)
+                || (".,;:".contains(c) && after.next().is_none_or(char::is_whitespace))
+        })
+}
+
+pub(super) fn has_path(text: &str, path: &str) -> bool {
+    text.match_indices(path).any(|(i, _)| path_at(text, i, path))
+}
+
+fn without_upload(text: &str, path: &str) -> String {
+    let mut out = String::new();
+    let mut first = true;
+    for line in text.split('\n') {
+        if line == path {
+            continue;
+        }
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        let mut from = 0;
+        for (i, _) in line.match_indices(path) {
+            if path_at(line, i, path) {
+                out.push_str(&line[from..i]);
+                from = i + path.len();
+            }
+        }
+        out.push_str(&line[from..]);
+    }
+    out
+}
+
+#[test]
+fn removing_an_attachment_preserves_longer_typed_paths() {
+    let text = "/a b\nSee /a b, /a b.bak and /other/a b";
+    assert_eq!(without_upload(text, "/a b"), "See , /a b.bak and /other/a b");
+    assert!(!has_path("/a b.bak", "/a b"));
+}
+
 fn append_paths(message: &str, paths: &[String]) -> String {
     let mut out = message.to_owned();
     for path in paths {
@@ -642,6 +841,77 @@ mod tests {
     use super::*;
 
     #[gpui::test]
+    fn first_batch_finishing_does_not_enable_start(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| NewSheet::quick(app.clone(), window, cx));
+        w.update(cx, |s, _, _| {
+            s.upload_batches = 2;
+            s.finish_upload_batch();
+            assert!(s.is_sending());
+            s.finish_upload_batch();
+            assert!(!s.is_sending());
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn switching_computers_retires_paths_before_saving_or_sending(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| NewSheet::quick(app.clone(), window, cx));
+        w.update(cx, |s, window, cx| {
+            s.whole(window, cx);
+            s.set_machine("desk".into(), cx);
+            let cached = "/uploads/a.txt".to_string();
+            let restored = r"C:\Uploads\b.txt".to_string();
+            let first = "/short".to_string();
+            let text = format!("Read these\n{first}\n{cached}\n{restored}\nKeep this /removed.txt");
+            s.msg.update(cx, |m, cx| m.set_value(text.clone(), window, cx));
+            s.uploads = vec![first.clone(), cached.clone(), restored, "/removed".into()];
+            s.upload_bytes.insert(first, ("short".into(), vec![1]));
+            s.upload_bytes.insert(cached, ("a.txt".into(), vec![3, 4]));
+            s.set_machine("desk".into(), cx);
+            assert_eq!(s.draft(cx).msg, text);
+            s.set_machine("laptop".into(), cx);
+            let draft = s.draft(cx);
+            assert!(draft.uploads.is_empty());
+            assert_eq!(draft.msg, "Read these\nKeep this /removed.txt");
+            assert_eq!(
+                s.queued_files.as_ref().unwrap().images,
+                vec![("short".to_string(), vec![1u8]), ("a.txt".to_string(), vec![3u8, 4])]
+            );
+            let warning = s.file_error.as_deref().unwrap();
+            assert!(warning.contains("b.txt") && !warning.contains("removed"));
+            s.sync_attachments(window, cx);
+            assert_eq!(s.msg.read(cx).value().to_string(), draft.msg);
+            s.pick_auto(cx);
+            assert_eq!(s.queued_files.as_ref().unwrap().images.len(), 2);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn moving_part_of_a_batch_keeps_the_missing_file_warning(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| NewSheet::quick(app, window, cx));
+        w.update(cx, |s, window, cx| {
+            s.msg.update(cx, |m, cx| m.set_value("Read these\n/old.txt\n/new.txt", window, cx));
+            s.uploads = vec!["/old.txt".into(), "/new.txt".into()];
+            s.upload_bytes.insert("/new.txt".into(), ("new.txt".into(), vec![1]));
+            s.set_machine("offline-target".into(), cx);
+            s.attach_quick(vec!["more.txt".into()], None, window, cx);
+            assert!(s.file_error.as_deref().unwrap().contains("old.txt"));
+            let batch = s.queued_files.take().unwrap();
+            assert_eq!((batch.files.len(), batch.images.len()), (1, 1));
+            assert!(s.offline(cx));
+            s.upload_quick(batch.files, batch.images, window, cx);
+            let warning = s.file_error.as_deref().unwrap();
+            assert!(warning.contains("old.txt") && warning.contains("is offline"));
+            assert_eq!(s.message_text(cx), "Read these");
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
     fn auto_files_wait_for_a_destination_and_keep_the_prompt(cx: &mut gpui::TestAppContext) {
         let app = cx.update(crate::state::init_for_test);
         let w = cx.add_window(|window, cx| NewSheet::quick(app.clone(), window, cx));
@@ -657,7 +927,7 @@ mod tests {
             assert!(s.has_uploads(cx));
             assert_eq!(s.draft(cx).uploads, vec!["Read this".to_string()]);
             assert!(!s.can_start(cx));
-            assert!(!s.uploading);
+            assert_eq!(s.upload_batches, 0);
             let old = s.home.clone();
             s.home = "other".into();
             let seq = s.prev_seq;

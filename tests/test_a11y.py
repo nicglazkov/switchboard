@@ -126,11 +126,25 @@ class DesktopA11yTest(unittest.TestCase):
             for token in required:
                 self.assertIn(token, block, f'{fn_name} in ui.rs must include {token}')
 
+    def test_voice_preferences_live_in_chat_settings(self):
+        call = (DESKTOP / "voice/mod.rs").read_text(encoding="utf-8")
+        settings = (DESKTOP / "settings.rs").read_text(encoding="utf-8")
+        for text in ('"voice-helper"', '"Press each turn"', 'Talk shortcut {k}'):
+            self.assertNotIn(text, call)
+            self.assertIn(text, settings)
+        self.assertIn('.child(self.voice_settings(t, cx))', settings)
+        self.assertIn('The shortcut and board helper change now.', settings)
+        self.assertIn('.id("call-chats")', call)
+        self.assertIn('.id("call-words")', call)
+        self.assertIn('.aria_expanded(self.selecting)', call)
+        self.assertIn('focus_count_once(&count.focus_once, in_panel)', call)
+
     def test_desktop_choice_names_and_spoken_changes(self):
         for file, ids in {
             "sheetquick.rs": ("attach-{name}", "cancel-files", "quick-other-account", "quick-target",
                               "hb-start", "hb-more"),
-            "voice/mod.rs": ("call-count", "voice-helper"),
+            "voice/mod.rs": ("call-target", "call-pick", "call-count", "voice-clear-copy", "voice-mute", "voice-close"),
+            "settings.rs": ("voice-helper",),
             "settings_projects.rs": ("project-{revision}-{index}",),
             "waiting.rs": ("wt-open",),
             "lanes.rs": ("fo-moved-{fid1}", "fo-orig-{fid2}", "fo-both-moved-{fid3}", "fo-both-orig-{fid4}"),
@@ -143,9 +157,9 @@ class DesktopA11yTest(unittest.TestCase):
                     self.assertIn(marker, source)
                     button = source.split(marker, 1)[1].split(".on_click(", 1)[0]
                     self.assertIn(".aria_label(", button)
-            if file != "inspector.rs":
+            if file not in ("inspector.rs", "settings.rs"):
                 self.assertIn("ui::spoken(", source)
-            if file in ("voice/mod.rs", "settings_projects.rs"):
+            if file in ("settings.rs", "settings_projects.rs"):
                 self.assertIn("Role::CheckBox", source)
                 self.assertIn(".aria_toggled(", source)
         helper = (DESKTOP / "ui.rs").read_text(encoding="utf-8").split("pub fn spoken(", 1)[1][:600]
@@ -333,6 +347,48 @@ class DesktopA11yTest(unittest.TestCase):
         for _, name, args, methods in _controls(source):
             if name == 'btn' and args.startswith('&t,'):
                 self.assertIn('aria_label', dict(methods))
+
+    def test_start_reports_busy_and_unavailable_and_retry_is_an_action(self):
+        sheet = (DESKTOP / 'sheet.rs').read_text(encoding='utf-8')
+        controls = [(name, args, dict(chain)) for _, name, args, chain in _controls(sheet)]
+        start = next(fields for name, args, fields in controls if name == 'ui::primary_btn' and '"nw-go"' in args)
+        for state in ('self.sending', 'Start, unavailable', 'Schedule chat, unavailable'):
+            self.assertIn(state, start['aria_label'])
+        self.assertTrue(any(name == 'ui::line_btn' and '"queue-ack"' in args
+                            and 'two chats' in fields['aria_label'] for name, args, fields in controls))
+
+    def test_dialog_focus_and_names(self):
+        board = (DESKTOP / 'view.rs').read_text(encoding='utf-8')
+        controls = {dict(chain).get('id'): dict(chain) for _, _, _, chain in _controls(board)}
+        for name in ('"busy-ask"', '"move-ask"', '"trust-ask"'):
+            fields = controls[name]
+            self.assertEqual(fields['role'], 'gpui::Role::Dialog')
+            self.assertEqual(fields['track_focus'], '&self.question_focus')
+            self.assertFalse(_empty_name(fields['aria_label']))
+        self.assertIn('self.sheet_from = window.focused(cx)', board)
+        self.assertIn('self.sheet_from.take()', board)
+        for file, role, label in (
+            ('sheet.rs', 'Dialog', 'New chat'),
+            ('settings.rs', 'TabList', 'Settings pages'),
+            ('chatpage.rs', 'Group', 'Chat messages and reply'),
+        ):
+            source = (DESKTOP / file).read_text(encoding='utf-8')
+            self.assertTrue(any(dict(chain).get('role') == 'gpui::Role::' + role
+                                and dict(chain).get('aria_label') == f'"{label}"'
+                                for _, _, _, chain in _controls(source)), file)
+
+    def test_talk_has_focus_and_reports_mute_and_selected_chat(self):
+        voice = (DESKTOP / 'voice/mod.rs').read_text(encoding='utf-8')
+        chains = [(args, dict(chain)) for _, _, args, chain in _controls(voice)]
+        mute = next(fields for args, fields in chains if '"voice-mute"' in args and 'role' in fields
+                    and fields['role'] == 'gpui::Role::Switch')
+        self.assertEqual(mute['aria_label'], '"Mute microphone"')
+        self.assertIn('c.mind.muted', mute['aria_toggled'])
+        self.assertTrue(any('"call-pick"' in args and fields.get('aria_selected') == 'key == c.key'
+                            for args, fields in chains))
+        self.assertIn('window.focus(&previous, cx)', voice)
+        for file in ('view.rs', 'place.rs'):
+            self.assertIn('sync_focus(window, cx)', (DESKTOP / file).read_text(encoding='utf-8'))
 
     def test_update_chip_has_a_button_role_and_live_label(self):
         chip = (DESKTOP / 'update.rs').read_text(encoding='utf-8').split('.id("update-chip")')[1].split('.on_click')[0]

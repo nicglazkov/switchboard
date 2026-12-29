@@ -4,7 +4,7 @@ import json, unittest
 from unittest import mock
 from tests.helpers import until
 from tests.test_acp_chats import NO_JOB
-from tests.test_agy_model import NO_WIN, ModelBase
+from tests.test_agy_model import ModelBase
 
 
 class ModeTest(ModelBase):
@@ -56,7 +56,6 @@ class ModeTest(ModelBase):
         self.assertEqual(self.order(), ['new', 'mode=default', 'prompt', 'mode=default', 'prompt'])
         self.assertEqual(self.lines(sid)[-1], 'text: You wrote: more')
 
-    @NO_WIN
     def test_after_a_change_of_model(self):
         sid = self.start('hello')
         self.quiet(sid)

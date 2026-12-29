@@ -137,11 +137,16 @@ impl NewSheet {
         if self.agy_takes_model(cx) { self.agy_pick.sends() } else { (None, None) }
     }
 
+    fn picked_here(&self) -> bool {
+        let p = &self.agy_pick;
+        self.agy == p.agent && p.machine == self.machine && !p.model.is_empty()
+    }
+
     /// A model is picked, and nobody knows yet if this computer has it.
     pub(super) fn agy_model_waits(&self, cx: &App) -> bool {
         let p = &self.agy_pick;
         let known = p.machine == self.machine && matches!(p.list, List::Have(_) | List::Failed);
-        !p.model.is_empty() && !known && self.agy_takes_model(cx)
+        if self.agy_takes_model(cx) { !p.model.is_empty() && !known } else { self.picked_here() }
     }
 
     /// ", Gemini Neon, high effort" for the line that says where the chat starts.
@@ -197,6 +202,16 @@ impl NewSheet {
         let dim =
             |text: String| ui::wrap(text).text_size(crate::ui::font(12.)).line_height(relative(1.4)).text_color(t.dim);
         if !self.agy_takes_model(cx) {
+            if self.picked_here() {
+                let reset = ui::line_btn(t, "nw-agy-default", 28.)
+                    .role(Role::Button)
+                    .child("Use default")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.agy_use_model(String::new(), cx)));
+                let note = dim(format!("Can’t check {} on {} right now.", self.agy_pick.shown(), self.label(cx)));
+                return Some(
+                    Self::field(t, "Model", div().flex().flex_col().child(note).child(reset)).into_any_element(),
+                );
+            }
             let m = self.app.read(cx).snap.machine(&self.machine)?;
             return Some(Self::field(t, "Model", dim(handover::no_pick(m, agent))).into_any_element());
         }
@@ -369,7 +384,7 @@ mod tests {
 
     #[gpui::test]
     fn a_new_chat_takes_the_model_and_effort_picked(cx: &mut gpui::TestAppContext) {
-        let (_, w) = sheet(&[handover::AGY_MODEL], "linux", cx);
+        let (_, w) = sheet(&[handover::AGY_MODEL], "windows", cx);
         cx.run_until_parked();
         w.update(cx, |s, _, cx| {
             assert!(matches!(s.agy_pick.list, List::Failed), "no server here, and that is said");
@@ -431,7 +446,30 @@ mod tests {
     }
 
     #[gpui::test]
-    fn windows_says_that_no_model_can_be_picked(cx: &mut gpui::TestAppContext) {
+    fn losing_the_windows_list_does_not_start_on_a_different_model(cx: &mut gpui::TestAppContext) {
+        let (app, w) = sheet(&[handover::AGY_MODEL], "windows", cx);
+        cx.run_until_parked();
+        w.update(cx, |s, _, cx| {
+            s.agy_pick.got(Some(vec![choice("neon", &["low"])]));
+            s.agy_use_model("neon".into(), cx);
+            assert!(!s.agy_model_waits(cx));
+        })
+        .unwrap();
+        app.update(cx, |a, _| {
+            a.snap.machines.iter_mut().find(|m| m.name == "studio").unwrap().features.clear();
+        });
+        w.update(cx, |s, _, cx| {
+            assert!(s.agy_model_waits(cx));
+            assert!(s.agy_model_field(&Theme::dark(), cx).is_some());
+            s.agy_use_model(String::new(), cx);
+            assert!(!s.agy_model_waits(cx));
+            assert_eq!(s.agy_sends(cx), some("", ""));
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn windows_without_a_list_explains_how_to_get_one(cx: &mut gpui::TestAppContext) {
         let (app, w) = sheet(&[], "windows", cx);
         cx.run_until_parked();
         w.update(cx, |s, _, cx| {
@@ -440,7 +478,7 @@ mod tests {
             assert!(!s.agy_model_waits(cx) && matches!(s.agy_pick.list, List::Unasked));
             let app = app.read(cx);
             let said = handover::no_pick(app.snap.machine("studio").unwrap(), Agent::Antigravity);
-            assert!(said.contains("On Windows") && said.contains("choose a different model"), "{said}");
+            assert!(said.contains("Check again"), "{said}");
         })
         .unwrap();
     }

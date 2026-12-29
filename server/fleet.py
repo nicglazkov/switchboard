@@ -2191,7 +2191,7 @@ def agent_controls(raw, features, prefs, os_name):
             if not prefs.get(agent) or agent not in features or (os_name == 'windows' and agent in NOT_WINDOWS):
                 out[agent] = []
                 continue
-            if ACP[agent]['feature'] not in features or os_name == 'windows':
+            if ACP[agent]['feature'] not in features:
                 exclude.update(('model_once', 'relaunch'))
         out[agent] = [f for f in actions if f not in exclude]
     return out

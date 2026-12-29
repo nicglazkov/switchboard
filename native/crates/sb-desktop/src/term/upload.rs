@@ -347,6 +347,8 @@ impl TermTab {
         let core = app.page_core.clone();
         let machine = self.machine.clone();
         let target = (machine.clone(), self.key.clone());
+        let state = self.app.clone();
+        let work = state.update(cx, |a, cx| a.work_notice("Upload", name.clone(), cx));
         // Redraw while it goes, so the bar moves.
         cx.spawn(async move |this, cx| {
             loop {
@@ -364,7 +366,16 @@ impl TermTab {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let s2 = sent.clone();
-            let res = cx.background_executor().spawn(async move { core.upload(&machine, &name, &bytes, &s2) }).await;
+            let token = work.clone();
+            let (res, failed) = cx
+                .background_executor()
+                .spawn(async move {
+                    let res = core.upload_once(&machine, &name, &bytes, &s2, &token);
+                    let failed = matches!(sb_core::talk::outcome(&res), sb_core::talk::Outcome::Unsure);
+                    (res, failed.then_some((machine, bytes)))
+                })
+                .await;
+            state.update(cx, |a, cx| a.upload_result(&work, failed, cx));
             // Sent while the link was away: its path goes in once the link is back, behind what was typed.
             while left > 0 {
                 if res.is_err() || !matches!(this.update(cx, |t, _| t.path_step()), Ok(ReplyStep::Wait)) {

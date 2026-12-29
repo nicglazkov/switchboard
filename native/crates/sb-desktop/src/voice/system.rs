@@ -219,7 +219,10 @@ fn command(speak: bool) -> Result<Command, &'static str> {
         if (!$info) { [Console]::WriteLine('ENo English speech recognition is installed. You can still type.'); exit }
         function Write-Words($item) {
             $heard = $item.SourceEventArgs.Result
-            if ($heard -and $heard.Confidence -ge 0.65) { [Console]::WriteLine('R' + ($heard.Text -replace '[\r\n]+',' ')) }
+            if ($heard) {
+                $prefix = if ($heard.Confidence -ge 0.65) { 'R' } else { 'W' }
+                [Console]::WriteLine($prefix + ($heard.Text -replace '[\r\n]+',' '))
+            }
         }
         function Write-Fault($problem) {
             $code = if ($problem) { $problem.GetBaseException().HResult } else { 4 }
@@ -371,6 +374,7 @@ fn speech_uses_the_local_default_input_and_handles_disconnect() {
     assert!(!script.contains("Add-Type"));
     assert!(script.find("WriteLine('ready')").unwrap() < script.find("ReadByte()").unwrap());
     assert!(script.contains("SetInputToAudioStream") && script.contains("$mode -eq 1"));
+    assert!(script.contains("if ($heard.Confidence -ge 0.65) { 'R' } else { 'W' }"));
     assert!(script.contains("SpeechHypothesized") && script.contains("WriteLine('Q'"));
     assert!(script.contains("AudioLevel") && script.contains("WriteLine('C')"));
     assert!(script.contains("Remove-Event") && script.contains("RecognizeCompleted"));

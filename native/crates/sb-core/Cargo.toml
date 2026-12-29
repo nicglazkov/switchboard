@@ -31,6 +31,9 @@ unicode-segmentation = "=1.13.3"
 # The terminal's screen as bytes (term/screen.rs): the hub and the desktop app share it.
 alacritty_terminal = { workspace = true, optional = true }
 
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+libc = "=0.2.190"
+
 [build-dependencies]
 # build.rs checks that SB_UPDATE_PUBKEY is a 32-byte base64 key.
 base64 = "=0.22.1"

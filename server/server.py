@@ -1087,8 +1087,9 @@ class App:
         if 'codex_restart_approval' in (said or ()) and 'relaunch' in base:
             base.append('codex_approval')
         if os_name == 'windows':
-            return [f for f in base if f not in fleet_mod.NOT_WINDOWS]
-        return base + [a['feature'] for k, a in fleet_mod.ACP.items() if self._acp_model(name, k, prefs=prefs)]
+            base = [f for f in base if f not in fleet_mod.NOT_WINDOWS]
+        return base + [a['feature'] for k, a in fleet_mod.ACP.items()
+                       if k in base and a['need'] in (said or ()) and self._acp_model(name, k, prefs=prefs)]
 
     def _acp_model(self, name, agent, prefs=None):
         """The feature `agy_model`, `opencode_model` or `copilot_model`: this computer's helper takes a model for a chat of that agent (its own word for
@@ -1105,8 +1106,8 @@ class App:
             return {}
         self._sure_acp(name, agent)
         word = fleet_mod.ACP[agent]['name']
-        if self._os(name) == 'windows':
-            raise HttpError(409, "Antigravity's model can't be picked on Windows yet.")
+        if agent in fleet_mod.NOT_WINDOWS and self._os(name) == 'windows':
+            raise HttpError(409, f'{word} chats run on macOS and Linux for now.')
         st = self.fleet.state.get(name) or {}
         if fleet_mod.ACP[agent]['need'] not in (st.get('features') or []):
             raise HttpError(409, f"Update Switchboard on {self._label(name)} to pick {word}'s model there.")

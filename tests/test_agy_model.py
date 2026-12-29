@@ -1,12 +1,11 @@
 """Which model an Antigravity chat runs on (#638): picking one for a new and an old chat, what the row says, and the list that comes by
 itself. Against tests/fake_acp.py, which keeps a chat's model as agy 1.6.4 does."""
-import json, os, time, unittest
+import io, json, os, time, unittest
 from unittest import mock
 from tests.helpers import until
 from tests.test_acp_chats import ChatBase, WIN
 
 ME = 'antigravity'
-NO_WIN = unittest.skipIf(WIN, 'not on Windows yet (#632)')
 
 
 class ModelBase(ChatBase):
@@ -40,7 +39,6 @@ class ModelBase(ChatBase):
         return [d['params']['prompt'][0]['text'] for d in self.got('session/prompt')]
 
 
-@NO_WIN
 class PickTest(ModelBase):
     def test_only_what_agy_listed(self):
         pick = self.sb.agy_pick
@@ -68,12 +66,134 @@ class PickTest(ModelBase):
             self.assertFalse(r['ok'], r)
         self.assertEqual((self.sb.acp_rows(time.time()), self.got('initialize')), ([], []))
 
-    def test_windows_waits_for_632(self):
-        with mock.patch.object(self.sb, 'IS_WIN', True), self.assertRaisesRegex(ValueError, 'Windows'):
-            self.sb.agy_pick('gemini-helium')
+    def test_helper_offers_model_changes(self):
+        self.assertIn('agy_pick', self.sb.AGENT_FEATURES)
+        self.assertTrue({'relaunch', 'model_once'} <= set(self.sb.agent_features_map()[ME]))
 
 
-@NO_WIN
+class WindowsListTest(ChatBase):
+    def setUp(self):
+        super().setUp()
+        folder = self.fake / 'CLI tools'
+        folder.mkdir()
+        exe = self.fake / ('agy.cmd' if WIN else 'agy')
+        os.environ['SB_AGY_EXE'] = str(exe.rename(folder / exe.name))
+        self.exe, self.ver = self.sb.agy_find()
+        self.sb.agy_signed_put(True)
+        run = self.sb.subprocess.run
+        self.calls = []
+
+        def hidden(argv, **kw):
+            self.assertEqual(argv[0], self.exe)
+            self.assertEqual(kw['creationflags'], 0x08000000)
+            self.assertEqual(kw['stdin'], self.sb.subprocess.DEVNULL)
+            self.assertEqual(kw['stderr'], self.sb.subprocess.DEVNULL)
+            if not WIN:
+                kw.pop('creationflags')
+            self.calls.append(argv[1:])
+            return run(argv, **kw)
+
+        for obj, key, value in ((self.sb, 'IS_WIN', True), (self.sb, '_agy_linux', lambda: False),
+                                (self.sb.subprocess, 'run', hidden)):
+            patch = mock.patch.object(obj, key, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_local_node_lists_once_after_status(self):
+        (self.fake / 'signed_in').touch()
+        self.assertTrue(self.sb.agy_models_due(time.time(), self.ver))
+        self.sb.agy_models_alone(self.exe, self.ver)
+        self.assertEqual(self.calls, [['login', '--status'], ['models']])
+        self.assertFalse(self.sb.agy_models_due(time.time(), self.ver))
+        self.assertEqual(self.sb.agy_pick('gemini-4-neon-high'), {'model': 'gemini-4-neon', 'effort': 'high'})
+
+    def test_ssh_or_a_failed_status_never_starts_models(self):
+        with mock.patch.dict(os.environ, SSH_CONNECTION='test'):
+            self.assertFalse(self.sb.agy_models_due(time.time(), self.ver))
+            self.sb.agy_models_alone(self.exe, self.ver)
+            self.assertEqual(self.calls, [])
+        self.sb.agy_models_alone(self.exe, self.ver)
+        self.assertEqual(self.calls, [['login', '--status']])
+        self.assertFalse(self.sb.agy_models_due(time.time(), self.ver))
+        self.assertIs(self.sb.agy_signed()[0], True)
+
+    def test_check_again_needs_a_fresh_yes_to_list_models(self):
+        with mock.patch.object(self.sb, 'agy_find', return_value=(self.exe, self.ver)), \
+                mock.patch.object(self.sb.subprocess, 'run', return_value=mock.Mock(returncode=2)) as run, \
+                mock.patch.object(self.sb, 'agy_usage_soon'):
+            self.sb.rpc_agy_account('accounts', {'refresh': True}, time.time())
+            self.assertEqual([c.args[0] for c in run.call_args_list], [[self.exe, 'login', '--status']])
+            self.assertIs(self.sb.agy_signed()[0], True)
+
+    def test_a_late_status_does_not_start_models_after_logout(self):
+        def status(*args, **kwargs):
+            self.sb.agy_signed_put(False)
+            return mock.Mock(returncode=0)
+
+        for refresh in (False, True):
+            self.sb.agy_signed_put(True)
+            with mock.patch.object(self.sb.subprocess, 'run', side_effect=status) as run, \
+                    mock.patch.object(self.sb, 'agy_find', return_value=(self.exe, self.ver)):
+                if refresh:
+                    self.sb.rpc_agy_account('accounts', {'refresh': True}, time.time())
+                else:
+                    self.sb.agy_models_alone(self.exe, self.ver)
+            self.assertEqual(run.call_count, 1)
+            self.assertIs(self.sb.agy_signed()[0], False)
+
+    def test_first_status_yes_but_no_models_backs_off(self):
+        self.sb._agy_signed_file().unlink()
+        with mock.patch.object(self.sb.subprocess, 'run', side_effect=[mock.Mock(returncode=0), mock.Mock(returncode=1)]):
+            self.sb.agy_models_alone(self.exe, self.ver)
+        self.assertIs(self.sb.agy_signed()[0], True)
+        self.assertFalse(self.sb.agy_models_due(time.time(), self.ver))
+        self.assertTrue(self.sb.agy_models_due(time.time() + self.sb.AGY_MODELS_AGAIN_S + 1, self.ver))
+        self.sb.agy_usage_soon(changed=True)
+        self.assertTrue(self.sb.agy_models_due(time.time(), self.ver), "a new login does not inherit the delay")
+
+    def test_terminal_status_failure_cannot_reuse_a_recent_yes(self):
+        out = io.StringIO()
+        run = mock.Mock(return_value=mock.Mock(returncode=2))
+        with mock.patch.object(self.sb, 'agy_find', return_value=(self.exe, self.ver)), \
+                mock.patch.object(self.sb, '_term_run', return_value=0), mock.patch.object(time, 'time', return_value=time.time()) as clock:
+            self.sb.agy_signed_put(True, now=clock())
+            self.sb.agy_term({'action': 'logout'}, run=run, out=out)
+        self.assertEqual([c.args[0] for c in run.call_args_list], [[self.exe, 'login', '--status']])
+        self.assertIn("didn't say", out.getvalue())
+
+    def test_an_upgrade_does_not_advertise_the_previous_list(self):
+        self.sb.agy_models_look(self.exe, self.ver)
+        with mock.patch.object(self.sb, 'agy_find', return_value=(self.exe, '2.0.0')):
+            self.assertNotIn('models', self.sb.agy_wire(time.time()))
+            self.assertTrue(self.sb.agy_models_due(time.time(), '2.0.0'))
+            self.assertEqual(self.sb.agy_pick(None), {})
+
+    def test_login_change_retires_the_list_and_a_late_result(self):
+        self.sb.agy_models_look(self.exe, self.ver)
+        self.assertIn('models', self.sb.agy_wire(time.time()))
+
+        def late(*args, **kwargs):
+            self.sb.agy_usage_soon(changed=True)
+            return mock.Mock(returncode=0, stdout='earlier-model\tEarlier')
+
+        self.sb.agy_models_look(self.exe, self.ver, run=late)
+        self.assertNotIn('models', self.sb.agy_wire(time.time()))
+        self.assertTrue(self.sb.agy_models_due(time.time(), self.ver))
+        for name in ('earlier-model', 'gemini-4-neon'):
+            with self.assertRaises(ValueError):
+                self.sb.agy_pick(name)
+        self.assertEqual(self.sb.agy_pick(None), {})
+
+    def test_locked_list_keeps_the_previous_choices(self):
+        (self.fake / 'signed_in').touch()
+        self.sb.agy_models_alone(self.exe, self.ver)
+        with mock.patch.object(self.sb, '_swap', side_effect=PermissionError()):
+            self.sb.agy_models_alone(self.exe, '2.0.0')
+        self.assertEqual(self.calls, [['login', '--status'], ['models']])
+        self.assertEqual(self.sb.agy_pick('gemini-4-neon'), {'model': 'gemini-4-neon'})
+        self.assertTrue(self.sb.agy_models_due(time.time(), '2.0.0'))
+
+
 class ChatModelTest(ModelBase):
     def test_a_new_chat_with_a_model_and_an_effort(self):
         sid = self.start('hello', model='gemini-helium', effort='low')
@@ -207,8 +327,11 @@ class ChatModelTest(ModelBase):
     def test_the_chat_ended_while_the_model_is_set(self):
         sid = self.slow()
         self.ok('stop', sid=sid)
-        self.assertEqual((self.texts(), self.lines(sid)), ([], ['user: hello', 'note: Not sent: hello']))
+        # On Windows the stand-in's launcher can outlive it, which adds a note about it.
+        lines = [n for n in self.lines(sid) if not (os.name == 'nt' and n.startswith('note: Still running'))]
+        self.assertEqual((self.texts(), lines), ([], ['user: hello', 'note: Not sent: hello']))
 
+    @unittest.skipIf(WIN, 'killing the cmd wrapper leaves the stand-in running')
     def test_agy_ends_while_the_model_is_set(self):
         sid = self.slow()
         os.kill(self.sb.acp_get(sid)['agent'], 9)
@@ -238,7 +361,7 @@ class ChatModelTest(ModelBase):
         self.assertTrue([x for x in self.lines(sid) if 'gemini-helium' in x], self.lines(sid))
 
 
-@NO_WIN
+@unittest.skipIf(WIN, 'Linux keyring and file storage')
 class ListTest(ChatBase):
     """The list for someone who was signed in before the update."""
 

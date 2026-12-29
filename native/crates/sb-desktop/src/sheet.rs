@@ -85,7 +85,7 @@ pub struct DraftChoice {
 }
 
 impl Draft {
-    fn is_current(&self, path: &std::path::Path) -> bool {
+    pub(crate) fn is_current(&self, path: &std::path::Path) -> bool {
         // (the time may come back from the file a hair different, and a draft that was sent must not stay)
         let same = |d: Draft| (d.saved - self.saved).abs() < 1e-3 && Draft { saved: self.saved, ..d } == *self;
         Self::load(path, AppState::now()).is_some_and(same)
@@ -235,6 +235,8 @@ pub struct NewSheet {
     draft_saved: Draft,
     pub(crate) home: String,
     uploads: Vec<String>,
+    upload_bytes: HashMap<String, (String, Vec<u8>)>,
+    retired_paths: Vec<String>,
     fleet_inputs: [Entity<InputState>; 2],
     fleet_pages: [usize; 2],
     newf: Entity<InputState>,
@@ -295,6 +297,7 @@ pub struct NewSheet {
     /// The trust question over the sheet: the folder as shown, whether it was once declined, and what its own settings
     /// have to do with it (CoreError::Trust).
     trust_ask: Option<(String, bool, Option<String>, TrustTarget)>,
+    trust_buttons: [gpui::FocusHandle; 2],
     /// Choose... over the sheet: a Finder-like folder chooser on this machine, and whether it adds an extra folder
     /// (--add-dir) instead of picking the one to work in.
     chooser: Option<(Entity<FilesView>, bool, Subscription)>,
@@ -302,7 +305,7 @@ pub struct NewSheet {
     more: More,
     /// Drawn as the harbor's box (sheetquick.rs), and whether its last start got no answer, so it may have happened.
     queued_files: Option<sheetquick::QueuedFiles>,
-    uploading: bool,
+    upload_batches: usize,
     file_error: Option<String>,
     quick: bool,
     unsure: bool,
@@ -379,6 +382,8 @@ impl NewSheet {
         let mut s = NewSheet {
             home: app.read(cx).chat_home(),
             uploads: Vec::new(),
+            upload_bytes: HashMap::new(),
+            retired_paths: Vec::new(),
             app,
             drop: ui::Drop::default(),
             machine: String::new(),
@@ -445,13 +450,14 @@ impl NewSheet {
             check_seq: 0,
             prep_hint: None,
             trust_ask: None,
+            trust_buttons: [cx.focus_handle(), cx.focus_handle()],
             chooser: None,
             agy: None,
             codex_bare: false,
             agy_pick: Default::default(),
             more,
             queued_files: None,
-            uploading: false,
+            upload_batches: 0,
             file_error: None,
             quick: false,
             unsure: false,
@@ -660,9 +666,9 @@ impl NewSheet {
     }
 
     fn draft(&self, cx: &App) -> Draft {
-        let msg = self.msg.read(cx).value().to_string();
+        let msg = self.message_text(cx);
         Draft {
-            uploads: self.uploads.iter().filter(|p| msg.contains(p.as_str())).cloned().collect(),
+            uploads: self.uploads.iter().filter(|p| sheetquick::has_path(&msg, p)).cloned().collect(),
             msg,
             machine: self.machine.clone(),
             folder: if self.is_auto() { self.newf.read(cx).value().to_string() } else { self.folder.clone() },
@@ -772,7 +778,7 @@ impl NewSheet {
         if !self.is_auto() || self.home != self.app.read(cx).chat_home() {
             return;
         }
-        let msg = self.msg.read(cx).value().to_string();
+        let msg = self.message_text(cx);
         let folder = self.target(cx).map(|t| t.0).unwrap_or_default();
         let agent = self.selected_agent(cx);
         let agent_key = agent.key().to_string();
@@ -1168,6 +1174,7 @@ impl NewSheet {
             return;
         }
         let changed = !self.machine.is_empty();
+        self.move_attachments(cx);
         self.machine = machine.clone();
         if changed && self.is_auto() {
             self.codex_model.clear();
@@ -1211,7 +1218,7 @@ impl NewSheet {
             self.nav_sub = None;
         } else {
             let (app, m) = (self.app.clone(), machine.clone());
-            let nav = cx.new(|cx| Nav::new(app, m, String::new(), cx));
+            let nav = cx.new(|cx| Nav::for_sheet(app, m, cx));
             self.nav_sub = Some(cx.observe(&nav, |_, _, cx| cx.notify()));
             self.nav = Some(nav);
         }
@@ -1255,7 +1262,10 @@ impl NewSheet {
     fn load_level(&mut self, parent: String, cx: &mut Context<Self>) {
         let core = self.app.read(cx).page_core.clone();
         let machine = self.machine.clone();
-        if let Some(l) = core.cached_level(&machine, &parent) {
+        // cached_folders already supplied the top level.
+        if !parent.is_empty()
+            && let Some(l) = core.cached_level(&machine, &parent)
+        {
             self.tree.insert(parent.clone(), l);
         }
         cx.spawn(async move |this, cx| {
@@ -1359,7 +1369,7 @@ impl NewSheet {
     }
 
     fn name(&self, cx: &App) -> String {
-        let msg = self.msg.read(cx).value().to_string();
+        let msg = self.message_text(cx);
         let folder = self.target(cx).map(|t| t.0).unwrap_or_default();
         names::created(&names::topic_from(&msg, &folder), if self.agy_on(cx) { "normal" } else { self.mode })
     }
@@ -1421,7 +1431,7 @@ impl NewSheet {
     fn can_start(&self, cx: &App) -> bool {
         self.home == self.app.read(cx).chat_home()
             && self.queued_files.is_none()
-            && !self.uploading
+            && self.upload_batches == 0
             && !self.sending
             && self.app.read(cx).settings.pending_queue.is_none()
             && (self.timing != "now" || !self.offline(cx))
@@ -1463,6 +1473,18 @@ impl NewSheet {
         self.trust_ask.is_some()
     }
 
+    fn sheet_tab(&self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.trust_open() {
+            let [no, yes] = &self.trust_buttons;
+            let to_yes = if back { !yes.is_focused(window) } else { no.is_focused(window) };
+            window.focus(if to_yes { yes } else { no }, cx);
+        } else if back {
+            window.focus_prev(cx);
+        } else {
+            window.focus_next(cx);
+        }
+    }
+
     fn trust_target(&self, cx: &App) -> Option<TrustTarget> {
         let (folder, create) = self.target(cx)?;
         let agent = self.selected_agent(cx).key();
@@ -1487,7 +1509,7 @@ impl NewSheet {
         let asked_folder = folder.clone();
         let asked_target = self.trust_target(cx);
         self.fit_model(cx);
-        let prompt = self.msg.read(cx).value().trim().to_string();
+        let prompt = self.message_text(cx).trim().to_string();
         let model = if self.locked() {
             Some(ULTRA_MODEL.to_string())
         } else {
@@ -1585,14 +1607,19 @@ impl NewSheet {
             self.sending = true;
             self.error = None;
             let me = cx.entity().downgrade();
-            let id = sb_core::talk::new_id();
+            let body = serde_json::json!({"request":req,"when":when});
+            let id = self.app.read(cx).work_id("Schedule", &body, sb_core::talk::new_id());
             let sent = id.clone();
             let submitted = self.draft(cx);
             let scheduled = self.draft_saved.clone();
             let home = self.home.clone();
             let draft_path = self.draft_path.clone();
+            let note = format!("{} on {}", self.name(cx), self.machine);
             self.app.update(cx, |st, cx| {
-                st.settings.pending_queue = Some(id.clone());
+                st.remember_work("Schedule", note, body, &id);
+                if let Some(w) = st.settings.outstanding.iter_mut().find(|w| w.id == id) {
+                    w.draft = Some(scheduled.clone());
+                }
                 let settings = st.track_settings();
                 let core = st.page_core.clone();
                 st.call(
@@ -1603,15 +1630,11 @@ impl NewSheet {
                     },
                     move |st, result, cx| {
                         let here = st.chat_home() == home;
-                        if result.is_ok() || matches!(&result, Err(CoreError::Server { status: 400..=499, .. })) {
-                            if here && st.settings.pending_queue.as_ref() == Some(&id) {
-                                st.settings.pending_queue = None;
-                                st.save_settings();
-                            } else if st.settings.other_queues.get(&home) == Some(&id) {
-                                st.settings.other_queues.remove(&home);
-                                st.save_settings();
-                            }
-                        }
+                        st.settle_work(
+                            &id,
+                            matches!(sb_core::talk::outcome(&result), sb_core::talk::Outcome::Unsure),
+                            cx,
+                        );
                         if result.is_ok() {
                             if let Some(p) = &draft_path {
                                 scheduled.clear_if_current(p);
@@ -1645,14 +1668,27 @@ impl NewSheet {
             cx.notify();
             return;
         }
+        self.keep_draft(cx);
         let once = self.agy_once(&req, cx);
         let quiet_codex = codex.is_some() && req.prompt.is_empty();
-        let settings = self.app.update(cx, |s, _| s.agy_start_out(once.clone()));
+        let settings = self.app.update(cx, |s, _| {
+            let body = serde_json::json!(req);
+            let id = s.work_id("Start", &body, once.0.clone());
+            s.remember_work(
+                "Start",
+                format!("{} on {}", names::topic_from(&req.prompt, &req.folder), req.machine),
+                body,
+                &id,
+            );
+            if let Some(w) = s.settings.outstanding.iter_mut().find(|w| w.id == id) {
+                w.draft = Some(self.draft_saved.clone());
+            }
+            s.agy_start_out(once.clone())
+        });
         let label = self.label(cx);
         let name = self.name(cx);
         // What was typed is saved before it is sent (the last keys may still be waiting for their pause): if the
         // sheet is closed and the start then fails, the message is there next time.
-        self.keep_draft(cx);
         let draft = self.draft_path.as_ref().map(|p| self.draft_saved.tracked(p));
         // The harbor already blocks opening another sheet while sending. Keep the
         // draft until the server answers, including across a process exit.
@@ -3028,6 +3064,7 @@ impl NewSheet {
                     "nw-trust",
                     &shown,
                     w,
+                    &self.trust_buttons,
                     move |_, _, cx| {
                         let _ = me.update(cx, |s, cx| s.answer_trust(true, cx));
                     },
@@ -3181,6 +3218,7 @@ impl Render for NewSheet {
         if self.home != self.app.read(cx).chat_home() {
             return div().child("This draft belongs to another home.").into_any_element();
         }
+        self.sync_attachments(window, cx);
         // Message edits save in the input callback. A redraw only needs to check the options.
         if self.draft_path.is_some()
             && !self.sending
@@ -3220,6 +3258,9 @@ impl Render for NewSheet {
         }
         if self.quick {
             return self.quick_box(window, cx);
+        }
+        if !self.trust_open() && self.trust_buttons.iter().any(|b| b.is_focused(window)) {
+            self.focus_message(window, cx);
         }
         let other_focused = self.other.focus_handle(cx).is_focused(window);
         let preset_focused = self.preset.focus_handle(cx).is_focused(window);
@@ -3451,7 +3492,17 @@ impl Render for NewSheet {
                     None => Self::field(&t, "Model", models),
                 })
             })
-            .child(self.message_box(&t, msg_focused, cx));
+            .child(self.message_box(&t, msg_focused, cx))
+            .children(self.file_targets(&t, cx))
+            .when(self.upload_batches > 0, |d| d.child("Uploading…"))
+            .children(self.file_error.clone().map(|e| {
+                ui::wrap(format!("{e} Drop files here to attach them."))
+                    .id("retry-attachments")
+                    .text_color(t.bad)
+                    .on_drop(cx.listener(|s, paths: &gpui::ExternalPaths, window, cx| {
+                        s.attach_quick(paths.paths().to_vec(), None, window, cx);
+                    }))
+            }));
 
         // The folder column is as tall as the left one (it is drawn over its own empty box, so its list never sets
         // the height), and never shorter than a few folders.
@@ -3574,7 +3625,16 @@ impl Render for NewSheet {
         self.shown_reset = reset.as_ref().map(|(a, at)| (self.timing, a.id.clone(), *at));
         let shown = self.shown_reset.clone();
         let start = ui::primary_btn(&t, "nw-go", 32.)
-            .aria_label(if self.timing == "now" { "Start" } else { "Schedule chat" })
+            .aria_label(if self.sending {
+                "Sending"
+            } else {
+                match (self.timing == "now", can) {
+                    (true, true) => "Start",
+                    (true, false) => "Start, unavailable",
+                    (false, true) => "Schedule chat",
+                    (false, false) => "Schedule chat, unavailable",
+                }
+            })
             .px(px(12.))
             .child(ui::icon("send", 15., t.on_accent))
             .child(if self.sending {
@@ -3622,10 +3682,13 @@ impl Render for NewSheet {
         .bottom_0()
         .h(ui::font(32.));
         div()
+            .id("new-sheet")
             .key_context("NewSheet")
+            .role(gpui::Role::Dialog)
+            .aria_label("New chat")
             .relative()
-            .on_action(|_: &crate::view::FocusNext, window, cx| window.focus_next(cx))
-            .on_action(|_: &crate::view::FocusPrev, window, cx| window.focus_prev(cx))
+            .on_action(cx.listener(|s, _: &crate::view::FocusNext, window, cx| s.sheet_tab(false, window, cx)))
+            .on_action(cx.listener(|s, _: &crate::view::FocusPrev, window, cx| s.sheet_tab(true, window, cx)))
             .max_h(px(sheet_max))
             .flex()
             .flex_col()
@@ -3771,7 +3834,7 @@ impl Render for NewSheet {
             .when(!self.sending && self.app.read(cx).settings.pending_queue.is_some(), |d| d.child(
                 div().flex().flex_wrap().items_center().gap(px(8.)).px(px(18.))
                     .child("Check Scheduled work on the board. Sending again may start two chats.")
-                    .child(ui::seg_btn(&t, "queue-ack", false, false).aria_label("Allow another start").child("Allow another start")
+                    .child(ui::line_btn(&t, "queue-ack", 26.).aria_label("Allow another start. This could start two chats.").child("Allow another start")
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.app.update(cx, |st, cx| {
                                 st.settings.pending_queue = None;
@@ -4090,9 +4153,13 @@ mod preview_tests {
     fn trust_answer_stays_with_the_original_destination(cx: &mut gpui::TestAppContext) {
         let app = cx.update(crate::state::init_for_test);
         let w = cx.add_window(|window, cx| NewSheet::new(app, None, window, cx));
-        w.update(cx, |s, _, cx| {
+        w.update(cx, |s, window, cx| {
             let target = s.trust_target(cx).unwrap();
             s.trust_ask = Some(("Project".into(), false, None, target));
+            s.sheet_tab(false, window, cx);
+            assert!(s.trust_buttons[0].is_focused(window));
+            s.sheet_tab(true, window, cx);
+            assert!(s.trust_buttons[1].is_focused(window));
             s.machine.push('2');
             s.answer_trust(true, cx);
             assert!(!s.sending && !s.trust_open());

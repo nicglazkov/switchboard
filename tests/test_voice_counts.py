@@ -123,6 +123,18 @@ class CountedCalls(unittest.TestCase):
         self.assertEqual(len(b.sent), 1)
         self.assertEqual(b.sent[0]['agent'], 'codex')
 
+    def test_topic_replaces_the_original_and_retires_its_count(self):
+        b = setup()
+        old = self.announcement(say(b, 'Start a chat about hiking'))
+        new = self.announcement(say(b, 'Change the topic to home repairs', old))
+        self.assertNotEqual(old, new)
+        say(b, 'yes', old, auto=True)
+        self.assertFalse(b.sent)
+        say(b, 'yes', new, auto=True)
+        self.assertEqual(len(b.sent), 1)
+        self.assertTrue(b.sent[0]['prompt'].startswith('home repairs'))
+        self.assertNotIn('hiking', b.sent[0]['prompt'])
+
     def test_clear_yes_and_interruptions(self):
         for words in ('no', 'cancel', 'never mind', 'stop', 'wait', 'hold on', 'approve', 'maybe'):
             b = setup()

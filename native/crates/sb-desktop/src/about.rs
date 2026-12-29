@@ -46,6 +46,28 @@ pub type Release = (&'static str, &'static [Group]);
 /// "Android:", "Server:"). scripts/changelog.py writes CHANGELOG.md from this list.
 pub const RELEASES: &[Release] = &[
     (
+        "0.9.50",
+        &[
+            Added(&[
+                "During a desktop voice call, pick a chat at the top and use Mute or End. When you start a chat by voice from the board, the call follows it.",
+                "Show a short clip next to a chat’s changes. Enter the name of an MP4, MOV or WebM in the project’s top folder, preview it, then save a private copy with the chat.",
+                "iPhone: Select several chats and act on them together. You see the result for each one.",
+                "Windows: Choose the model for Antigravity chats and set the effort when the model offers it.",
+            ]),
+            Changed(&[
+                "On desktop, look under Waiting and scheduled work for slow starts, uploads and model changes. If an answer goes missing, you can retry some requests there.",
+                "iPhone: Chats need less work to open, scroll and follow a long reply.",
+                "iPhone: When your home computer can’t be reached, one notice replaces the stack above your chats.",
+                "On Mac and Linux, removing the app shows which files go to the Trash and which stay.",
+            ]),
+            Fixed(&[
+                "Change computers in New chat on desktop and you can send the selected files to the new computer. The app says if you need to choose any again.",
+                "On desktop, New chat names the first file that failed to upload and explains why.",
+                "Changing the model works from the same place in working, idle and sleeping chats, and shows the reason if it can’t.",
+            ]),
+        ],
+    ),
+    (
         "0.9.49",
         &[
             Added(&[
@@ -1849,7 +1871,7 @@ const NOTICES: &str = include_str!("../../../packaging/THIRD-PARTY-NOTICES.txt")
 const NOTICES_FILE: &str = "THIRD-PARTY-NOTICES.txt";
 
 /// The notices file to open: the copy shipped beside the app (Switchboard.app/Contents/Resources on a Mac, next to
-/// the exe or binary elsewhere), else the built-in copy written to the temp folder.
+/// the exe or binary elsewhere), else the built-in copy written to the cache folder.
 fn notices_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
@@ -1857,8 +1879,20 @@ fn notices_path() -> Option<PathBuf> {
     if let Some(p) = shipped.into_iter().find(|p| p.is_file()) {
         return Some(p);
     }
-    let p = std::env::temp_dir().join(format!("Switchboard-{NOTICES_FILE}"));
-    std::fs::write(&p, NOTICES).ok()?;
+    let p = sb_core::cache::default_dir()?.join(format!("{}-{NOTICES_FILE}", sb_core::version()));
+    std::fs::create_dir_all(p.parent()?).ok()?;
+    use std::io::Write;
+    match std::fs::File::create_new(&p) {
+        Ok(mut file) => {
+            file.write_all(NOTICES.as_bytes()).ok()?;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            sb_core::desktop_file::mark(&file, &p);
+        }
+        Err(_)
+            if p.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == NOTICES.len() as u64)
+                && std::fs::read(&p).ok().as_deref() == Some(NOTICES.as_bytes()) => {}
+        Err(_) => return None,
+    }
     Some(p)
 }
 
@@ -1914,13 +1948,14 @@ pub struct AboutView {
     app: Entity<AppState>,
     /// The button that shows "Copied" for a moment after a copy.
     copied: Option<&'static str>,
+    copy_id: u64,
 }
 
 impl AboutView {
     fn new(cx: &mut Context<Self>) -> AboutView {
         let app = crate::state::app(cx);
         cx.observe(&app, |_, _, cx| cx.notify()).detach();
-        AboutView { app, copied: None }
+        AboutView { app, copied: None, copy_id: 0 }
     }
 
     /// The lines Copy version info puts on the clipboard, for a bug report.
@@ -1931,13 +1966,34 @@ impl AboutView {
     }
 
     fn copy(&mut self, which: &'static str, cx: &mut Context<Self>) {
-        let text = if which == "diagnostics" { diagnostics(crate::logs::dir().as_deref()) } else { self.info(cx) };
+        self.copy_id += 1;
+        let id = self.copy_id;
+        if which == "diagnostics" {
+            cx.spawn(async move |this, cx| {
+                let text = cx.background_executor().spawn(async { diagnostics(crate::logs::dir().as_deref()) }).await;
+                let _ = this.update(cx, |v, cx| {
+                    if v.copy_id == id {
+                        v.copied_text(which, text, cx);
+                    }
+                });
+            })
+            .detach();
+        } else {
+            self.copied_text(which, self.info(cx), cx);
+        }
+    }
+
+    fn copied_text(&mut self, which: &'static str, text: String, cx: &mut Context<Self>) {
+        let id = self.copy_id;
         crate::state::copy_text(cx, text);
         self.copied = Some(which);
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(1800)).await;
             let _ = this.update(cx, |v, cx| {
+                if v.copy_id != id {
+                    return;
+                }
                 v.copied = None;
                 cx.notify();
             });
@@ -2051,16 +2107,31 @@ impl Render for AboutView {
             .child(copy_button("version", "Copy version info"))
             .child(copy_button("diagnostics", "Copy diagnostics and logs"))
             .child(button("about-log", "folder", "Show log").on_click(|_: &ClickEvent, _, cx| {
-                if let Some(d) = crate::logs::dir() {
-                    let _ = std::fs::create_dir_all(&d);
-                    open_path(cx, &d);
-                }
+                cx.spawn(async move |cx| {
+                    let dir = cx
+                        .background_executor()
+                        .spawn(async {
+                            let d = crate::logs::dir()?;
+                            std::fs::create_dir_all(&d).ok()?;
+                            Some(d)
+                        })
+                        .await;
+                    if let Some(dir) = dir {
+                        cx.update(|cx| open_path(cx, &dir));
+                    }
+                })
+                .detach();
             }))
             .child(button("about-licenses", "file", "Open source licenses").on_click(|_: &ClickEvent, _, cx| {
-                match notices_path() {
-                    Some(p) => open_path(cx, &p),
-                    None => log::warn!("Couldn't open the licenses. Check access to your temporary folder."),
-                }
+                cx.spawn(async move |cx| {
+                    let path = cx.background_executor().spawn(async { notices_path() }).await;
+                    if let Some(path) = path {
+                        cx.update(|cx| open_path(cx, &path));
+                    } else {
+                        log::warn!("Couldn't open the licenses. Check access to your cache folder.");
+                    }
+                })
+                .detach();
             }));
         let mut news = div().flex().flex_col().gap(px(10.));
         let os = Os::here();

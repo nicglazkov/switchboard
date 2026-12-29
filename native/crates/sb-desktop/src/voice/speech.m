@@ -235,7 +235,7 @@ static SBLocalVoice *delegate;
     task = nil;
     recognizer = nil;
     NSIndexSet *old = [events indexesOfObjectsPassingTest:^BOOL(NSString *s, NSUInteger i, BOOL *stop) {
-        return [s hasPrefix:@"T"] || [s isEqualToString:@"B"] || [s isEqualToString:@"V"] || [s hasPrefix:@"R"] || [s hasPrefix:@"P"] || [s isEqualToString:@"L"] || [s isEqualToString:@"F"];
+        return [s hasPrefix:@"T"] || [s isEqualToString:@"C"] || [s isEqualToString:@"B"] || [s isEqualToString:@"V"] || [s hasPrefix:@"R"] || [s hasPrefix:@"P"] || [s isEqualToString:@"L"] || [s isEqualToString:@"F"];
     }];
     if (old.count) [events removeObjectsAtIndexes:old];
 }
@@ -316,7 +316,7 @@ static SBLocalVoice *delegate;
             engine = [AVAudioEngine new];
             AVAudioInputNode *input = engine.inputNode;
             // Use the system echo canceller when the audio route supports it.
-            [input setVoiceProcessingEnabled:YES error:NULL];
+            if ([input setVoiceProcessingEnabled:YES error:NULL]) [self emit:@"C"];
             AVAudioFormat *format = [input outputFormatForBus:0];
             AVAudioFormat *hardware = [input inputFormatForBus:0];
             if (!format.channelCount || !isfinite(format.sampleRate) || format.sampleRate <= 0 ||

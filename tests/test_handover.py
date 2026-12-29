@@ -1597,10 +1597,8 @@ class WholeTest(Old, ChatBase, Chats):
 
     def test_claude_to_antigravity(self):
         self.models()
-        pick = {} if self.sb.IS_WIN else {'model': 'gemini-4-neon', 'effort': 'low'}  # (it can't be picked on Windows yet)
-        self.whole('claude', 'antigravity', gone=False, **pick)
+        self.whole('claude', 'antigravity', gone=False, model='gemini-4-neon', effort='low')
 
-    @unittest.skipIf(os.name == 'nt', "Antigravity's model can't be picked on Windows yet")
     def test_a_model_antigravity_does_not_have_leaves_a_working_chat_alone(self):
         self.models()
         sid, agents = self.old_claude(True, True)
@@ -1616,7 +1614,8 @@ class WholeTest(Old, ChatBase, Chats):
         self.ask('handover', sid=sid, model='gemini-4-neon', effort='low', **dict(more, agents=[dict(agents[0], status='idle')]))
 
     def models(self):
-        self.sb._jput(self.sb._agy_models_file(), {'models': [{'id': i, 'label': i} for i in ('gemini-4-neon-high', 'gemini-4-neon-low')], 'version': '1.6.4'})
+        self.sb.agy_signed_put(True)
+        self.sb._jput(self.sb._agy_models_file(), {'generation': self.sb._agy_generation(), 'models': [{'id': i, 'label': i} for i in ('gemini-4-neon-high', 'gemini-4-neon-low')], 'version': '1.6.4'})
 
     def test_codex_to_claude(self):
         self.whole('codex', 'claude')

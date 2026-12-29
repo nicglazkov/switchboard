@@ -658,6 +658,33 @@ mod tests {
     }
 
     #[gpui::test]
+    fn busy_enter_returns_to_the_search_without_opening_a_result(cx: &mut TestAppContext) {
+        let w = open(cx);
+        w.update(cx, |v, window, cx| {
+            v.sub_find.update(cx, |i, cx| i.set_value("a", window, cx));
+            v.app.update(cx, |a, cx| {
+                a.busy_ask = Some(crate::state::BusyAsk {
+                    what: "Stop",
+                    message: "Still running".into(),
+                    busy: vec![],
+                    retry: crate::state::BusyRetry::Relaunch { key: "none".into(), body: Default::default() },
+                });
+                cx.notify();
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(w.into(), "enter");
+        cx.run_until_parked();
+        w.update(cx, |v, window, cx| {
+            assert!(v.app.read(cx).busy_ask.is_none() && v.sub_list_shows());
+            assert!(v.sub_find.read(cx).focus_handle(cx).is_focused(window));
+            assert_eq!(v.sub_find.read(cx).value().to_string(), "a");
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
     fn history_takes_the_keyboard_from_the_list(cx: &mut TestAppContext) {
         let w = open(cx);
         w.update(cx, |v, _, cx| v.view_history(cx)).unwrap();

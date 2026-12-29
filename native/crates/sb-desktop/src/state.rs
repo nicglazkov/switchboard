@@ -22,6 +22,10 @@ use sb_core::{
 };
 use serde::{Deserialize, Serialize};
 
+#[path = "work.rs"]
+mod work;
+pub(crate) use work::Work;
+
 const REFRESH: Duration = Duration::from_secs(10);
 /// While the home computer is away there is no live stream (the helper answers in its place, and a stream is
 /// one of the things it cannot give), so the board is asked for this often instead.
@@ -418,6 +422,8 @@ pub fn find_shells(cx: &mut App) {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) outstanding: Vec<Work>,
     #[serde(default)]
     pub background_alerts: bool,
     #[serde(default)]
@@ -1045,6 +1051,8 @@ impl ReviewWait {
     }
 }
 
+type RetryIds = HashMap<String, (serde_json::Value, String, std::time::Instant)>;
+
 pub struct AppState {
     pub core: Arc<Core>,
     pub(crate) page_core: Arc<Core>,
@@ -1069,7 +1077,8 @@ pub struct AppState {
     pub settings: Settings,
     /// Actions in flight, "key:verb", so their buttons can say so.
     pub busy: HashSet<String>,
-    retry_ids: HashMap<String, (serde_json::Value, String, std::time::Instant)>,
+    retry_ids: RetryIds,
+    queue_retries: HashMap<String, RetryIds>,
     /// Answers to the server's questions about sub-chats, by the question's id (startask.rs), the ones with every rule
     /// showing, and the ones folded over their chat's page.
     pub start_sent: HashMap<String, sb_core::startask::Sent>,
@@ -1102,6 +1111,8 @@ pub struct AppState {
     /// Stars changed here and not yet seen in a refresh: key -> (on, when). A refresh that left before the change
     /// would otherwise flip the star back for a moment.
     pub star_want: std::collections::HashMap<String, (bool, f64)>,
+    /// One write per chat at a time. Keep the latest tap while it runs.
+    star_pending: std::collections::HashMap<String, bool>,
     /// Tab groups changed here and not yet seen in a refresh: the groups to show, and when. Laid over each refresh
     /// until it agrees (or 15 s pass), so a poll that left before the change cannot undo it on screen.
     pub groups_want: Option<(Vec<sb_core::groups::Group>, f64)>,
@@ -1166,6 +1177,7 @@ pub struct AppState {
     /// The usage panel's numbers (GET /api/usage), read each time the Week chip's panel opens; whether a read is
     /// under way, and why the last one failed.
     pub usage: Option<sb_core::api::ApiUsage>,
+    usage_seq: u64,
     pub usage_loading: bool,
     pub usage_error: Option<String>,
     /// Refresh on the usage panel: a machine's Claude Code is being asked for the account's usage right now.
@@ -1213,6 +1225,7 @@ pub struct AppState {
     minute: i64,
     /// The last `tick` found something that counts in seconds: one more redraw when it stops.
     counted: bool,
+    waiting_tick: f64,
     /// When /api/prefs was last read (the synced look is checked every half minute).
     prefs_at: f64,
     pub(crate) prefs_epoch: u64,
@@ -1262,6 +1275,7 @@ pub struct AppState {
     /// Bumped per read of the library, and the newest read shown: an older read that comes back later is dropped.
     pub lib_seq: u64,
     pub lib_shown: u64,
+    pub lib_machine: Option<String>,
     /// Library changes in flight, by what they change ("connect:tool@machine", "default:tool", "attach:key").
     pub lib_busy: HashSet<String>,
     /// Keys saved on this Mac from Settings ("tool/NAME", names only), shown as set until the server's next look agrees.
@@ -1426,6 +1440,7 @@ impl AppState {
                 settings,
                 busy: HashSet::new(),
                 retry_ids: HashMap::new(),
+                queue_retries: HashMap::new(),
                 start_sent: HashMap::new(),
                 start_all: HashSet::new(),
                 start_quiet: Default::default(),
@@ -1440,6 +1455,7 @@ impl AppState {
                 close_stop: HashSet::new(),
                 close_jobs: HashSet::new(),
                 user_stops: Default::default(),
+                star_pending: Default::default(),
                 star_want: Default::default(),
                 groups_want: None,
                 groups_pending: 0,
@@ -1477,6 +1493,7 @@ impl AppState {
                 ties: HashMap::new(),
                 acct_err: None,
                 usage: None,
+                usage_seq: 0,
                 usage_loading: false,
                 usage_error: None,
                 usage_asking: false,
@@ -1507,6 +1524,7 @@ impl AppState {
                 settings_path,
                 minute: 0,
                 counted: false,
+                waiting_tick: 0.,
                 prefs_at: 0.0,
                 prefs_epoch: 0,
                 optional: Default::default(),
@@ -1538,6 +1556,7 @@ impl AppState {
                 library: None,
                 lib_seq: 0,
                 lib_shown: 0,
+                lib_machine: None,
                 lib_busy: HashSet::new(),
                 lib_keys_here: HashSet::new(),
                 keys: Default::default(),
@@ -1558,6 +1577,20 @@ impl AppState {
             s.refresh(cx);
             s.load_prefs(|_, _| {}, cx);
             s.load_library(cx);
+            if cfg!(target_os = "macos") {
+                // Setup also needs the local name when the server is unreachable.
+                cx.spawn(async move |this, cx| {
+                    let name =
+                        cx.background_executor().spawn(async { crate::library::this_mac().map(str::to_owned) }).await;
+                    let _ = this.update(cx, |app, cx| {
+                        if app.lib_machine.is_none() {
+                            app.lib_machine = name;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
             s.load_keys(cx);
             s.update_hooks(cx);
             cx.spawn(async move |this, cx| {
@@ -2065,7 +2098,9 @@ impl AppState {
             cx.windows().into_iter().any(|w| w.update(cx, |_, window, _| crate::wake::drawing(window)).unwrap_or(true));
         let counts = visible && self.counts_seconds(now);
         let counting = (std::mem::replace(&mut self.counted, counts) || counts) && visible;
-        if counting || minute != self.minute || nt != self.toasts.len() || nj != self.jobs.len() {
+        let previous = std::mem::replace(&mut self.waiting_tick, now);
+        let waiting_changed = visible && self.waiting_changed(previous, now);
+        if waiting_changed || counting || minute != self.minute || nt != self.toasts.len() || nj != self.jobs.len() {
             self.minute = minute;
             cx.notify();
         }
@@ -2884,11 +2919,10 @@ impl AppState {
             return;
         }
         self.tabs_sending = true;
-        let device = crate::library::this_mac().unwrap_or("desktop").to_string();
         let sent = tabs.clone();
         self.call(
             cx,
-            move |core| core.report_tabs(&device, &tabs.0, &tabs.1),
+            move |core| core.report_tabs(crate::library::this_mac().unwrap_or("desktop"), &tabs.0, &tabs.1),
             move |st, res, _| {
                 st.tabs_sending = false;
                 match res {
@@ -2954,7 +2988,12 @@ impl AppState {
     pub fn answer_busy(&mut self, when: Option<&'static str>, cx: &mut Context<Self>) {
         let Some(ask) = self.busy_ask.take() else { return };
         cx.notify();
-        let Some(w) = when else { return };
+        let Some(w) = when else {
+            if let BusyRetry::Relaunch { key, .. } = ask.retry {
+                cx.emit(AppEvent::ModelRefused { key, error: "Change cancelled.".into(), uncertain: false });
+            }
+            return;
+        };
         match ask.retry {
             BusyRetry::Act { id, key } => self.act_when(id, &key, Some(w), cx),
             BusyRetry::Continue { key, to, mode, carry_work, allow_ignored, request_id } => {
@@ -3026,13 +3065,38 @@ impl AppState {
             self.hidden.insert(key.to_string(), now);
         }
         let key = key.to_string();
+        let work = (id == ActionId::Stop).then(|| {
+            let mut body = serde_json::json!({"verb":"stop","machine":machine,"sid":sid});
+            if let Some(w) = when {
+                body["when"] = w.into();
+            }
+            let token = self.work_id("Stop", &body, talk::new_id());
+            self.remember_work("Stop", title.clone(), body.clone(), &token);
+            (token, body)
+        });
+        let epoch = self.prefs_epoch;
+        let stop = work.clone();
         let (m2, s2, v2) = (machine.clone(), sid.clone(), verb.to_string());
-        self.call(
-            cx,
-            move |core| {
-                if id == ActionId::Fork { core.fork(&m2, &s2, when) } else { core.act_when(&m2, &v2, &s2, close, when) }
-            },
-            move |st, res, cx| {
+        let page = self.page_core.clone();
+        // Dispatch Stop before even encoding the settings snapshot.
+        let action = cx.background_executor().spawn(async move {
+            if let Some((token, body)) = stop {
+                return page.desktop_action(&body, &token);
+            }
+            if id == ActionId::Fork { page.fork(&m2, &s2, when) } else { page.act_when(&m2, &v2, &s2, close, when) }
+        });
+        if work.is_some() {
+            self.save_settings();
+        }
+        cx.spawn(async move |this, cx| {
+            let res = action.await;
+            let _ = this.update(cx, |st, cx| {
+                if let Some((work, _)) = work {
+                    st.settle_work(&work, matches!(talk::outcome(&res), Outcome::Unsure), cx);
+                }
+                if epoch != st.prefs_epoch {
+                    return;
+                }
                 st.busy.remove(&busy);
                 let off = id == ActionId::Stop && st.stop_off.remove(&key);
                 let closing = id == ActionId::Stop && st.close_stop.remove(&key);
@@ -3105,8 +3169,9 @@ impl AppState {
                     }
                 }
                 cx.notify();
-            },
-        );
+            });
+        })
+        .detach();
     }
 
     // ---------- Antigravity (#95), OpenCode (#715) and GitHub Copilot (#716) ----------
@@ -3119,10 +3184,18 @@ impl AppState {
             return;
         }
         cx.notify();
-        self.call(
-            cx,
-            move |core| core.interrupt(&machine, &sid),
-            move |st, res, cx| {
+        let epoch = self.prefs_epoch;
+        let page = self.page_core.clone();
+        let label = machine.clone();
+        let action = cx.background_executor().spawn(async move { page.interrupt(&machine, &sid) });
+        let work = self.work_notice("Stop reply", label, cx);
+        cx.spawn(async move |this, cx| {
+            let res = action.await;
+            let _ = this.update(cx, |st, cx| {
+                st.settle_work(&work, matches!(talk::outcome(&res), Outcome::Unsure), cx);
+                if epoch != st.prefs_epoch {
+                    return;
+                }
                 st.busy.remove(&busy);
                 match talk::outcome(&res) {
                     Outcome::Done => {}
@@ -3136,8 +3209,9 @@ impl AppState {
                 }
                 st.refresh_in(Duration::from_millis(600), cx);
                 cx.notify();
-            },
-        );
+            });
+        })
+        .detach();
     }
 
     /// The agent of the chat that job `id` starts, when it has a page in place of a terminal.
@@ -3185,6 +3259,32 @@ impl AppState {
         settings.unsure_start = settings.other_starts.remove(&settings.chat_scope);
         settings.pending_queue = settings.other_queues.remove(&settings.chat_scope);
         self.settings.draft_origin.get_or_insert(previous.clone());
+        // Chat keys can be identical on two homes. Retire pending action state
+        // with the page that owns it, including a Stop waiting for a job ID.
+        self.busy.retain(|key| {
+            ![":stop", ":dismiss", ":fork", ":handoff", ":fresh", ":resume", ":pass"]
+                .iter()
+                .any(|suffix| key.ends_with(*suffix))
+        });
+        self.busy_ask = None;
+        self.trust_ask = None;
+        self.move_ask = None;
+        self.stop_off.clear();
+        self.close_stop.clear();
+        self.user_stops.clear();
+        self.hidden.clear();
+        self.fresh_here.clear();
+        self.busy.retain(|k| !k.starts_with("later:") && !k.starts_with("schedule:"));
+        self.later_took.clear();
+        self.schedules_took.clear();
+        self.created_schedule = None;
+        // An unanswered schedule creation must keep its request ID if the
+        // person leaves this home and comes back to the same form.
+        self.retry_ids.retain(|key, _| key.starts_with("later:") || key.starts_with("schedule:"));
+        if !self.retry_ids.is_empty() {
+            self.queue_retries.insert(previous.clone(), std::mem::take(&mut self.retry_ids));
+        }
+        self.retry_ids = self.queue_retries.remove(&self.settings.chat_scope).unwrap_or_default();
         self.settings.last_chat_home.get_or_insert(previous.clone());
         let routes = self.settings.other_routes.remove(&self.settings.chat_scope).unwrap_or_default();
         self.settings.other_routes.insert(previous, std::mem::replace(&mut self.settings.saved, routes));
@@ -3199,6 +3299,14 @@ impl AppState {
             .unwrap_or_else(|| Arc::new(self.core.for_page()));
         self.chat_routes(self.settings.saved.connect_order());
         self.pending_delta = None;
+        self.star_pending.clear();
+        self.star_want.clear();
+        self.usage_seq += 1;
+        self.usage_loading = false;
+        self.usage_asking = false;
+        self.usage_loaded = 0.;
+        self.usage = None;
+        self.usage_error = None;
         self.prefs_epoch += 1;
         self.prefs = None;
         self.prefs_at = 0.;
@@ -3457,9 +3565,10 @@ impl AppState {
         self.setup_asked.remove(&key);
         cx.notify();
         let body = setup::look(&machine, agent);
+        let page = self.page_core.clone();
         self.call(
             cx,
-            move |core| core.account_op(&body),
+            move |_| page.account_op(&body),
             move |st, res, cx| {
                 st.agy_busy.remove(&busy);
                 match res {
@@ -3659,9 +3768,10 @@ impl AppState {
         }
         cx.notify();
         let body = setup::look(&machine, agent);
+        let page = self.page_core.clone();
         self.call(
             cx,
-            move |core| core.account_op(&body),
+            move |_| page.account_op(&body),
             move |st, res, cx| {
                 st.agy_busy.remove(&busy);
                 if let Err(e) = res {
@@ -3732,10 +3842,15 @@ impl AppState {
         cx.notify();
         let label = self.snap.label_of(machine).unwrap_or_else(|| machine.to_string());
         let (m, s) = (machine.to_string(), sid.to_string());
+        let epoch = self.prefs_epoch;
+        let page = self.page_core.clone();
         self.call(
             cx,
-            move |core| core.act(&m, "fresh", &s, None),
+            move |_| page.act(&m, "fresh", &s, None),
             move |st, res, cx| {
+                if epoch != st.prefs_epoch {
+                    return;
+                }
                 st.busy.remove(&busy);
                 match res {
                     Ok(Some(jid)) => {
@@ -3792,38 +3907,44 @@ impl AppState {
     /// Fetches the New sheet's prefs; `done` hears them (or the copy from before, when the server cannot be reached).
     /// Reads the usage panel's numbers. The last ones stay on screen while it reads, so reopening never flashes empty.
     pub fn load_usage(&mut self, cx: &mut Context<Self>) {
+        self.read_usage(true, cx);
+    }
+
+    fn read_usage(&mut self, check_age: bool, cx: &mut Context<Self>) {
         if self.usage_loading || self.usage_asking {
             return;
         }
         self.usage_loading = true;
         self.usage_loaded = Self::now();
+        let seq = self.usage_seq;
         cx.notify();
-        self.call(
-            cx,
-            |core| core.usage(),
-            |st, res, cx| {
-                st.usage_loading = false;
-                match res {
-                    Ok(u) => {
-                        // The account's report older than a couple of minutes (five while the panel stays open):
-                        // ask for a new one, so opening the panel is all it takes to see current numbers.
-                        let first = st.usage.is_none();
-                        let ask =
-                            sb_core::usage::wants_refresh(Some(&u), Self::now(), if first { 120.0 } else { 300.0 });
-                        st.usage = Some(u);
-                        st.usage_error = None;
-                        if ask {
-                            st.refresh_usage(cx);
-                        }
-                    }
-                    Err(e) => {
-                        log::info!("usage: {e}");
-                        st.usage_error = Some(e.to_string());
-                    }
+        self.call_prefs(cx, |core| core.usage(), move |st, res, cx| st.usage_read(seq, check_age, res, cx));
+    }
+
+    fn usage_read(
+        &mut self,
+        seq: u64,
+        check_age: bool,
+        res: Result<sb_core::api::ApiUsage, CoreError>,
+        cx: &mut Context<Self>,
+    ) {
+        if seq != self.usage_seq {
+            return;
+        }
+        self.usage_loading = false;
+        match res {
+            Ok(u) => {
+                let age = if self.usage.is_none() { 120.0 } else { 300.0 };
+                let ask = check_age && sb_core::usage::wants_refresh(Some(&u), Self::now(), age);
+                self.usage = Some(u);
+                self.usage_error = None;
+                if ask {
+                    self.refresh_usage(cx);
                 }
-                cx.notify();
-            },
-        );
+            }
+            Err(e) => self.usage_error = Some(e.to_string()),
+        }
+        cx.notify();
     }
 
     /// Every account, as the chip, its panel, the Accounts window and the switcher show them.
@@ -3950,9 +4071,10 @@ impl AppState {
                 }
             })
             .or_insert(Told::Asking);
+        let page = self.page_core.clone();
         self.call(
             cx,
-            move |core| core.account_op(&body),
+            move |_| page.account_op(&body),
             move |st, res, cx| {
                 st.heard_accounts(&m, res.as_ref().ok());
                 st.reload_accounts(cx);
@@ -4056,10 +4178,13 @@ impl AppState {
         self.acct_busy += 1;
         self.acct_err = None;
         cx.notify();
+        let work = self.work_notice("Account change", body["machine"].as_str().unwrap_or("Accounts").to_owned(), cx);
+        let page = self.page_core.clone();
         self.call(
             cx,
-            move |core| core.account_op(&body),
+            move |_| page.account_op(&body),
             move |st, res, cx| {
+                st.settle_work(&work, matches!(talk::outcome(&res), Outcome::Unsure), cx);
                 st.acct_busy = st.acct_busy.saturating_sub(1);
                 if let Err(e) = &res {
                     st.acct_err = Some(e.to_string());
@@ -4237,9 +4362,10 @@ impl AppState {
     fn check_sign_in(&mut self, machine: String, account: String, attempt: u64, last: bool, cx: &mut Context<Self>) {
         let body = serde_json::json!({"op": "status", "machine": machine, "refresh": true});
         let asked = machine;
+        let page = self.page_core.clone();
         self.call(
             cx,
-            move |core| core.account_op(&body),
+            move |_| page.account_op(&body),
             move |st, res, cx| {
                 st.heard_accounts(&asked, res.as_ref().ok());
                 let signed = res
@@ -4387,18 +4513,24 @@ impl AppState {
         if self.usage_asking {
             return;
         }
+        // Invalidate any panel read, even if it finishes after the refresh.
+        self.usage_seq += 1;
+        let seq = self.usage_seq;
+        self.usage_loading = false;
         // An older server has no such route: read what it has again instead.
         if self.usage.as_ref().is_some_and(|u| u.account_support.is_none()) {
-            self.usage_loading = false;
             return self.reload_usage(cx);
         }
         self.usage_asking = true;
         self.usage_loaded = Self::now();
         cx.notify();
-        self.call(
+        self.call_prefs(
             cx,
             |core| core.usage_refresh(),
-            |st, res, cx| {
+            move |st, res, cx| {
+                if seq != st.usage_seq {
+                    return;
+                }
                 st.usage_asking = false;
                 st.refresh_accounts(cx);
                 st.refresh(cx);
@@ -4419,27 +4551,7 @@ impl AppState {
 
     /// Reads /api/usage again without asking any machine.
     fn reload_usage(&mut self, cx: &mut Context<Self>) {
-        if self.usage_loading {
-            return;
-        }
-        self.usage_loading = true;
-        self.usage_loaded = Self::now();
-        cx.notify();
-        self.call(
-            cx,
-            |core| core.usage(),
-            |st, res, cx| {
-                st.usage_loading = false;
-                match res {
-                    Ok(u) => {
-                        st.usage = Some(u);
-                        st.usage_error = None;
-                    }
-                    Err(e) => st.usage_error = Some(e.to_string()),
-                }
-                cx.notify();
-            },
-        );
+        self.read_usage(false, cx);
     }
 
     /// The model menu: Default, what the server says the machines take, and older versions; or the built-in list.
@@ -4737,10 +4849,27 @@ impl AppState {
             cx.notify();
         }
         let (key, shown) = (format!("{machine}:{sid}"), name.clone());
+        let body = serde_json::json!({"verb":"rename","machine":machine,"sid":sid,"name":name});
+        let work = self.work_id("Rename", &body, talk::new_id());
+        self.remember_work("Rename", format!("{machine} · {shown}"), body.clone(), &work);
+        let sent = work.clone();
+        let receipt = self.track_settings();
+        let home = self.chat_home();
+        cx.notify();
+        let page = self.page_core.clone();
         self.call(
             cx,
-            move |core| core.rename(&machine, &sid, &name),
+            move |_| {
+                let core = &page;
+                crate::save::before_send(receipt)?;
+                core.desktop_action(&body, &sent)
+            },
             move |st, res, cx| {
+                st.settle_work(&work, matches!(talk::outcome(&res), Outcome::Unsure), cx);
+                if home != st.chat_home() {
+                    cx.defer(move |cx| done(false, cx));
+                    return;
+                }
                 match res {
                     Ok(note) => {
                         if let Some(note) = note {
@@ -4769,27 +4898,35 @@ impl AppState {
     /// failure puts it back.
     pub fn star(&mut self, key: &str, on: bool, cx: &mut Context<Self>) {
         let Some(s) = self.snap.session(key) else { return };
-        let (machine, sid) = (s.machine.clone(), s.sid.clone());
+        let (machine, sid, before) = (s.machine.clone(), s.sid.clone(), s.star);
+        let first = self.star_pending.insert(key.to_string(), on).is_none();
         self.star_want.insert(key.to_string(), (on, Self::now()));
         self.apply_stars(Self::now());
         cx.notify();
-        let key = key.to_string();
-        self.call(
+        if first {
+            self.write_star(key.to_string(), (machine, sid), on, before, cx);
+        }
+    }
+
+    fn write_star(&mut self, key: String, target: (String, String), on: bool, before: bool, cx: &mut Context<Self>) {
+        let (machine, sid) = target.clone();
+        self.call_prefs(
             cx,
             move |core| core.star(&machine, &sid, on),
             move |st, res, cx| {
-                match res {
-                    Ok(stored) => {
-                        st.star_want.insert(key.clone(), (stored, Self::now()));
-                        st.apply_stars(Self::now());
-                        st.refresh_in(Duration::from_millis(400), cx);
-                    }
-                    Err(e) => {
-                        st.star_want.insert(key.clone(), (!on, Self::now()));
-                        st.apply_stars(Self::now());
-                        st.toast(e.to_string(), None, true, cx);
-                    }
+                let Some(want) = st.star_pending.get(&key).copied() else { return };
+                if want != on {
+                    st.write_star(key, target, want, res.unwrap_or(before), cx);
+                    return;
                 }
+                st.star_pending.remove(&key);
+                let stored = res.unwrap_or_else(|e| {
+                    st.toast(e.to_string(), None, true, cx);
+                    before
+                });
+                st.star_want.insert(key, (stored, Self::now()));
+                st.apply_stars(Self::now());
+                st.refresh_in(Duration::from_millis(400), cx);
                 cx.notify();
             },
         );
@@ -4859,7 +4996,7 @@ impl AppState {
         let token = receipt.clone();
         self.later_took.remove(&id);
         cx.notify();
-        self.call(
+        self.call_prefs(
             cx,
             move |core| match token {
                 Some(token) => core.later_receipt(&body, &token),
@@ -4911,7 +5048,7 @@ impl AppState {
         #[cfg(test)]
         self.later_sent.push(body.clone());
         cx.notify();
-        self.call(
+        self.call_prefs(
             cx,
             move |core| core.schedules_receipt(&body, &id),
             move |st, res, cx| {
@@ -5033,6 +5170,7 @@ impl AppState {
     /// Lays the stars changed here over the snapshot until a refresh agrees (or 15 s pass).
     fn apply_stars(&mut self, now: f64) {
         let snap = &mut self.snap;
+        let pending = &self.star_pending;
         self.star_want.retain(|key, (on, at)| {
             let Some((m, sid)) = key.split_once(':') else { return false };
             let Some(s) = snap
@@ -5041,8 +5179,12 @@ impl AppState {
                 .find(|x| x.name == m)
                 .and_then(|x| x.sessions.iter_mut().find(|x| x.sid == sid))
             else {
-                return now - *at < 15.0;
+                return pending.contains_key(key) || now - *at < 15.0;
             };
+            if let Some(want) = pending.get(key) {
+                s.star = *want;
+                return true;
+            }
             if s.star == *on && now - *at > 1.0 {
                 return false;
             }
@@ -5422,7 +5564,7 @@ impl AppState {
         if !self.busy.insert(busy.clone()) {
             return;
         }
-        let req = ContinueRequest {
+        let mut req = ContinueRequest {
             machine: s.machine.clone(),
             sid: s.sid.clone(),
             to: to.to_string(),
@@ -5434,7 +5576,7 @@ impl AppState {
             preview: false,
             carry_work,
             allow_ignored: allow_ignored.clone(),
-            request_id: Some(request_id.clone()),
+            request_id: None,
         };
         let to_s = to.to_string();
         let src = s.machine_label.clone();
@@ -5442,12 +5584,27 @@ impl AppState {
         let title = s.title.clone();
         let topic = s.topic.clone();
         let key = key.to_string();
+        let body = serde_json::json!(req);
+        let request_id = self.work_id("Move", &body, request_id);
+        req.request_id = Some(request_id.clone());
+        self.remember_work("Move", format!("{topic} to {dst}"), body, &request_id);
+        let receipt = self.track_settings();
+        let home = self.chat_home();
         cx.notify();
+        let page = self.page_core.clone();
         self.call(
             cx,
-            move |core| core.continue_on(req),
+            move |_| {
+                let core = &page;
+                crate::save::before_send(receipt)?;
+                core.continue_on(req)
+            },
             move |st, res, cx| {
                 st.busy.remove(&busy);
+                st.settle_work(&request_id, matches!(talk::outcome(&res), Outcome::Unsure), cx);
+                if home != st.chat_home() {
+                    return;
+                }
                 match res {
                     Ok(Some(jid)) => {
                         let name = names::from_machine(&topic, &src);
@@ -5521,17 +5678,36 @@ impl AppState {
             self.toast(error, None, true, cx);
             return;
         };
-        b2["_request_id"] = id.into();
+        let saved = if body["edit"]["model"].is_array() {
+            serde_json::json!({"machine":m,"sid":sid,"change":body,"when":when})
+        } else {
+            serde_json::Value::Null
+        };
+        let id = self.work_id("Restart", &saved, id);
+        self.remember_work("Restart", title.clone(), saved, &id);
+        let receipt = self.track_settings();
+        let home = self.chat_home();
+        b2["_request_id"] = id.clone().into();
         cx.notify();
+        let page = self.page_core.clone();
         self.call(
             cx,
-            move |core| core.relaunch(&m, &sid, &b2, when),
+            move |_| {
+                let core = &page;
+                crate::save::before_send(receipt)?;
+                core.relaunch(&m, &sid, &b2, when)
+            },
             move |st, res, cx| {
                 st.busy.remove(&busy);
-                if match &res {
+                let settled = match &res {
                     Ok(r) => r.job.is_some() || r.need.as_deref() == Some("terminal"),
                     Err(e) => !matches!(talk::outcome::<()>(&Err(e.clone())), talk::Outcome::Unsure),
-                } {
+                };
+                st.settle_work(&id, !settled, cx);
+                if home != st.chat_home() {
+                    return;
+                }
+                if settled {
                     st.retry_ids.remove(&key);
                 }
                 match res {
@@ -5592,12 +5768,27 @@ impl AppState {
             return;
         }
         let (label, title, key) = (s.machine_label.clone(), s.title.clone(), key.to_string());
+        let body = serde_json::json!(req);
+        let id = self.work_id("Change model", &body, id);
+        self.remember_work("Change model", title.clone(), body, &id);
+        let sent = id.clone();
+        let receipt = self.track_settings();
+        let home = self.chat_home();
         cx.notify();
+        let page = self.page_core.clone();
         self.call(
             cx,
-            move |core| core.handover(&req, &id),
+            move |_| {
+                let core = &page;
+                crate::save::before_send(receipt)?;
+                core.handover(&req, &sent)
+            },
             move |st, res, cx| {
                 st.busy.remove(&busy);
+                st.settle_work(&id, matches!(res, Ok(None)) || matches!(talk::outcome(&res), Outcome::Unsure), cx);
+                if home != st.chat_home() {
+                    return;
+                }
                 match res {
                     Ok(Some(job)) => {
                         st.start_job(&job, JobKind::Relaunch, Some(key.clone()), &label, &label, Some(title), None, cx);
@@ -5631,7 +5822,28 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         let me = cx.entity();
-        self.call(cx, move |core| core.handover(&req, &once), move |_, res, cx| cx.defer(move |cx| done(res, me, cx)));
+        let body = serde_json::json!(req);
+        let id = self.work_id("Hand over", &body, once);
+        let label = format!("{} on {}", req.agent, req.machine);
+        self.remember_work("Hand over", label, body, &id);
+        let receipt = self.track_settings();
+        let sent = id.clone();
+        let home = self.chat_home();
+        cx.notify();
+        let page = self.page_core.clone();
+        self.call(
+            cx,
+            move |_| {
+                crate::save::before_send(receipt)?;
+                page.handover(&req, &sent)
+            },
+            move |st, res, cx| {
+                st.settle_work(&id, matches!(res, Ok(None)) || matches!(talk::outcome(&res), Outcome::Unsure), cx);
+                if home == st.chat_home() {
+                    cx.defer(move |cx| done(res, me, cx));
+                }
+            },
+        );
     }
 
     /// A chat goes on with another provider's model: the job is followed, and the new chat opens in a tab
@@ -5648,6 +5860,9 @@ impl AppState {
         show: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.jobs.iter().any(|j| j.id == job) {
+            return;
+        }
         if let Some(agent) = talks {
             self.talk_jobs.insert(job.clone(), agent);
         }
@@ -5672,13 +5887,20 @@ impl AppState {
         let kind = if req.machine == "auto" { JobKind::Auto } else { JobKind::Start };
         let page = self.page_core.clone();
         let home = self.chat_home();
+        let body = serde_json::json!(req);
+        let id = self.work_id("Start", &body, once.0);
+        self.remember_work("Start", format!("{name} on {label}"), body, &id);
+        let receipt = self.track_settings();
+        let sent = id.clone();
+        cx.notify();
         self.call(
             cx,
             move |_| {
-                crate::save::before_send(once.1)?;
-                page.start_once(req, &once.0)
+                crate::save::before_send(once.1.into_iter().chain(receipt))?;
+                page.start_once(req, &sent)
             },
             move |st, res, cx| {
+                st.settle_work(&id, matches!(talk::outcome(&res), Outcome::Unsure), cx);
                 if st.chat_home() != home {
                     cx.defer(move |cx| done(res, cx));
                     return;
@@ -6077,7 +6299,28 @@ mod tests {
             a.asks_from = true;
             a.needs = Some(Default::default());
             a.notified.insert("work:one".into(), (1, None));
+            a.star_pending.insert("studio:a".into(), true);
+            a.star_want.insert("studio:a".into(), (true, 0.));
+            a.usage = Some(Default::default());
+            a.usage_asking = true;
+            let retry = super::BusyRetry::Act { id: super::ActionId::Stop, key: "studio:a".into() };
+            a.ask_busy("Stop it", "Working".into(), Vec::new(), retry, cx);
+            a.busy.insert("later:q".into());
+            a.busy.insert("schedule:new".into());
+            a.later_took.insert("q".into());
+            a.schedules_took.insert("new".into());
+            a.created_schedule = Some("q".into());
+            a.busy.insert("studio:a:stop".into());
+            a.stop_off.insert("studio:a".into());
+            a.close_stop.insert("studio:a".into());
             a.switch_scope("another".into());
+            assert!(a.busy_ask.is_none());
+            assert!(!a.busy.contains("studio:a:stop"));
+            assert!(!a.busy.contains("later:q") && !a.busy.contains("schedule:new"));
+            assert!(a.later_took.is_empty() && a.schedules_took.is_empty() && a.created_schedule.is_none());
+            assert!(a.stop_off.is_empty() && a.close_stop.is_empty());
+            assert!(a.star_pending.is_empty() && a.star_want.is_empty());
+            assert!(a.usage.is_none() && !a.usage_asking);
             assert!(!a.asks_from && a.needs.is_none() && a.notified.is_empty());
             assert!(a.prefs.is_none());
             assert_eq!(a.prefs_at, 0.);
@@ -6653,6 +6896,38 @@ mod list_tests {
         sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), AppState::now())
     }
 
+    #[gpui::test]
+    fn refresh_supersedes_panel_data_and_errors(cx: &mut TestAppContext) {
+        let app = cx.update(init_for_test);
+        app.update(cx, |s, cx| {
+            s.load_usage(cx);
+            let read = s.usage_seq;
+            s.refresh_usage(cx);
+            let fresh = sb_core::api::ApiUsage { now: Some(20.), ..Default::default() };
+            s.usage = Some(fresh.clone());
+            s.usage_asking = false;
+            s.usage_read(read, false, Ok(Default::default()), cx);
+            s.usage_read(read, false, Err(CoreError::Timeout), cx);
+            assert_eq!(s.usage, Some(fresh));
+            assert!(s.usage_error.is_none() && !s.usage_loading);
+        });
+    }
+
+    #[gpui::test]
+    fn quick_unstar_survives_a_late_board_while_saving(cx: &mut TestAppContext) {
+        let app = cx.update(init_for_test);
+        app.update(cx, |s, cx| {
+            s.snap = waiting(serde_json::Value::Null);
+            s.star("studio:a", true, cx);
+            s.star("studio:a", false, cx);
+            assert_eq!(s.star_pending.get("studio:a"), Some(&false));
+            s.apply_stars(AppState::now() + 2.);
+            s.snap.machines[0].sessions[0].star = true;
+            s.apply_stars(AppState::now() + 3.);
+            assert!(!s.snap.session("studio:a").unwrap().star);
+        });
+    }
+
     #[test]
     fn a_stand_in_cannot_confirm_a_lost_permission_answer() {
         let mut board = waiting(serde_json::Value::Null);
@@ -6779,6 +7054,12 @@ mod list_tests {
             assert_eq!(s.retry_id("prep:desk", choice.clone()).unwrap(), prep);
             s.finish_retry("prep:desk", &prep);
             assert_ne!(s.retry_id("prep:desk", choice.clone()).unwrap(), prep);
+            let home = s.chat_home();
+            let saved = s.retry_id("schedule:new", choice.clone()).unwrap();
+            s.switch_scope("Work".into());
+            assert_ne!(s.retry_id("schedule:new", choice.clone()).unwrap(), saved);
+            s.switch_scope(home);
+            assert_eq!(s.retry_id("schedule:new", choice.clone()).unwrap(), saved);
             let wake = s.retry_id("wake:a", choice.clone()).unwrap();
             assert_eq!(s.retry_id("wake:a", choice.clone()).unwrap(), wake);
             s.retry_ids.get_mut("wake:a").unwrap().2 -= std::time::Duration::from_secs(900);

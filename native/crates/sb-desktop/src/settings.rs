@@ -14,7 +14,7 @@ use gpui::{
 use gpui_base::input::{InputEvent, InputState, TextareaState};
 use sb_core::api::{ApiCapsView, ApiMachineRow, ApiMachines, ApiMcp, ApiPrefs, ApiRootDirs, ApiSetup};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 #[path = "settings_agents.rs"]
@@ -335,6 +335,13 @@ fn open_with(section: Section, machine: Option<String>, pick: Option<String>, cx
     }
 }
 
+struct MachineChange {
+    body: serde_json::Value,
+    seq: u64,
+    edit: u64,
+    added: Option<String>,
+}
+
 /// One machine being edited: its name or its folder.
 #[derive(Clone, Debug, PartialEq)]
 enum Edit {
@@ -371,6 +378,11 @@ pub struct SettingsView {
     /// A machine added over SSH: its page opens once the list has it.
     select_after: Option<String>,
     machines: Option<Result<ApiMachines, String>>,
+    machine_home: u64,
+    changes: Rc<RefCell<VecDeque<MachineChange>>>,
+    machine_seq: u64,
+    machine_applied: u64,
+    edit_seq: u64,
     /// A new order of the computers on its way, shared with the task that sends it: it goes out also when Settings
     /// closes meanwhile.
     order: Option<Rc<RefCell<ListSave>>>,
@@ -525,10 +537,32 @@ impl SettingsView {
                 InputEvent::Change => this.devices_relay_edited(cx),
                 _ => {}
             }),
-            cx.observe(&app, |_, _, cx| cx.notify()),
+            cx.observe(&app, |v, app, cx| {
+                let epoch = app.read(cx).prefs_epoch;
+                if epoch != v.machine_home {
+                    v.machine_home = epoch;
+                    v.changes = Default::default();
+                    v.machine = None;
+                    v.machines = None;
+                    v.picker = None;
+                    v.caps.clear();
+                    v.mcp.clear();
+                    v.order = None;
+                    v.removing = None;
+                    v.adding = false;
+                    v.edit = None;
+                    v.edit_seq += 1;
+                    v.error = None;
+                    v.load(cx);
+                }
+                cx.notify();
+            }),
             cx.on_release(|_, cx| colors::set_preview(None, cx)),
             cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
             cx.subscribe_in(&field, window, |this, _, ev: &InputEvent, _, cx| {
+                if let InputEvent::Change = ev {
+                    this.edit_seq += 1;
+                }
                 if let InputEvent::PressEnter { .. } = ev {
                     this.save_edit(cx);
                 }
@@ -551,6 +585,8 @@ impl SettingsView {
             }),
         ];
         let mut v = SettingsView {
+            machine_home: app.read(cx).prefs_epoch,
+            changes: Default::default(),
             projects: project_page::Projects::new(window, cx),
             app,
             focus: cx.focus_handle(),
@@ -562,6 +598,9 @@ impl SettingsView {
             extra,
             select_after: None,
             machines: None,
+            machine_seq: 0,
+            machine_applied: 0,
+            edit_seq: 0,
             order: None,
             edit: None,
             removing: None,
@@ -634,7 +673,9 @@ impl SettingsView {
         }
         // How each computer is connected, for the Machines list, and whether Devices belongs in the sidebar.
         v.app.update(cx, |s, cx| s.load_keys(cx));
-        v.app.update(cx, |s, cx| s.load_library(cx));
+        if matches!(section, Section::Library | Section::Machines) {
+            v.app.update(cx, |s, cx| s.load_library(cx));
+        }
         v
     }
 
@@ -653,6 +694,10 @@ impl SettingsView {
         if matches!(s, Section::Devices | Section::Connections) && self.section != s {
             self.devices_open(cx);
         }
+        // Computer details use the library to mark tools already imported.
+        if s == Section::Library || (s == Section::Machines && self.section != Section::Machines) {
+            self.app.update(cx, |s, cx| s.load_library(cx));
+        }
         self.section = s;
         if s == Section::Projects {
             self.load_projects(None, cx);
@@ -664,15 +709,13 @@ impl SettingsView {
         if s == Section::Terminal {
             crate::state::find_shells(cx);
         }
+        self.edit_seq += 1;
         self.machine = None;
         self.picker = None;
         self.edit = None;
         self.agy_off_ask = None;
         self.answers_reveal = None;
         self.scroll.scroll_to_item(0);
-        if s == Section::Library {
-            self.app.update(cx, |s, cx| s.load_library(cx));
-        }
         if s == Section::SharedFiles {
             self.shared_load(cx);
         }
@@ -698,17 +741,24 @@ impl SettingsView {
 
     /// What the machine's page shows live: its capabilities and its MCP servers.
     fn load_machine(&mut self, name: String, cx: &mut Context<Self>) {
-        let core = self.app.read(cx).core.clone();
+        let epoch = self.machine_home;
+        let core = self.app.read(cx).page_core.clone();
         cx.spawn(async move |this, cx| {
             let (c2, n2) = (core.clone(), name.clone());
             let caps = cx.background_executor().spawn(async move { c2.machine_caps(&n2) }).await;
             let _ = this.update(cx, |v, cx| {
+                if epoch != v.app.read(cx).prefs_epoch {
+                    return;
+                }
                 v.caps.insert(name.clone(), caps.map_err(|e| e.to_string()));
                 cx.notify();
             });
             let n3 = name.clone();
             let mcp = cx.background_executor().spawn(async move { core.machine_mcp(&n3) }).await;
             let _ = this.update(cx, |v, cx| {
+                if epoch != v.app.read(cx).prefs_epoch {
+                    return;
+                }
                 v.mcp.insert(name, mcp.map_err(|e| e.to_string()));
                 cx.notify();
             });
@@ -731,11 +781,15 @@ impl SettingsView {
         self.picker = Some(Picker { machine: machine.clone(), path: path.clone(), dirs: None });
         self.dir_scroll.set_offset(gpui::point(px(0.), px(0.)));
         self.edit = None;
-        let core = self.app.read(cx).core.clone();
+        let epoch = self.machine_home;
+        let core = self.app.read(cx).page_core.clone();
         cx.spawn(async move |this, cx| {
             let (m2, p2) = (machine.clone(), path.clone());
             let res = cx.background_executor().spawn(async move { core.machine_folders(&m2, &p2) }).await;
             let _ = this.update(cx, |v, cx| {
+                if epoch != v.app.read(cx).prefs_epoch {
+                    return;
+                }
                 if let Some(p) = v.picker.as_mut().filter(|p| p.machine == machine && p.path == path) {
                     p.dirs = Some(res.map_err(|e| e.to_string()));
                 }
@@ -769,16 +823,21 @@ impl SettingsView {
                 c.extra = extra.iter().filter_map(|x| x.as_str().map(String::from)).collect();
             }
         }
+        let seq = self.next_machine_read();
         let mut b = body;
         b["op"] = "caps".into();
         b["machine"] = machine.clone().into();
-        let core = self.app.read(cx).core.clone();
+        let epoch = self.machine_home;
+        let core = self.app.read(cx).page_core.clone();
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.machines_edit(&b) }).await;
             let _ = this.update(cx, |v, cx| {
+                if epoch != v.app.read(cx).prefs_epoch {
+                    return;
+                }
                 match res {
                     Ok(m) => {
-                        v.machines = Some(Ok(m));
+                        v.take_machines(seq, m);
                         v.error = None;
                         v.load_machine(machine, cx);
                     }
@@ -812,14 +871,34 @@ impl SettingsView {
         self.set_caps(name, serde_json::json!({"extra": extra}), cx);
     }
 
+    fn next_machine_read(&mut self) -> u64 {
+        self.machine_seq += 1;
+        self.machine_seq
+    }
+
+    // A list fetched before a successful edit must not undo it on screen.
+    fn take_machines(&mut self, seq: u64, list: ApiMachines) {
+        if seq > self.machine_applied {
+            self.machine_applied = seq;
+            self.machines = Some(Ok(list));
+        }
+    }
+
     fn load(&mut self, cx: &mut Context<Self>) {
-        let core = self.app.read(cx).core.clone();
+        let seq = self.next_machine_read();
+        let epoch = self.machine_home;
+        let core = self.app.read(cx).page_core.clone();
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.machines() }).await;
             let _ = this.update(cx, |v, cx| {
+                if epoch != v.app.read(cx).prefs_epoch {
+                    return;
+                }
                 // a list on screen stays when reading it again fails
-                if res.is_ok() || !matches!(v.machines, Some(Ok(_))) {
-                    v.machines = Some(res.map_err(|e| e.to_string()));
+                match res {
+                    Ok(list) => v.take_machines(seq, list),
+                    Err(e) if !matches!(v.machines, Some(Ok(_))) => v.machines = Some(Err(e.to_string())),
+                    Err(_) => {}
                 }
                 cx.notify();
             });
@@ -827,27 +906,51 @@ impl SettingsView {
         .detach();
     }
 
+    fn finish_machine_edit(&mut self, edit: u64) {
+        if self.edit_seq == edit {
+            self.edit = None;
+        }
+    }
+
     fn send(&mut self, body: serde_json::Value, cx: &mut Context<Self>) {
-        let core = self.app.read(cx).core.clone();
+        let change =
+            MachineChange { body, seq: self.next_machine_read(), edit: self.edit_seq, added: self.select_after.take() };
         self.error = None;
+        let changes = self.changes.clone();
+        changes.borrow_mut().push_back(change);
+        if changes.borrow().len() > 1 {
+            return;
+        }
+        // Keep the active edit at the front until it settles. Closing Settings leaves the writer running.
+        let epoch = self.machine_home;
+        let core = self.app.read(cx).page_core.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx.background_executor().spawn(async move { core.machines_edit(&body) }).await;
-            let _ = this.update(cx, |v, cx| {
-                match res {
-                    Ok(m) => {
-                        let added = v.select_after.take().filter(|n| m.machines.iter().any(|x| &x.name == n));
-                        v.machines = Some(Ok(m));
-                        v.edit = None;
-                        v.adding = false;
-                        if let Some(n) = added {
-                            v.open_machine(n, cx);
-                        }
-                        v.app.update(cx, |s, cx| s.refresh_in(std::time::Duration::from_millis(300), cx));
+            loop {
+                let Some(body) = changes.borrow().front().map(|c| c.body.clone()) else { break };
+                let core = core.clone();
+                let res = cx.background_executor().spawn(async move { core.machines_edit(&body) }).await;
+                let Some(MachineChange { body, seq, edit, added }) = changes.borrow_mut().pop_front() else { break };
+                let _ = this.update(cx, |v, cx| {
+                    if epoch != v.app.read(cx).prefs_epoch {
+                        return;
                     }
-                    Err(e) => v.error = Some(e.to_string()),
-                }
-                cx.notify();
-            });
+                    match res {
+                        Ok(m) => {
+                            v.take_machines(seq, m);
+                            if matches!(body["op"].as_str(), Some("rename" | "root")) {
+                                v.finish_machine_edit(edit);
+                            }
+                            if let Some(n) = added.filter(|n| edit == v.edit_seq && v.row_of(n).is_some()) {
+                                v.adding = false;
+                                v.open_machine(n, cx);
+                            }
+                            v.app.update(cx, |s, cx| s.refresh_in(std::time::Duration::from_millis(300), cx));
+                        }
+                        Err(e) => v.error = Some(e.to_string()),
+                    }
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }
@@ -859,6 +962,7 @@ impl SettingsView {
             Edit::When(_) => "When to use this tool",
             Edit::Limit(_) | Edit::SubMax(_) => "Sub-chat limit",
         };
+        self.edit_seq += 1;
         self.edit = Some(e);
         self.error = None;
         self.field.update(cx, |f, cx| {
@@ -926,9 +1030,11 @@ impl SettingsView {
             return;
         }
         let order = Rc::new(RefCell::new(ListSave::new(names.clone())));
+        let seq = self.next_machine_read();
         self.order = Some(order.clone());
         self.error = None;
-        let core = self.app.read(cx).core.clone();
+        let epoch = self.machine_home;
+        let core = self.app.read(cx).page_core.clone();
         cx.spawn(async move |this, cx| {
             let mut names = names;
             let res = loop {
@@ -941,10 +1047,13 @@ impl SettingsView {
                 }
             };
             let _ = this.update(cx, |v, cx| {
+                if epoch != v.app.read(cx).prefs_epoch {
+                    return;
+                }
                 v.order = None;
                 match res {
                     Ok(m) => {
-                        v.machines = Some(Ok(m));
+                        v.take_machines(seq, m);
                         v.app.update(cx, |s, cx| s.refresh_in(std::time::Duration::from_millis(300), cx));
                     }
                     Err(e) => {
@@ -2013,6 +2122,7 @@ impl SettingsView {
                                     .px(px(10.))
                                     .text_size(ui::font(13.))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.edit_seq += 1;
                                         this.adding = false;
                                         cx.notify();
                                     })),
@@ -2050,6 +2160,7 @@ impl SettingsView {
                             .aria_label("Add over SSH")
                             .child("Add over SSH")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.edit_seq += 1;
                                 this.adding = true;
                                 cx.notify();
                             })),
@@ -3231,6 +3342,63 @@ impl SettingsView {
         });
     }
 
+    fn voice_settings(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
+        let settings = &self.app.read(cx).settings;
+        let key = crate::voice::shortcut(settings.voice_key.as_deref()).1.to_uppercase();
+        let press = settings.voice_press;
+        let mut choices = div().flex().flex_wrap().gap(px(4.));
+        for (label, manual) in [("Hands-free", false), ("Press each turn", true)] {
+            let option = ui::seg_btn(t, label, press == manual, false).aria_label(label).child(label);
+            choices = choices.child(option.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                s.app.update(cx, |app, cx| {
+                    app.settings.voice_press = manual;
+                    app.save_settings();
+                    cx.notify();
+                });
+                cx.notify();
+            })));
+        }
+        for k in ["F6", "F7", "F8"] {
+            let option = ui::seg_btn(t, k, key == k, false).aria_label(format!("Talk shortcut {k}")).child(k);
+            choices = choices.child(option.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                s.app.update(cx, |app, cx| {
+                    app.settings.voice_key = Some(k.into());
+                    app.save_settings();
+                    cx.notify();
+                });
+                cx.notify();
+            })));
+        }
+        let helper = self.app.read(cx).settings.voice_helper;
+        let toggle = ui::line_btn(t, "voice-helper", 26.)
+            .role(gpui::Role::CheckBox)
+            .aria_toggled(if helper { gpui::Toggled::True } else { gpui::Toggled::False })
+            .aria_label(if helper { "Board helper on" } else { "Board helper off" })
+            .child(if helper { "Board helper on" } else { "Board helper off" })
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                s.app.update(cx, |app, cx| {
+                    app.settings.voice_helper = !helper;
+                    app.save_settings();
+                    cx.notify();
+                });
+                cx.notify();
+            }));
+        Self::group(
+            t,
+            "Voice calls",
+            Some("Hands-free and Press each turn apply to your next call. The shortcut and board helper change now."),
+            vec![
+                choices.into_any_element(),
+                Self::crow(
+                    t,
+                    "Board helper",
+                    Some("When the board needs help, it sends your question, the last exchange, chat titles, states and up to three short replies to Claude Haiku. This uses your Claude plan.".into()),
+                    Some(toggle.into_any_element()),
+                ),
+            ],
+        )
+    }
+
     fn new_sessions(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
         let app = self.app.read(cx);
         let model = app.prefs.as_ref().map(|p| p.summary_model.as_deref().unwrap_or("opus"));
@@ -3344,6 +3512,7 @@ impl SettingsView {
                 ),
                 setups,
             ))
+            .child(self.voice_settings(t, cx))
             .children(self.chat_starts_row(t, cx))
             .children(self.idle_stop_row(t, cx))
             .into_any_element()
@@ -4241,11 +4410,14 @@ impl SettingsView {
             return box_.child(choose("review", "Review app removal")).into_any_element();
         };
         box_ = box_.child(ui::wrap(
-            "Only the app moves to the Trash. The helper, login items, home server, chats, settings, sign-ins, keys, caches, logs and shortcuts stay. Paired devices stay connected.",
+            "The app and the files listed for removal go to Trash. Your home server, chats, settings, sign-ins, keys and unverified files stay. Helpers stay unless you remove them separately.",
         ));
         box_ = box_.child(ui::wrap(plan.inventory.warning()));
         for item in &plan.files.remove {
             box_ = box_.child(ui::wrap(format!("Move {} to Trash", item.path.display())).text_size(ui::font(13.)));
+        }
+        for (path, _) in &plan.extras {
+            box_ = box_.child(ui::wrap(format!("Move {} to Trash", path.display())).text_size(ui::font(13.)));
         }
         if !plan.inventory.lines.is_empty() || !plan.files.keep.is_empty() {
             box_ = box_.child("These files and folders stay here");
@@ -4264,8 +4436,18 @@ impl SettingsView {
                     .aria_label(title.clone())
                     .child(title)
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        if !cfg!(any(test, feature = "shots")) && folder.is_dir() {
-                            cx.open_with_system(&folder);
+                        if !cfg!(any(test, feature = "shots")) {
+                            let folder = folder.clone();
+                            cx.spawn(async move |_, cx| {
+                                let dir = cx
+                                    .background_executor()
+                                    .spawn(async move { folder.is_dir().then_some(folder) })
+                                    .await;
+                                if let Some(dir) = dir {
+                                    cx.update(|cx| cx.open_with_system(&dir));
+                                }
+                            })
+                            .detach();
                         }
                     })),
             );
@@ -4299,15 +4481,15 @@ impl SettingsView {
         box_.child(choose("keep", "Cancel"))
             .child(
                 ui::primary_btn(t, "remove-now", 34.)
-                    .aria_label("Move app to Trash and quit")
-                    .child("Move app to Trash and quit")
+                    .aria_label("Move listed items to Trash and quit")
+                    .child("Move listed items to Trash and quit")
                     .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
                         if v.removal.busy || v.removal.confirmation.is_some() || v.removal.plan.as_ref() != Some(&plan)
                         {
                             return;
                         }
                         v.removal.busy = true;
-                        v.removal.note = "Moving the app to the Trash…".into();
+                        v.removal.note = "Moving the listed items to Trash…".into();
                         cx.notify();
                         let plan = plan.clone();
                         cx.spawn(async move |this, cx| {
@@ -4474,6 +4656,8 @@ impl SettingsView {
         }
         let mut nav = div()
             .id("st-nav")
+            .role(gpui::Role::TabList)
+            .aria_label("Settings pages")
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.nav_scroll)
@@ -5062,6 +5246,73 @@ mod view_tests {
         .unwrap();
         cx.run_until_parked();
         w.update(cx, |v, _, cx| assert_eq!(v.app.read(cx).prefs.as_ref().unwrap().presets, [a])).unwrap();
+    }
+
+    #[gpui::test]
+    fn settings_reads_the_library_only_where_needed(cx: &mut TestAppContext) {
+        let w = settings(Section::Appearance, cx);
+        w.update(cx, |v, _, cx| {
+            assert_eq!(v.app.read(cx).lib_seq, 0);
+            v.go(Section::Machines, cx);
+            assert_eq!(v.app.read(cx).lib_seq, 1);
+            v.go(Section::Machines, cx);
+            assert_eq!(v.app.read(cx).lib_seq, 1);
+            v.go(Section::Library, cx);
+            assert_eq!(v.app.read(cx).lib_seq, 2);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn rapid_renames_leave_in_the_order_saved(cx: &mut TestAppContext) {
+        let w = settings(Section::Machines, cx);
+        w.update(cx, |v, window, cx| {
+            for label in ["First", "Second"] {
+                v.start_edit(Edit::Name("studio".into()), label.into(), window, cx);
+                v.save_edit(cx);
+            }
+            let changes = v.changes.borrow();
+            assert_eq!(changes[0].body["label"], "First");
+            assert_eq!(changes[1].body["label"], "Second");
+        })
+        .unwrap();
+        cx.run_until_parked();
+        w.update(cx, |v, _, _| assert!(v.changes.borrow().is_empty())).unwrap();
+    }
+
+    #[gpui::test]
+    fn machine_edits_belong_to_the_home_that_opened_them(cx: &mut TestAppContext) {
+        let w = settings(Section::Machines, cx);
+        w.update(cx, |v, window, cx| {
+            v.machine = Some("studio".into());
+            v.start_edit(Edit::Name("studio".into()), "Draft".into(), window, cx);
+            v.app.update(cx, |s, cx| {
+                s.prefs_epoch += 1;
+                cx.notify();
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        w.update(cx, |v, _, _| assert!(v.machine.is_none() && v.edit.is_none())).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_late_machine_list_cannot_replace_an_edit(cx: &mut TestAppContext) {
+        let w = settings(Section::Machines, cx);
+        w.update(cx, |v, window, cx| {
+            v.start_edit(Edit::Name("studio".into()), "First".into(), window, cx);
+            let edit = v.edit_seq;
+            let old = v.next_machine_read();
+            let save = v.next_machine_read();
+            let row = ApiMachineRow { name: "studio".into(), ..Default::default() };
+            v.start_edit(Edit::Root("studio".into()), "Draft".into(), window, cx);
+            v.take_machines(save, ApiMachines { machines: vec![row], ..Default::default() });
+            v.finish_machine_edit(edit);
+            assert_eq!(v.edit, Some(Edit::Root("studio".into())));
+            v.take_machines(old, ApiMachines::default());
+            assert!(v.row_of("studio").is_some());
+        })
+        .unwrap();
     }
 
     #[gpui::test]

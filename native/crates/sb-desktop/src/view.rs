@@ -441,6 +441,14 @@ pub enum Go {
     History,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Question {
+    Confirm,
+    Busy,
+    Trust,
+    Move,
+}
+
 pub struct BoardView {
     pub expanded_cold: std::collections::HashSet<String>,
     pub app: Entity<AppState>,
@@ -476,6 +484,12 @@ pub struct BoardView {
     pub(crate) asked_over: Option<std::time::Instant>,
     /// What had it then: the terminal, or something in one of its panels.
     asked_from: Option<FocusHandle>,
+    /// A question took the keyboard and has to give it back.
+    asked: Option<Question>,
+    question_options: std::cell::RefCell<Vec<FocusHandle>>,
+    option_count: std::cell::Cell<usize>,
+    sheet_from: Option<FocusHandle>,
+    question_focus: FocusHandle,
     pub solo: Option<String>,
     pub focus: FocusHandle,
     confirm_buttons: [FocusHandle; 2],
@@ -1090,6 +1104,11 @@ impl BoardView {
             focus_float: false,
             asked_over: None,
             asked_from: None,
+            asked: None,
+            question_options: Default::default(),
+            option_count: Default::default(),
+            sheet_from: None,
+            question_focus: cx.focus_handle(),
             solo,
             focus,
             confirm_buttons: [cx.focus_handle(), cx.focus_handle()],
@@ -1453,7 +1472,30 @@ impl BoardView {
     }
 
     fn on_activate(&mut self, _: &Activate, window: &mut Window, cx: &mut Context<Self>) {
-        if self.menu.is_some() && self.confirm.is_none() {
+        // Only the dialog itself has a default. A focused control gets its
+        // own Enter, and a submit from a field cannot also choose a default.
+        if let Some(question) = self.front_question(cx) {
+            if !self.question_focus.is_focused(window) {
+                if self.question_focus.contains_focused(window, cx)
+                    || self.confirm_buttons.iter().any(|f| f.is_focused(window))
+                    || self.typing_message(window, cx)
+                {
+                    cx.propagate();
+                }
+                return;
+            }
+            if self.asked_over.is_some_and(|at| at.elapsed() < ASKED_JUST_NOW) {
+                return;
+            }
+            match question {
+                Question::Move => self.app.update(cx, |s, cx| s.confirm_move(cx)),
+                Question::Trust => self.app.update(cx, |s, cx| s.answer_trust(true, cx)),
+                Question::Busy => self.app.update(cx, |s, cx| s.answer_busy(Some("idle"), cx)),
+                Question::Confirm => self.confirm_ok(cx),
+            }
+            return;
+        }
+        if self.menu.is_some() {
             cx.propagate();
             return;
         }
@@ -1467,31 +1509,6 @@ impl BoardView {
         }
         if button && !picture && nav_keys_ok(&self.key_state(cx)) {
             cx.propagate();
-            return;
-        }
-        // It came up while someone typed in a terminal: that Enter was for the program, so it answers nothing.
-        if self.asked_over.is_some_and(|at| at.elapsed() < ASKED_JUST_NOW) {
-            return;
-        }
-        if self.app.read(cx).move_ask.is_some() {
-            self.app.update(cx, |s, cx| s.confirm_move(cx));
-            return;
-        }
-        if self.app.read(cx).trust_ask.is_some() {
-            self.app.update(cx, |s, cx| s.answer_trust(true, cx));
-            return;
-        }
-        if self.app.read(cx).busy_ask.is_some() {
-            // Enter takes the default: when they finish
-            self.app.update(cx, |s, cx| s.answer_busy(Some("idle"), cx));
-            return;
-        }
-        if self.confirm.is_some() {
-            if self.confirm_buttons.iter().any(|f| f.is_focused(window)) {
-                cx.propagate();
-            } else {
-                self.confirm_ok(cx);
-            }
             return;
         }
         match &self.overlay {
@@ -1603,6 +1620,9 @@ impl BoardView {
     }
 
     fn on_start_new(&mut self, _: &StartNew, window: &mut Window, cx: &mut Context<Self>) {
+        if self.front_question(cx).is_some() {
+            return;
+        }
         if let Overlay::New(sheet) = &self.overlay {
             let sheet = sheet.clone();
             sheet.update(cx, |s, cx| {
@@ -1616,7 +1636,14 @@ impl BoardView {
     }
 
     fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
-        if self.disarm_stop() {
+        if let Some(question) = self.front_question(cx) {
+            match question {
+                Question::Move => self.app.update(cx, |s, cx| s.cancel_move(cx)),
+                Question::Trust => self.app.update(cx, |s, cx| s.answer_trust(false, cx)),
+                Question::Busy => self.app.update(cx, |s, cx| s.answer_busy(None, cx)),
+                Question::Confirm => self.drop_confirm(),
+            }
+        } else if self.disarm_stop() {
         } else if self.ignore_armed.is_some() {
             self.ignore_armed = None;
         } else if self.notices_open {
@@ -1636,12 +1663,6 @@ impl BoardView {
         {
             let sheet = sheet.clone();
             sheet.update(cx, |s, cx| s.answer_trust(false, cx));
-        } else if self.app.read(cx).move_ask.is_some() {
-            self.app.update(cx, |s, cx| s.cancel_move(cx));
-        } else if self.app.read(cx).trust_ask.is_some() {
-            self.app.update(cx, |s, cx| s.answer_trust(false, cx));
-        } else if self.app.read(cx).busy_ask.is_some() {
-            self.app.update(cx, |s, cx| s.answer_busy(None, cx));
         } else if self.menu.is_some() {
             self.close_card_menu(window, cx);
         } else if self.app_menu_open {
@@ -1652,8 +1673,6 @@ impl BoardView {
             self.update_open = false;
         } else if self.plan_open {
             self.plan_open = false;
-        } else if self.confirm.is_some() {
-            self.drop_confirm();
         } else if self.tools_pick.is_some() {
             self.tools_pick = None;
         } else if self.cont_open.is_some() {
@@ -2369,28 +2388,109 @@ impl BoardView {
         }
     }
 
+    fn typing_message(&self, window: &Window, cx: &App) -> bool {
+        self.float
+            .as_ref()
+            .or_else(|| self.tab.checked_sub(1).and_then(|i| self.tabs.get(i)))
+            .is_some_and(|tab| tab.read(cx).typing_message(window, cx))
+    }
+
+    fn front_question(&self, cx: &App) -> Option<Question> {
+        let app = self.app.read(cx);
+        if app.move_ask.is_some() {
+            Some(Question::Move)
+        } else if app.trust_ask.is_some() {
+            Some(Question::Trust)
+        } else if app.busy_ask.is_some() {
+            Some(Question::Busy)
+        } else {
+            self.confirm.as_ref().map(|_| Question::Confirm)
+        }
+    }
+
+    // Busy choices and the available move options, in the order drawn.
+    fn option_focus(&self, cx: &App) -> FocusHandle {
+        let i = self.option_count.get();
+        self.option_count.set(i + 1);
+        let mut handles = self.question_options.borrow_mut();
+        if handles.len() == i {
+            handles.push(cx.focus_handle().tab_index(0).tab_stop(true));
+        }
+        handles[i].clone()
+    }
+
+    fn question_tab(&self, back: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(question) = self.front_question(cx) else { return false };
+        // Drop the RefCell borrow before focus callbacks can run.
+        let mut stops = self.question_options.borrow()[..self.option_count.get()].to_vec();
+        if question != Question::Busy {
+            stops.push(self.confirm_buttons[0].clone());
+            if self.app.read(cx).move_ask.as_ref().is_none_or(|a| a.can_send()) {
+                stops.push(self.confirm_buttons[1].clone());
+            }
+        }
+        let n = stops.len();
+        if n != 0 {
+            let at = stops.iter().position(|f| f.is_focused(window));
+            let next = if back { (at.unwrap_or(0) + n - 1) % n } else { at.map_or(0, |i| (i + 1) % n) };
+            window.focus(&stops[next], cx);
+            cx.notify();
+        }
+        true
+    }
+
     /// A question in front of a terminal takes the keyboard from it, however it came up, and gives it back after.
     /// Otherwise the Enter meant for the question would answer whatever the program asks.
     fn question_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let app = self.app.read(cx);
-        if self.confirm.is_some() || app.busy_ask.is_some() || app.trust_ask.is_some() || app.move_ask.is_some() {
+        if let Some(question) = self.front_question(cx) {
+            if self.asked != Some(question) {
+                self.asked_over = None;
+            }
+            if self.typing_message(window, cx) {
+                // Keep typing in the chat. Remember the box in case the person
+                // moves to a question button before dismissing the question.
+                self.asked_from = window.focused(cx);
+                self.asked = Some(question);
+                return;
+            }
             let has = |t: &Entity<TermTab>| t.read(cx).focus.contains_focused(window, cx);
             let list = self.foryou.read(cx).focus().contains_focused(window, cx);
-            if list || self.tabs.iter().chain(&self.float).any(has) {
-                self.asked_over = Some(std::time::Instant::now());
-                self.asked_from = window.focused(cx);
-                window.focus(&self.focus, cx);
+            let typing = list || self.tabs.iter().chain(&self.float).any(has);
+            if self.asked != Some(question) || typing || !self.question_focus.contains_focused(window, cx) {
+                if self.asked.is_none() {
+                    self.asked_from = window.focused(cx);
+                }
+                // Only an Enter meant for a program or a list is let go. A question someone asked for answers at once.
+                if typing {
+                    self.asked_over = Some(std::time::Instant::now());
+                }
+                self.asked = Some(question);
+                window.focus(&self.question_focus, cx);
             }
-        } else if self.asked_over.take().is_some() {
+        } else if self.asked.take().is_some() {
+            self.asked_over = None;
             let from = self.asked_from.take();
             // (Tab may have moved it on. A field that opened since keeps it.)
             let named = self.group_edit.is_some() || self.chat_edit.is_some();
-            if self.field_focus || named || !self.overlay.is_none() {
+            let finding = gpui::Focusable::focus_handle(self.sub_find.read(cx), cx).is_focused(window);
+            if self.typing_message(window, cx) || self.field_focus || named || finding {
+                return;
+            }
+            if !self.overlay.is_none() {
+                if let Some(f) = from.filter(|f| self.focus.contains(f, window)) {
+                    window.focus(&f, cx);
+                }
                 return;
             }
             let shown = self.float.as_ref().or_else(|| self.tab.checked_sub(1).and_then(|i| self.tabs.get(i)));
             // (or the board's own list)
             let own = shown.map_or_else(|| self.foryou.read(cx).focus().clone(), |t| t.read(cx).focus.clone());
+            let inside =
+                |f: &&FocusHandle| **f != self.focus && self.focus.contains(f, window) && !own.contains(f, window);
+            if let Some(f) = from.as_ref().filter(inside) {
+                window.focus(f, cx);
+                return;
+            }
             if let Some(f) = from.filter(|f| own.contains(f, window)) {
                 match shown.cloned() {
                     Some(t) => t.update(cx, |t, cx| t.pause_keys(cx)),
@@ -2425,10 +2525,18 @@ impl BoardView {
     // ---------- overlays ----------
 
     pub fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let from = self.sheet_from.take().filter(|_| matches!(self.overlay, Overlay::New(_)));
         self.overlay = Overlay::None;
         self.cont_open = None;
         self.pal_chats = false;
-        self.focus_current(window, cx);
+        if let Some(f) = from.filter(|f| self.focus.contains(f, window)) {
+            window.focus(&f, cx);
+        } else if let Some(tab) = &self.float {
+            let focus = tab.read(cx).focus.clone();
+            window.focus(&focus, cx);
+        } else {
+            self.focus_current(window, cx);
+        }
         cx.notify();
     }
 
@@ -2493,6 +2601,7 @@ impl BoardView {
             SheetEvent::More | SheetEvent::Failed(_) => {}
         });
         self.sheet_sub = Some(sub);
+        self.sheet_from = window.focused(cx);
         sheet.update(cx, |s, cx| s.focus_message(window, cx));
         self.overlay = Overlay::New(sheet);
         cx.notify();
@@ -2650,7 +2759,7 @@ impl BoardView {
             board: self.tab == 0 && self.main == Main::Board && self.pier.view.is_none(),
             harbor: self.pier.view.is_some(),
             sheet: !matches!(self.overlay, Overlay::None | Overlay::Archive { .. }),
-            confirm: self.confirm.is_some(),
+            confirm: self.front_question(cx).is_some(),
             naming: self.ask_focus || self.group_edit.is_some() || self.chat_edit.is_some(),
             field_focus: self.field_focus,
             // The flags drawer and the empty board's address field (firstrun.rs).
@@ -3905,11 +4014,17 @@ impl Render for BoardView {
         if self.focus_tab {
             self.focus_tab = false;
             // A group being named keeps the keyboard: taking it away would leave the field open with no caret.
-            if self.overlay.is_none() && self.group_edit.is_none() && self.chat_edit.is_none() {
+            // Question focus records the actual field before moving away from it.
+            let preserve = self.confirm.is_some() && (self.setup.is_some() || self.typing_message(window, cx));
+            if !preserve && self.overlay.is_none() && self.group_edit.is_none() && self.chat_edit.is_none() {
                 self.focus_current(window, cx);
             }
         }
         self.question_keys(window, cx);
+        // Talk must never save a disappearing dialog as its return target.
+        if self.asked.is_none() {
+            self.voice.update(cx, |v, cx| v.sync_focus(window, cx));
+        }
         if window.focused(cx) != had {
             // The terminal's grid is drawn from its cache, and with it the place typed text goes to: draw it again.
             window.defer(cx, |window, _| window.refresh());
@@ -3990,9 +4105,7 @@ impl Render for BoardView {
                 list.update(cx, |l, cx| l.toggle(window, cx));
             }))
             .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
-                if this.confirm.is_some() {
-                    let next = usize::from(this.confirm_buttons[0].is_focused(window));
-                    window.focus(&this.confirm_buttons[next], cx);
+                if this.question_tab(false, window, cx) {
                     return;
                 }
                 if !this.harbor_tab(window, cx) {
@@ -4001,9 +4114,7 @@ impl Render for BoardView {
                 this.setup_follow(window);
             }))
             .on_action(cx.listener(|this, _: &FocusPrev, window, cx| {
-                if this.confirm.is_some() {
-                    let prev = usize::from(!this.confirm_buttons[1].is_focused(window));
-                    window.focus(&this.confirm_buttons[prev], cx);
+                if this.question_tab(true, window, cx) {
                     return;
                 }
                 window.focus_prev(cx);
@@ -4210,8 +4321,13 @@ impl Render for BoardView {
                 root = root.child(self.scrim(&c, body, 880.));
             }
         }
-        if let Some((_, conf)) = &self.confirm {
-            root = root.child(self.confirm_box(&c, conf));
+        self.option_count.set(0);
+        let front = self.front_question(cx);
+        if front == Some(Question::Confirm)
+            && let Some((_, conf)) = &self.confirm
+        {
+            let marked = self.question_focus.is_focused(window) || self.confirm_buttons[1].is_focused(window);
+            root = root.child(self.confirm_box(&c, conf, marked));
         }
         if self.close_hint.is_some() {
             root = root.child(self.hint_el(&c, "Press again to close Switchboard"));
@@ -4219,10 +4335,14 @@ impl Render for BoardView {
             root = root.child(self.hint_el(&c, "Press Esc again to discard your changes"));
         }
         root = root.children(self.rename_sheet(&c));
-        if let Some(ask) = &c.app.busy_ask {
+        if front == Some(Question::Busy)
+            && let Some(ask) = &c.app.busy_ask
+        {
             root = root.child(self.busy_box(&c, ask));
         }
-        if let Some(ask) = &c.app.trust_ask {
+        if front == Some(Question::Trust)
+            && let Some(ask) = &c.app.trust_ask
+        {
             root = root.child(self.trust_box(&c, ask));
         }
         if let Some(ask) = &c.app.move_ask {
@@ -4343,7 +4463,8 @@ impl BoardView {
         let choice = |id: &'static str, title: String, note: &'static str, primary: bool| {
             let b = if primary { ui::primary_btn(&t, id, 52.) } else { ui::line_btn(&t, id, 52.) };
             let ink = if primary { t.on_accent } else { t.ink };
-            b.w_full().px(px(14.)).justify_start().child(
+            let b = b.track_focus(&self.option_focus(cx));
+            b.aria_label(format!("{title}. {note}")).w_full().px(px(14.)).justify_start().child(
                 div()
                     .flex()
                     .flex_col()
@@ -4380,6 +4501,9 @@ impl BoardView {
             .child(
                 div()
                     .id("busy-ask")
+                    .role(gpui::Role::Dialog)
+                    .track_focus(&self.question_focus)
+                    .aria_label("Work is still running")
                     .w(px(460.))
                     .p(px(22.))
                     .rounded(px(ui::R_SHEET))
@@ -4440,10 +4564,11 @@ impl BoardView {
                                 .on_click(answer(Some("now"))),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .justify_end()
-                                    .child(ui::ghost(&t, "busy-cancel", Some("Cancel"), None).on_click(answer(None))),
+                                div().flex().justify_end().child(
+                                    ui::ghost(&t, "busy-cancel", Some("Cancel"), None)
+                                        .track_focus(&self.option_focus(cx))
+                                        .on_click(answer(None)),
+                                ),
                             ),
                     ),
             )
@@ -4454,6 +4579,7 @@ impl BoardView {
         let t = c.t;
         let cx = c.cx;
         let can_send = ask.can_send();
+        let buttons = &self.confirm_buttons;
         let hover = t.hover;
         let body: AnyElement = match &ask.preview {
             None => div()
@@ -4533,7 +4659,7 @@ impl BoardView {
                                 ui::wrap(why.clone()).text_size(crate::ui::font(12.)).line_height(relative(1.35)).text_color(t.bad)
                             }));
                         if ch.available {
-                            ui::focusable(card, &t)
+                            ui::focusable(card, &t).track_focus(&self.option_focus(cx))
                                 .cursor_pointer()
                                 .hover(move |d| d.bg(hover))
                                 .active(|d| d.opacity(0.8))
@@ -4562,7 +4688,7 @@ impl BoardView {
                                     w.excluded_secrets.join(", ")
                                 ));
                             }
-                            ui::focusable(div().id("mv-carry-work"), &t)
+                            ui::focusable(div().id("mv-carry-work"), &t).track_focus(&self.option_focus(cx))
                                 .role(gpui::Role::CheckBox)
                                 .aria_label("Bring uncommitted files along")
                                 .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
@@ -4620,7 +4746,7 @@ impl BoardView {
                                 let file = path.clone();
                                 let checked = ask.allow_ignored.contains(path);
                                 let label = format!("Include ignored file {path:?}");
-                                ui::check_line(&t, SharedString::from(format!("ignored-{i}")), checked, &label)
+                                ui::check_line(&t, SharedString::from(format!("ignored-{i}")), checked, &label).track_focus(&self.option_focus(cx))
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         this.app.update(cx, |s, cx| s.toggle_ignored(&file, cx));
                                     }))
@@ -4639,7 +4765,7 @@ impl BoardView {
         let go_btn =
             ui::primary_btn(&t, "mv-go", 32.).aria_label(format!("Move to {}", ask.dst_label)).child("Move chat");
         let go_btn = if can_send {
-            go_btn.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            go_btn.track_focus(&buttons[1]).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.app.update(cx, |s, cx| s.confirm_move(cx));
             }))
         } else {
@@ -4647,6 +4773,9 @@ impl BoardView {
         };
         let card = div()
             .id("move-ask")
+            .role(gpui::Role::Dialog)
+            .track_focus(&self.question_focus)
+            .aria_label(format!("Move chat to {}", ask.dst_label))
             .max_h(relative(0.92))
             .w(px(480.))
             .max_w(relative(0.92))
@@ -4683,11 +4812,14 @@ impl BoardView {
                     .justify_end()
                     .gap(px(8.))
                     .child(
-                        ui::line_btn(&t, "mv-cancel", 32.).px(px(12.)).aria_label("Cancel").child("Cancel").on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                        ui::line_btn(&t, "mv-cancel", 32.)
+                            .track_focus(&buttons[0])
+                            .px(px(12.))
+                            .aria_label("Cancel")
+                            .child("Cancel")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.app.update(cx, |s, cx| s.cancel_move(cx));
-                            }),
-                        ),
+                            })),
                     )
                     .child(go_btn),
             );
@@ -4729,9 +4861,20 @@ impl BoardView {
             .child(
                 div()
                     .id("trust-ask")
+                    .role(gpui::Role::Dialog)
+                    .track_focus(&self.question_focus)
+                    .aria_label(words.title.clone())
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(crate::trust::card(&t, "trust-mv", &ask.shown, words, answer(true), answer(false))),
+                    .child(crate::trust::card(
+                        &t,
+                        "trust-mv",
+                        &ask.shown,
+                        words,
+                        &self.confirm_buttons,
+                        answer(true),
+                        answer(false),
+                    )),
             )
     }
 
@@ -4742,8 +4885,9 @@ impl BoardView {
         self.confirm_here = false;
         self.confirm_close = None;
         self.confirm_leave = None;
-        self.focus_tab = self.float.is_none();
-        self.focus_float = self.float.is_some();
+        // question_keys restores the exact field, including a chat composer.
+        self.focus_tab = self.asked.is_none() && self.float.is_none();
+        self.focus_float = self.asked.is_none() && self.float.is_some();
     }
 
     #[cfg(test)]
@@ -4784,6 +4928,7 @@ impl BoardView {
                 Leave::Group(gid) => self.close_group_now(&gid, cx),
                 Leave::Install { .. } => {} // it keeps going
                 Leave::Setup(to) => {
+                    self.asked_from = None;
                     self.discard_setup_choices(cx);
                     match to {
                         Go::Board => {}
@@ -4808,7 +4953,7 @@ impl BoardView {
         cx.notify();
     }
 
-    fn confirm_box(&self, c: &Ctx, conf: &Confirm) -> impl IntoElement {
+    fn confirm_box(&self, c: &Ctx, conf: &Confirm, marked: bool) -> impl IntoElement {
         let t = c.t;
         // Here OK, Enter and Esc all stay, and the other button is the one that leaves.
         let leaves = match self.leave_asked() {
@@ -4834,7 +4979,8 @@ impl BoardView {
             .child(
                 div()
                     .id("confirm")
-                    .role(gpui::Role::Group)
+                    .role(gpui::Role::Dialog)
+                    .track_focus(&self.question_focus)
                     .aria_label(format!("{}. {}", conf.title, conf.body))
                     .w(px(440. * ui::text_scale(c.app.settings.ui_text_scale)))
                     .max_w(relative(0.92))
@@ -4925,7 +5071,7 @@ impl BoardView {
                                         t.on_accent,
                                     ))
                                     .child(conf.ok.clone())
-                                    .child(ui::kbd_in("↵", t.on_accent, t.on_accent.alpha(0.5)))
+                                    .when(marked, |b| b.child(ui::kbd_in("↵", t.on_accent, t.on_accent.alpha(0.5))))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.confirm_ok(cx))),
                             ),
                     ),
@@ -5727,6 +5873,59 @@ mod tests {
         ] {
             assert!(!nav_keys_ok(&s), "{s:?}");
         }
+    }
+
+    #[gpui::test]
+    fn move_above_trust_has_its_own_keyboard_until_dismissed(cx: &mut gpui::TestAppContext) {
+        use crate::state::{MoveAsk, TrustAsk, TrustRetry};
+        let app = cx.update(crate::state::init_for_test);
+        cx.update(super::bind_keys);
+        let (v, cx) = cx.add_window_view(|window, cx| super::BoardView::new(None, window, cx));
+        cx.run_until_parked();
+        app.update(cx, |a, cx| {
+            a.trust_ask = Some(TrustAsk {
+                shown: "~/project".into(),
+                declined: false,
+                on: "Studio".into(),
+                retry: TrustRetry::Continue {
+                    key: "none".into(),
+                    to: "studio".into(),
+                    when: None,
+                    mode: None,
+                    carry_work: false,
+                    allow_ignored: vec![],
+                    request_id: "first".into(),
+                },
+            });
+            a.move_ask = Some(MoveAsk {
+                key: "none".into(),
+                to: "studio".into(),
+                src_label: "Laptop".into(),
+                dst_label: "Studio".into(),
+                title: "Project".into(),
+                preview: None,
+                mode: "summary".into(),
+                carry_work: false,
+                allow_ignored: vec![],
+                request_id: "second".into(),
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("space enter");
+        assert!(app.read_with(cx, |a, _| a.move_ask.is_some()));
+        cx.simulate_keystrokes("shift-tab");
+        v.update_in(cx, |v, window, _| assert!(v.confirm_buttons[0].is_focused(window)));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |a, _| a.move_ask.is_none() && a.trust_ask.is_some()));
+        v.update_in(cx, |v, window, _| assert!(v.question_focus.is_focused(window)));
+        cx.simulate_keystrokes("shift-tab");
+        v.update_in(cx, |v, window, _| assert!(v.confirm_buttons[1].is_focused(window)));
+        cx.simulate_keystrokes("tab");
+        v.update_in(cx, |v, window, _| assert!(v.confirm_buttons[0].is_focused(window)));
+        cx.simulate_keystrokes("escape");
+        assert!(app.read_with(cx, |a, _| a.trust_ask.is_none()));
     }
 
     #[gpui::test]

@@ -45,19 +45,29 @@ pub struct Nav {
 
 impl Nav {
     pub fn new(app: Entity<AppState>, machine: String, folder: String, cx: &mut Context<Self>) -> Nav {
+        let mut n = Self::for_sheet(app, machine, cx);
+        n.folder = folder;
+        if !n.machine.is_empty() {
+            n.load(cx);
+        }
+        n
+    }
+
+    /// New chat shows places alongside its own folder tree. It opens a listing only on Browse.
+    pub fn for_sheet(app: Entity<AppState>, machine: String, cx: &mut Context<Self>) -> Nav {
         let mut n = Nav {
             app,
-            machine: String::new(),
+            machine,
             places: HashMap::new(),
             places_seq: 0,
-            folder,
+            folder: String::new(),
             listing: None,
             error: None,
             loading: false,
             seq: 0,
             privacy_opened: None,
         };
-        n.set_machine(machine, cx);
+        n.load_places(cx);
         n
     }
 
@@ -276,4 +286,18 @@ fn only_the_latest_folder_request_on_this_home_counts() {
     assert!(current_request(2, 2, "studio", "studio"));
     assert!(!current_request(1, 2, "studio", "studio"));
     assert!(!current_request(2, 2, "studio", "laptop"));
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn new_chat_reads_places_before_browsing_files(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext;
+    let app = cx.update(crate::state::init_for_test);
+    let nav = cx.new(|cx| Nav::for_sheet(app, "studio".into(), cx));
+    nav.update(cx, |n, cx| {
+        assert_eq!((n.places_seq, n.seq), (1, 0));
+        n.go("work".into(), cx);
+        assert_eq!((n.places_seq, n.seq), (1, 1));
+        assert_eq!(n.folder, "work");
+    });
 }

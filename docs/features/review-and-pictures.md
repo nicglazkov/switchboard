@@ -34,6 +34,14 @@ Saved copies stay on the chat's computer. A discarded preview is removed there. 
 **Delete saved pictures** removes Switchboard's copies. The exported project files stay where they were.
 Switchboard does not send these pictures to an agent. Files in the project may be readable by agents working there.
 
+## Show a short clip
+
+Export an MP4, MOV or WebM up to 20 MB in the Git project root. Use a simple name such as `preview.mov`. Keep the original extension and avoid extra dots in the name. A test can leave the file there too. Under **Short clip**, enter its name and choose **Preview clip**. Switchboard never starts a recording. The copy includes the original sound and metadata. Review them before saving.
+
+On iPhone, tap Play on the paused video. On desktop, **View clip** opens a local player in your browser. Playback starts muted. Use the player’s full-screen control to expand it. If the format won’t play, choose **Open file** in Switchboard. The external player may play sound.
+
+**Save clip** keeps one private copy with this chat on its computer. **Replace clip** changes only that copy. **Discard preview** leaves any saved clip alone. **Remove clip** leaves the project file and pictures alone. No clip is sent to a provider.
+
 ## Check a finished change on desktop
 
 In **Review & pictures**, choose **Run checks** to compare the chat’s claims with the tracked files on its computer. The time is UTC. Run again after edits. Results stay in the window.

@@ -68,6 +68,10 @@ impl Gate {
         self.recent.clear();
     }
 
+    pub fn halts_count(&self, text: &str, line: &str, now: f64) -> bool {
+        !normalized(text).is_empty() && self.decide(text, line, now) == Decision::Listen
+    }
+
     // A Windows hypothesis can stop playback, but never becomes chat text.
     pub fn preview(&self, text: &str, line: &str, now: f64) -> Decision {
         if line.is_empty() || normalized(text).split_whitespace().nth(1).is_none() {
@@ -118,6 +122,18 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::{Decision::*, *};
+
+    #[test]
+    fn a_partial_no_halts_the_clock_but_a_late_announcement_does_not() {
+        let mut gate = Gate { headset: true, ..Default::default() };
+        assert!(gate.halts_count("no", "Starting a new chat.", 0.8));
+        assert!(!gate.halts_count("starting", "Starting a new chat.", 0.9));
+        gate.ended("Starting a new chat.", 1.);
+        assert!(!gate.halts_count("starting a chat", "", 1.1));
+        assert!(!gate.halts_count("", "", 1.1));
+        assert!(gate.halts_count("no", "", 1.1));
+        assert!(gate.halts_count("wait", "", 2.));
+    }
 
     #[test]
     fn acknowledgement_needs_its_own_output_and_speech_evidence() {

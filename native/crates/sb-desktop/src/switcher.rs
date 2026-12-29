@@ -257,7 +257,7 @@ impl NewSheet {
                 self.preview(cx);
             } else {
                 let ok = self.codex_machines(a, cx);
-                if !self.uploading
+                if self.upload_batches == 0
                     && !self.has_uploads(cx)
                     && !ok.contains(&self.machine)
                     && let Some(m) = ok.first().cloned().or_else(|| self.codex_first(cx))

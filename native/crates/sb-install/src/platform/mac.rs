@@ -66,7 +66,18 @@ impl Platform for Mac {
             d.insert("RunAtLoad".into(), true.into());
             d.insert("LimitLoadToSessionType".into(), "Aqua".into());
             std::fs::create_dir_all(plist.parent().unwrap_or(Path::new("/")))?;
-            plist::Value::Dictionary(d).to_file_xml(&plist).map_err(io::Error::other)?;
+            use std::os::unix::fs::OpenOptionsExt;
+            let owned = sb_core::desktop_file::can_mark(&plist, app);
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&plist)?;
+            plist::Value::Dictionary(d).to_writer_xml(&mut file).map_err(io::Error::other)?;
+            if owned {
+                sb_core::desktop_file::mark(&file, app);
+            }
             // Not loaded now: loading it would open the app right away. launchd picks it up at the next login.
             return Ok(Applied::Done);
         }

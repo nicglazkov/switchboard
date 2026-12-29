@@ -98,6 +98,7 @@ pub fn card(
     id: &'static str,
     shown: &str,
     w: Words,
+    buttons: &[gpui::FocusHandle; 2],
     yes: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     no: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
@@ -177,6 +178,7 @@ pub fn card(
                 .gap(px(8.))
                 .child(
                     ui::line_btn(t, gpui::ElementId::from(format!("{id}-no")), 32.)
+                        .track_focus(&buttons[0])
                         .px(px(14.))
                         .text_size(crate::ui::font(13.))
                         .aria_label("Not now")
@@ -185,8 +187,10 @@ pub fn card(
                 )
                 .child(
                     ui::primary_btn(t, gpui::ElementId::from(format!("{id}-yes")), 32.)
+                        .track_focus(&buttons[1])
                         .px(px(16.))
                         .text_size(crate::ui::font(13.))
+                        .aria_label(w.yes.clone())
                         .child(w.yes)
                         .on_click(yes),
                 ),

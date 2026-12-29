@@ -3,6 +3,28 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.50 (2026-12-28)
+
+### Added
+
+- During a desktop voice call, pick a chat at the top and use Mute or End. When you start a chat by voice from the board, the call follows it.
+- Show a short clip next to a chat’s changes. Enter the name of an MP4, MOV or WebM in the project’s top folder, preview it, then save a private copy with the chat.
+- iPhone: Select several chats and act on them together. You see the result for each one.
+- Windows: Choose the model for Antigravity chats and set the effort when the model offers it.
+
+### Changed
+
+- On desktop, look under Waiting and scheduled work for slow starts, uploads and model changes. If an answer goes missing, you can retry some requests there.
+- iPhone: Chats need less work to open, scroll and follow a long reply.
+- iPhone: When your home computer can’t be reached, one notice replaces the stack above your chats.
+- On Mac and Linux, removing the app shows which files go to the Trash and which stay.
+
+### Fixed
+
+- Change computers in New chat on desktop and you can send the selected files to the new computer. The app says if you need to choose any again.
+- On desktop, New chat names the first file that failed to upload and explains why.
+- Changing the model works from the same place in working, idle and sleeping chats, and shows the reason if it can’t.
+
 ## 0.9.49 (2026-12-28)
 
 ### Added

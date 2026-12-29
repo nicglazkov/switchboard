@@ -233,12 +233,12 @@ fn keychain_set(tool: &str, name: &str, value: String) -> Result<(), String> {
     Ok(())
 }
 
-pub fn local_keys(name: &str, os: Option<&str>) -> bool {
+pub fn local_keys(name: &str, os: Option<&str>, here: Option<&str>) -> bool {
     if cfg!(target_os = "macos") {
-        return this_mac().is_some_and(|h| is_this_mac(name, os, h));
+        return here.is_some_and(|h| is_this_mac(name, os, h));
     }
     let platform = if cfg!(windows) { "windows" } else { "linux" };
-    os == Some(platform) && key_machine().as_deref() == Some(name)
+    os == Some(platform) && here == Some(name)
 }
 
 fn key_machine() -> Option<String> {
@@ -340,14 +340,15 @@ impl AppState {
         let seq = self.lib_seq;
         self.call(
             cx,
-            |core| core.library(),
+            |core| core.library().map(|library| (library, key_machine())),
             move |st, res, cx| {
                 match res {
                     Ok(_) if !newer_read(seq, st.lib_shown) => {}
-                    Ok(l) => {
+                    Ok((l, here)) => {
                         st.lib_shown = seq;
+                        st.lib_machine = here;
                         // Keys saved on this Mac are forgotten once the server no longer lists them as missing here.
-                        if let Some(mine) = key_machine().and_then(|h| l.machines.get(&h)) {
+                        if let Some(mine) = st.lib_machine.as_ref().and_then(|h| l.machines.get(h)) {
                             st.lib_keys_here.retain(|k| {
                                 k.split_once('/').is_some_and(|(t, n)| {
                                     mine.get(t).is_some_and(|x| x.missing_secrets.iter().any(|m| m == n))
@@ -716,6 +717,20 @@ mod tests {
             "python3 ~/.claude/switchboard/sb.py secret set web-fetch WEB_FETCH_KEY"
         );
         assert!(secret_command(Some("windows"), "a", "B").starts_with("python \""));
+    }
+
+    #[test]
+    fn local_key_rows_use_the_library_snapshot() {
+        let os = if cfg!(target_os = "macos") {
+            "mac"
+        } else if cfg!(windows) {
+            "windows"
+        } else {
+            "linux"
+        };
+        assert!(local_keys("a", Some(os), Some("a")));
+        assert!(!local_keys("a", Some(os), Some("b")));
+        assert!(!local_keys("a", Some(os), None));
     }
 
     #[test]

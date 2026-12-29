@@ -194,6 +194,8 @@ pub struct ModelSwitch {
     open: bool,
     step: Step,
     lists: handover::Lists,
+    list_epoch: u64,
+    list_home: String,
     asked: HashSet<(Agent, String)>,
     /// The account picked for a provider, where there's more than one.
     acct: HashMap<Agent, String>,
@@ -231,14 +233,17 @@ pub struct ModelSwitch {
 impl ModelSwitch {
     pub fn new(app: Entity<AppState>, cx: &mut Context<Self>) -> ModelSwitch {
         let subs = vec![
-            cx.observe(&app, |this, app, cx| {
-                let on = |k: &String| app.read(cx).busy.contains(&format!("{k}:relaunch"));
-                if this.relaunched.as_ref().is_some_and(|k| !on(k)) {
-                    this.relaunched = None;
-                }
-                cx.notify()
-            }),
+            // Settling the receipt can notify before the terminal command is delivered.
+            // Only the actual answer can retire this sheet's request.
+            cx.observe(&app, |_, _, cx| cx.notify()),
             cx.subscribe(&app, |this, _, ev: &AppEvent, cx| {
+                // Hidden pickers may not have rendered since the home changed.
+                if this.list_home != this.app.read(cx).settings.chat_scope {
+                    return;
+                }
+                if let AppEvent::Relaunching { key } | AppEvent::ModelRefused { key, .. } = ev {
+                    this.relaunched.take_if(|k| *k == *key);
+                }
                 if let AppEvent::Relaunching { key } = ev
                     && this.open
                     && this.key.as_ref() == Some(key)
@@ -312,6 +317,7 @@ impl ModelSwitch {
             }),
         ];
         ModelSwitch {
+            list_home: app.read(cx).chat_home(),
             app,
             key: None,
             bar: None,
@@ -319,6 +325,7 @@ impl ModelSwitch {
             open: false,
             step: Step::List,
             lists: HashMap::new(),
+            list_epoch: 0,
             asked: HashSet::new(),
             acct: HashMap::new(),
             pick: ui::Drop::default(),
@@ -346,11 +353,21 @@ impl ModelSwitch {
 
     /// The chat it is for, and how the bar around it looks. Said on every frame of that bar.
     pub fn set(&mut self, key: Option<&str>, bar: Option<Theme>, tight: bool, cx: &App) {
-        if self.key.as_deref() != key {
-            self.keep(cx);
+        let changed = self.list_home != self.app.read(cx).settings.chat_scope;
+        if changed || self.key.as_deref() != key {
+            if changed {
+                self.list_home = self.app.read(cx).chat_home();
+                self.drafts.clear();
+                self.last.clear();
+                self.pending.clear();
+                self.relaunched = None;
+            } else {
+                self.keep(cx);
+            }
             self.key = key.map(str::to_string);
             self.open = false;
             self.acct.clear();
+            self.list_epoch += 1;
             self.lists.clear();
             self.start_over();
         }
@@ -413,6 +430,7 @@ impl ModelSwitch {
         self.start_over();
         self.open = true;
         self.more.clear();
+        self.list_epoch += 1;
         self.asked.clear();
         self.lists.retain(|_, l| l.is_some()); // (one that failed is asked for again)
         self.before = window.focused(cx);
@@ -518,7 +536,7 @@ impl ModelSwitch {
         let mut need: Vec<_> = self
             .groups(cx)
             .iter()
-            .filter(|g| g.loading)
+            .filter(|g| g.loading || (g.why.is_none() && g.note.is_none() && g.agent != Agent::Silk))
             .map(|g| handover::list_key(g.agent, g.account.as_deref()))
             .collect();
         need.push(claude); // (what the app had may be old)
@@ -526,9 +544,11 @@ impl ModelSwitch {
             if !self.asked.insert(key.clone()) {
                 continue;
             }
-            let core = self.app.read(cx).core.clone();
+            let core = self.app.read(cx).page_core.clone();
             let machine = self.session(cx).map(|s| s.machine.clone()).unwrap_or_default();
             let there = machine.clone();
+            let epoch = self.list_epoch;
+            let home = self.app.read(cx).chat_home();
             cx.spawn(async move |this, cx| {
                 let (agent, account) = key.clone();
                 let ask = cx.background_executor().spawn(async move {
@@ -539,7 +559,10 @@ impl ModelSwitch {
                 });
                 let got = ask.await;
                 let _ = this.update(cx, |s, cx| {
-                    if s.session(cx).is_none_or(|c| c.machine != there) {
+                    if epoch != s.list_epoch
+                        || home != s.app.read(cx).chat_home()
+                        || s.session(cx).is_none_or(|c| c.machine != there)
+                    {
                         return; // (another chat shows by now, and this is about the other one's computer)
                     }
                     s.got_list(key, got);
@@ -605,8 +628,7 @@ impl ModelSwitch {
     }
 
     fn pick(&mut self, g: &Group, m: &ModelChoice, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(key) = self.key.clone() else { return };
-        if self.press.sending {
+        if self.key.is_none() || self.press.sending {
             return;
         }
         if g.same && m.id.is_empty() {
@@ -625,30 +647,12 @@ impl ModelSwitch {
         if !g.same {
             return self.hand(g, m, window, cx);
         }
-        if !g.agent.is_acp()
-            && !self.press.now
-            && self.session(cx).is_some_and(|s| s.status.as_deref() == Some("waiting"))
-        {
-            self.press.error = Some(HANDOVER_SAYS.into());
-            cx.notify();
-            return;
-        }
-        if !matches!(g.agent, Agent::Claude | Agent::Silk) {
-            return self.go_on(g.agent, m.id.clone(), None, cx);
-        }
-        // the chat's other settings stay; it waits for the reply going on now
-        let edit = serde_json::json!({"edit": {"model": [m.id]}});
-        self.press.error = None;
-        self.press.sending = true;
-        self.relaunched = Some(key.clone());
-        let when = self.press.timing();
-        self.app.update(cx, |s, cx| s.relaunch(&key, edit, Some(when), cx));
-        cx.notify();
+        self.go_on(g.agent, m.id.clone(), None, cx);
     }
 
     /// The same chat goes on with another model of its provider, or with another effort.
     fn go_on(&mut self, agent: Agent, model: String, effort: Option<String>, cx: &mut Context<Self>) {
-        if self.press.sending {
+        if self.press.sending || self.list_home != self.app.read(cx).settings.chat_scope || self.session(cx).is_none() {
             return;
         }
         if !agent.is_acp()
@@ -661,7 +665,24 @@ impl ModelSwitch {
         }
         let Some(key) = self.key.clone() else { return };
         let Some((machine, sid)) = key.split_once(':') else { return };
+        if self.app.read(cx).busy.contains(&format!("{key}:relaunch")) {
+            self.press.error = Some("A change is already on its way. Check waiting work.".into());
+            return cx.notify();
+        }
+        if matches!(agent, Agent::Claude | Agent::Silk) {
+            let mut edit = serde_json::json!({"edit":{"model":[model]}});
+            if let Some(level) = effort {
+                edit["edit"]["effort"] = serde_json::json!([level]);
+            }
+            self.press.error = None;
+            self.press.sending = true;
+            self.relaunched = Some(key.clone());
+            let when = self.press.timing();
+            self.app.update(cx, |s, cx| s.relaunch(&key, edit, Some(when), cx));
+            return cx.notify();
+        }
         let req = HandoverRequest {
+            same_only: true,
             machine: machine.into(),
             sid: sid.into(),
             agent: agent.key().into(),
@@ -684,9 +705,16 @@ impl ModelSwitch {
 
     /// Another effort for the model this chat goes on with.
     fn own_effort(&mut self, effort: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(s) = self.session(cx).cloned() else { return };
-        let Some(g) = self.groups(cx).into_iter().find(|g| g.same) else { return };
-        let Some(m) = g.next(&s).filter(|m| m.efforts.contains(&effort) && !self.press.sending) else { return };
+        if self.press.sending {
+            return;
+        }
+        let group = self.groups(cx).into_iter().find(|g| g.same);
+        let choice = group.as_ref().and_then(|g| g.next(self.session(cx)?));
+        let Some(m) = choice.filter(|m| m.efforts.contains(&effort)) else {
+            self.press.error = Some("The model changed. Choose an effort again.".into());
+            return cx.notify();
+        };
+        let (Some(g), Some(s)) = (group.as_ref(), self.session(cx)) else { return };
         if s.flags.effort.as_ref() == Some(&effort) {
             return self.close(window, cx);
         }
@@ -1330,6 +1358,13 @@ impl ModelSwitch {
         });
         let spent = mine.as_ref().is_some_and(|(a, _)| a.spent.is_some());
         let on_now = match mine {
+            _ if s.model.trim().is_empty() || s.model == sb_core::fmt::model("") => {
+                if s.flags.model.as_deref().is_some_and(|m| !m.trim().is_empty()) {
+                    "Selected model".into()
+                } else {
+                    "Model not reported".into()
+                }
+            }
             Some((a, many)) => {
                 let on = if many { format!("Using {}", a.name) } else { "Current model".into() };
                 a.spent.map(|w| format!("{on}. {w}")).unwrap_or(on)
@@ -1372,6 +1407,19 @@ impl ModelSwitch {
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close(window, cx))),
             );
         let mut rows: Vec<AnyElement> = Vec::new();
+        let machine = app.snap.machine(&s.machine);
+        let status = if let Some(away) = app.away() {
+            Some(away.reason().to_string())
+        } else if machine.is_some_and(|m| m.is_offline()) {
+            Some(format!("{} is offline. Changes need a connection.", s.machine_label))
+        } else if !s.alive && !now.is_acp() {
+            Some("Changing the model or effort can restart this chat.".into())
+        } else {
+            None
+        };
+        if let Some(text) = status {
+            rows.push(ui::wrap(text).px(px(8.)).text_color(t.dim).into_any_element());
+        }
         if self.press.sending {
             rows.push(
                 ui::wrap("Waiting for the change. You can close this panel.")
@@ -1444,6 +1492,7 @@ impl ModelSwitch {
                 let on = id == self.press.timing();
                 timing = timing.child(
                     ui::ghost(t, id, Some(label), None)
+                        .aria_label(label)
                         .track_focus(&self.stop(cx))
                         .when(on, |b| b.bg(t.press))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1583,13 +1632,18 @@ impl ModelSwitch {
             }
             let next = selected.filter(|m| !m.efforts.is_empty()).map(|m| &m.id);
             let open = self.more.contains(&g.agent);
-            for (i, m) in g.models.iter().enumerate().filter(|(_, m)| open || !m.more) {
-                let on = if g.agent.is_acp() { selected.is_some_and(|n| n.id == m.id) } else { g.is_on(m, s) };
+            for (i, m) in
+                g.models.iter().enumerate().filter(|(_, m)| open || !m.more || selected.is_some_and(|n| n.id == m.id))
+            {
+                let on = selected.is_some_and(|n| n.id == m.id);
                 // (picked, and nothing was written to it since)
-                let soon = on && !handover::is_running(m, &s.model);
+                let soon = on && g.agent.is_acp() && !handover::is_running(m, &s.model);
                 let id = SharedString::from(format!("ms-{}-{i}", g.agent.key()));
                 let row = model_button(t, id.clone(), &m.name, on, soon).pl(px(31.)).aria_label(match on {
                     true if soon => format!("{}, {name}. Next message", m.name),
+                    true if s.model.trim().is_empty() || s.model == sb_core::fmt::model("") => {
+                        format!("{}, {name}. Selected model", m.name)
+                    }
                     true => format!("{}, {name}. Current model", m.name),
                     false => format!("{}, {name}. {word}", m.name),
                 });
@@ -1632,7 +1686,7 @@ impl ModelSwitch {
                     rows.push(choices.into_any_element());
                 }
             }
-            if g.models.iter().any(|m| m.more) {
+            if g.models.iter().any(|m| m.more && selected.is_none_or(|n| n.id != m.id)) {
                 let agent = g.agent;
                 let word = if open { "Fewer models" } else { "More models" };
                 rows.push(
@@ -2395,7 +2449,11 @@ impl Render for ModelSwitch {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.bar.unwrap_or_else(|| Theme::get(cx));
         let win_h = f32::from(window.viewport_size().height);
-        let Some(s) = self.session(cx) else { return div() };
+        let Some(s) = self.session(cx) else {
+            return div().when(self.key.is_some() && !self.tight, |d| {
+                d.text_size(crate::ui::font(12.)).text_color(t.dim).child("Models need a chat on the board.")
+            });
+        };
         let app = self.app.read(cx);
         let runs = app.runs(s);
         let name = handover::model_name(s, &runs, &app.accounts());
@@ -2406,6 +2464,7 @@ impl Render for ModelSwitch {
             && !self.press.recovering
             && matches!(self.step, Step::List)
             && !busy
+            && self.relaunched.is_none()
             && self.waiting_job.is_none()
         {
             // The job is done. A refusal leaves the panel open with the reason.
@@ -2757,6 +2816,12 @@ mod tests {
             s.press = Press::new();
             s.own_effort("max".into(), window, cx);
             assert!(!s.press.sending, "one it doesn't have");
+            s.own_effort("high".into(), window, cx);
+            assert!(!s.press.sending);
+            assert!(s.press.error.as_deref().unwrap().contains("already"));
+            s.app.update(cx, |a, _| {
+                a.busy.remove("studio:a1:relaunch");
+            });
             s.own_effort("high".into(), window, cx);
             assert!(s.press.sending);
         })
@@ -3160,11 +3225,60 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_hidden_picker_ignores_another_homes_command(cx: &mut gpui::TestAppContext) {
+        let w = open(serde_json::json!({}), cx);
+        let app = w
+            .update(cx, |s, _, _| {
+                s.press.sending = true;
+                s.relaunched = s.key.clone();
+                s.app.clone()
+            })
+            .unwrap();
+        app.update(cx, |a, cx| {
+            a.settings.chat_scope.push_str("-other");
+            cx.emit(AppEvent::RelaunchCmd { key: "studio:a1".into(), command: "other".into(), error: String::new() });
+        });
+        cx.run_until_parked();
+        w.update(cx, |s, _, cx| {
+            assert!(s.on_list() && s.relaunched.is_some());
+            s.press.sending = false;
+            s.go_on(Agent::Claude, "haiku".into(), None, cx);
+            assert!(!s.press.sending);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn cancelling_a_busy_restart_releases_the_picker(cx: &mut gpui::TestAppContext) {
+        let w = open(serde_json::json!({}), cx);
+        let app = w
+            .update(cx, |s, _, _| {
+                s.press.sending = true;
+                s.relaunched = s.key.clone();
+                s.app.clone()
+            })
+            .unwrap();
+        app.update(cx, |a, cx| {
+            a.busy_ask = Some(crate::state::BusyAsk {
+                what: "Restart",
+                message: String::new(),
+                busy: Vec::new(),
+                retry: crate::state::BusyRetry::Relaunch { key: "studio:a1".into(), body: serde_json::json!({}) },
+            });
+            a.answer_busy(None, cx);
+        });
+        cx.run_until_parked();
+        w.update(cx, |s, _, _| assert!(!s.press.sending && s.relaunched.is_none())).unwrap();
+    }
+
+    #[gpui::test]
     fn the_terminal_command_can_be_left(cx: &mut gpui::TestAppContext) {
         let w = open(serde_json::json!({}), cx);
         let news = |cx: &mut gpui::TestAppContext| {
             let app = w.update(cx, |s, _, _| s.app.clone()).unwrap();
             let (key, command, error) = ("studio:a1".into(), "claude --model x".into(), "It's open there.".into());
+            app.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
             app.update(cx, |_, cx| cx.emit(AppEvent::RelaunchCmd { key, command, error }));
             cx.run_until_parked();
         };
@@ -3290,6 +3404,17 @@ mod tests {
     }
 
     #[gpui::test]
+    fn stale_effort_explains_why_nothing_changed(cx: &mut gpui::TestAppContext) {
+        let w = open(serde_json::json!({}), cx);
+        w.update(cx, |s, window, cx| {
+            s.own_effort("no-longer-listed".into(), window, cx);
+            assert!(!s.press.sending);
+            assert!(s.press.error.as_deref().unwrap().contains("effort"));
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
     fn switching_same_provider_model_while_asking_refuses_until_now(cx: &mut gpui::TestAppContext) {
         let w = open(serde_json::json!({"status": "waiting"}), cx);
         w.update(cx, |s, window, cx| {
@@ -3307,6 +3432,8 @@ mod tests {
             s.press.now = true;
             s.go_on(Agent::Codex, "gpt-5.4".into(), None, cx);
             assert!(s.press.sending);
+            let row = s.app.read(cx).outstanding().find(|w| w.action == "Change model").unwrap();
+            assert_eq!(row.body["same_only"], true);
         })
         .unwrap();
     }

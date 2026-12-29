@@ -14,8 +14,10 @@ pub struct Review {
     pub files: Plan,
     pub helpers: Option<Helpers>,
     pub inventory: crate::removal_inventory::Inventory,
+    pub extras: Vec<(PathBuf, (u64, u64))>,
     identity: (u64, u64),
     executable: (u64, u64),
+    version: (u64, i64, i64),
 }
 
 fn identity(path: &Path) -> io::Result<(u64, u64)> {
@@ -63,14 +65,40 @@ fn layout(exe: &Path, home: &Path) -> io::Result<Layout> {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         l.app = exe.into();
-        l.login_item = Some(home.join(".config/autostart/switchboard.desktop"));
-        l.shortcuts.push(home.join(".local/share/applications/switchboard.desktop"));
+        let data = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".local/share"));
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".config"));
+        l.login_item = Some(config.join("autostart/switchboard.desktop"));
+        l.shortcuts.push(data.join("applications/switchboard.desktop"));
+        for size in [16, 24, 32, 48, 64, 128, 256, 512] {
+            l.shortcuts.push(data.join(format!("icons/hicolor/{size}x{size}/apps/switchboard.png")));
+        }
+        l.shortcuts.push(data.join("pixmaps/switchboard.png"));
     }
     if let Some(dir) = sb_core::cache::default_dir() {
         l.caches = ["sessions.json", "folders.json"].map(|s| dir.join(s)).to_vec();
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().ends_with("-THIRD-PARTY-NOTICES.txt") {
+                    l.caches.push(entry.path());
+                }
+            }
+            l.caches.sort();
+        }
     }
     if let Some(dir) = sb_core::cache::settings_dir() {
         l.data = ["settings.json", "settings.json.bak"].map(|s| dir.join(s)).to_vec();
+    }
+    if let Some(dir) = crate::logs::dir().filter(|d| d.is_absolute()) {
+        l.caches.push(dir.join(crate::logs::FILE));
+        for i in 1..crate::logs::KEEP {
+            l.caches.push(dir.join(format!("{}.{i}", crate::logs::FILE)));
+        }
     }
     l.node = Some(home.join(".local/bin/switchboard-node"));
     Ok(l)
@@ -94,11 +122,113 @@ fn verify_app_target(meta: &fs::Metadata, is_mac: bool) -> bool {
     if is_mac { meta.is_dir() } else { meta.is_file() }
 }
 
+fn owned(path: &Path, app: &Path, owner: u32) -> Option<(u64, u64)> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let m = path.symlink_metadata().ok()?;
+        if m.uid() != owner || !m.is_file() || m.nlink() != 1 || path.canonicalize().ok()? != path {
+            return None;
+        }
+        let name = path.file_name()?.to_str()?;
+        let scope = if name.ends_with(".launcher.plist") || name.ends_with(".desktop") || name.ends_with(".png") {
+            app
+        } else if name.starts_with(crate::logs::FILE) {
+            Path::new("log")
+        } else {
+            path
+        };
+        if sb_core::desktop_file::matches(path, scope) {
+            return Some((m.dev(), m.ino()));
+        }
+    }
+    None
+}
+
+fn reviewed_files(
+    plan: &mut Plan,
+    app: &Path,
+    owner: u32,
+    allowed: impl Fn(&Path) -> bool,
+) -> Vec<(PathBuf, (u64, u64))> {
+    let mut extras = vec![];
+    plan.keep.retain(|item| {
+        if matches!(item.what, What::LoginItem | What::Shortcuts | What::Caches)
+            && allowed(&item.path)
+            && let Some(id) = owned(&item.path, app, owner)
+        {
+            extras.push((item.path.clone(), id));
+            return false;
+        }
+        true
+    });
+    extras
+}
+
+fn owner_id() -> u32 {
+    // No pointer arguments or failure case.
+    unsafe { libc::geteuid() }
+}
+
+fn login_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut result = std::ptr::null_mut();
+    let mut buf = vec![0u8; 16384];
+    // getpwuid_r initializes entry on success and its strings live in buf.
+    let bytes = unsafe {
+        if libc::getpwuid_r(owner_id(), entry.as_mut_ptr(), buf.as_mut_ptr().cast(), buf.len(), &mut result) != 0
+            || result.is_null()
+            || (*result).pw_dir.is_null()
+        {
+            return None;
+        }
+        std::ffi::CStr::from_ptr((*result).pw_dir).to_bytes()
+    };
+    let home = PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
+    (home.is_absolute()
+        && home.parent().is_some()
+        && home.symlink_metadata().ok()?.uid() == owner_id()
+        && home.canonicalize().ok()? == home)
+        .then_some(home)
+}
+
+fn version(exe: &Path) -> io::Result<(u64, i64, i64)> {
+    let m = exe.symlink_metadata()?;
+    Ok((m.len(), m.mtime(), m.mtime_nsec()))
+}
+
+fn ours(path: &Path, owner: u32, bundle: bool) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|m| verify_app_target(&m, bundle) && m.uid() == owner && (bundle || m.nlink() == 1))
+        && path.canonicalize().is_ok_and(|p| p == path)
+}
+
+fn standard_location(path: &Path, home: &Path) -> bool {
+    let Some(dir) = path.parent() else { return false };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    let mac = cfg!(target_os = "macos");
+    if name.starts_with(crate::logs::FILE) {
+        return dir == home.join(if mac { "Library/Logs/Switchboard" } else { ".local/state/switchboard/logs" });
+    }
+    if name.ends_with(".launcher.plist") {
+        return mac && dir == home.join("Library/LaunchAgents");
+    }
+    if name.ends_with(".desktop") {
+        return !mac && (dir == home.join(".config/autostart") || dir == home.join(".local/share/applications"));
+    }
+    if name.ends_with(".png") {
+        return !mac
+            && (dir == home.join(".local/share/pixmaps") || dir.starts_with(home.join(".local/share/icons/hicolor")));
+    }
+    dir == if mac {
+        home.join("Library/Caches").join(sb_core::brand::DESKTOP_ID)
+    } else {
+        home.join(".cache/switchboard")
+    }
+}
+
 pub fn review() -> Result<Review, String> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute() && p.parent().is_some())
-        .ok_or("I can’t find your home folder.")?;
+    let home = login_home().ok_or("I couldn’t verify your home folder. All files stay here.")?;
     let exe = std::env::current_exe().map_err(|_| "I can’t locate this app.")?;
     let l = layout(&exe, &home).map_err(|e| {
         if e.kind() == io::ErrorKind::PermissionDenied {
@@ -107,10 +237,10 @@ pub fn review() -> Result<Review, String> {
             "Open the installed copy of Switchboard to remove it."
         }
     })?;
-    if fs::symlink_metadata(&l.app).map_or(true, |m| !verify_app_target(&m, cfg!(target_os = "macos"))) {
-        return Err("Open the installed copy of Switchboard to remove it.".into());
+    if !ours(&l.app, owner_id(), cfg!(target_os = "macos")) || !ours(&exe, owner_id(), false) {
+        return Err("I couldn’t verify this copy belongs to you. All files stay here.".into());
     }
-    let plan = selected(&l, |p| !matches!(p.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound));
+    let mut plan = selected(&l, |p| !matches!(p.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound));
     let changed = "The app changed. Open the installed copy again.";
     let executable = identity(&exe).map_err(|_| changed)?;
     #[cfg(target_os = "linux")]
@@ -121,13 +251,20 @@ pub fn review() -> Result<Review, String> {
         }
     }
     let mut inventory = crate::removal_inventory::Inventory::local(&home);
-    inventory.desktop();
+    let extras = reviewed_files(&mut plan, &l.app, owner_id(), |path| standard_location(path, &home));
+    inventory.desktop(&extras);
     Ok(Review {
+        extras,
+        helpers: if inventory.protect_home() || std::env::var_os("HOME").as_deref() != Some(home.as_os_str()) {
+            None
+        } else {
+            helpers(&home)
+        },
         inventory,
-        helpers: helpers(&home),
         files: plan,
         identity: identity(&l.app).map_err(|_| changed)?,
         executable,
+        version: version(&exe).map_err(|_| changed)?,
     })
 }
 
@@ -147,7 +284,9 @@ pub fn kept_folders(plan: &Review) -> Vec<PathBuf> {
 
 fn same_removal(before: &Review, current: &Review) -> bool {
     before.identity == current.identity
+        && before.version == current.version
         && before.executable == current.executable
+        && before.extras == current.extras
         && before.files.remove == current.files.remove
 }
 
@@ -158,32 +297,35 @@ pub fn run(plan: Review) -> Result<(), String> {
     if !same_removal(&plan, &review()?) {
         return Err("The list changed. Review it again.".into());
     }
-    let home = PathBuf::from(std::env::var_os("HOME").ok_or("No home folder.")?);
-    let trash = if cfg!(target_os = "macos") {
-        home.join(".Trash")
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .unwrap_or_else(|| home.join(".local/share"))
-            .join("Trash/files")
-    };
-    let owner = home.metadata().map_err(|_| "Could not check your home folder.")?.uid();
+    let home = login_home().ok_or("I couldn’t verify your home folder. All files stay here.")?;
+    let trash = home.join(if cfg!(target_os = "macos") { ".Trash" } else { ".local/share/Trash/files" });
+    let owner = owner_id();
     move_to_trash(&plan, &trash, cfg!(target_os = "macos"), owner)
 }
 
 fn same_volume(device: u64, trash_device: u64) -> Result<(), String> {
     if device != trash_device {
-        return Err("The Trash is on another drive. Nothing moved. Quit and move the app to the Trash yourself.".into());
+        return Err("Trash is on another drive. Review the files, then quit and move the app to Trash yourself.".into());
     }
     Ok(())
 }
 
 fn trash_dir(dir: &Path, owner: u32) -> Result<fs::Metadata, String> {
-    let failed = "Could not verify your Trash. Nothing moved.";
+    let failed = "Could not verify your Trash. Check its permissions and review removal again.";
+    // Check the existing prefix before creating anything through it.
+    let prefix = dir
+        .ancestors()
+        .find(|p| {
+            !matches!(p.symlink_metadata(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound)
+        })
+        .ok_or(failed)?;
+    if prefix.canonicalize().map_err(|_| failed)? != prefix {
+        return Err(failed.into());
+    }
     fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|_| failed)?;
     let m = dir.symlink_metadata().map_err(|_| failed)?;
-    if !m.is_dir() || m.uid() != owner || m.mode() & 0o022 != 0 {
+    if dir.canonicalize().map_err(|_| failed)? != dir || !m.is_dir() || m.uid() != owner || m.mode() & 0o022 != 0 {
         return Err(failed.into());
     }
     Ok(m)
@@ -194,21 +336,84 @@ fn move_to_trash(plan: &Review, trash: &Path, mac: bool, owner: u32) -> Result<(
         [item] if item.what == What::App => &item.path,
         _ => return Err("Review the list again.".into()),
     };
-    let failed = "Could not move the app to the Trash. Nothing moved.";
+    let changed = "Files changed. Review removal again.";
+    let executable = if mac { app.join("Contents/MacOS/Switchboard") } else { app.clone() };
+    if !ours(app, owner, mac)
+        || !ours(&executable, owner, false)
+        || version(&executable).ok() != Some(plan.version)
+        || identity(app).ok() != Some(plan.identity)
+        || identity(&executable).ok() != Some(plan.executable)
+        || plan.extras.iter().any(|(path, id)| owned(path, app, owner) != Some(*id))
+    {
+        return Err(changed.into());
+    }
+    for (_, id) in &plan.extras {
+        same_volume(id.0, plan.identity.0)?;
+    }
+    for (path, id) in &plan.extras {
+        trash_item(path, *id, path, *id, trash, mac, owner, || owned(path, app, owner) == Some(*id))?;
+    }
+    trash_item(app, plan.identity, &executable, plan.executable, trash, mac, owner, || {
+        version(&executable).ok() == Some(plan.version)
+    })
+}
+
+// Never replace a file already in Trash, even if it arrives after review.
+fn move_exclusive(source: &Path, target: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(source.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(target.as_os_str().as_bytes())?;
+    // Both NUL-terminated path buffers remain live for the syscall.
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let result = unsafe {
+        unsafe extern "C" {
+            fn renamex_np(from: *const libc::c_char, to: *const libc::c_char, flags: libc::c_uint) -> libc::c_int;
+        }
+        const RENAME_EXCL: libc::c_uint = 0x00000004;
+        renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL)
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let result = -1;
+    if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trash_item(
+    app: &Path,
+    id: (u64, u64),
+    executable: &Path,
+    exe_id: (u64, u64),
+    trash: &Path,
+    mac: bool,
+    owner: u32,
+    still_valid: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    let failed = "Couldn’t finish moving files to Trash. Review what remains.";
     if !mac {
         trash_dir(trash.parent().ok_or(failed)?, owner)?;
     }
     let m = trash_dir(trash, owner)?;
-    same_volume(plan.identity.0, m.dev())?;
-    let name = format!("Switchboard-{}{}", sb_core::talk::new_id(), if mac { ".app" } else { "" });
+    same_volume(id.0, m.dev())?;
+    let name = format!("Switchboard-{}{}", sb_core::talk::new_id(), if mac && app != executable { ".app" } else { "" });
     let target = trash.join(&name);
     if !matches!(target.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
-        || identity(app).ok() != Some(plan.identity)
+        || identity(app).ok() != Some(id)
     {
         return Err("The list changed. Review it again.".into());
     }
     // Freedesktop file managers need the original path and deletion date to restore the app.
-    let mut info = None;
+    // Leave a failed receipt in Trash rather than unlinking a possibly replaced path.
     if !mac {
         use std::io::Write;
         use std::os::unix::ffi::OsStrExt;
@@ -228,19 +433,16 @@ fn move_to_trash(plan: &Review, trash: &Path, mac: bool, owner: u32) -> Result<(
         }
         let date = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
         if writeln!(file, "[Trash Info]\nPath={encoded}\nDeletionDate={date}").is_err() {
-            let _ = fs::remove_file(path);
             return Err(failed.into());
         }
-        info = Some(path);
     }
-    let executable = if mac { app.join("Contents/MacOS/Switchboard") } else { app.clone() };
-    if identity(app).ok() != Some(plan.identity)
-        || identity(&executable).ok() != Some(plan.executable)
-        || fs::rename(app, target).is_err()
+    if identity(app).ok() != Some(id)
+        || identity(executable).ok() != Some(exe_id)
+        || !ours(app, owner, mac && app != executable)
+        || !ours(executable, owner, false)
+        || !still_valid()
+        || move_exclusive(app, &target).is_err()
     {
-        if let Some(path) = info {
-            let _ = fs::remove_file(path);
-        }
         return Err(failed.into());
     }
     Ok(())
@@ -249,8 +451,9 @@ fn move_to_trash(plan: &Review, trash: &Path, mac: bool, owner: u32) -> Result<(
 #[test]
 fn only_the_reviewed_app_moves_even_with_matching_markers() {
     let dir = crate::testdir::path("sb-remove-owned");
-    let trash = dir.join("Trash/files");
     fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let trash = dir.join("Trash/files");
     let app = dir.join("app copy");
     let login = dir.join("login.desktop");
     let cache = dir.join("sessions.json");
@@ -269,11 +472,13 @@ fn only_the_reviewed_app_moves_even_with_matching_markers() {
     let owner = dir.metadata().unwrap().uid();
     let id = identity(&app).unwrap();
     let review = Review {
+        extras: vec![],
         inventory: Default::default(),
         helpers: None,
         files: selected(&layout, Path::exists),
         identity: id,
         executable: id,
+        version: version(&app).unwrap(),
     };
     assert_eq!(kept_folders(&review), vec![dir.clone()]);
     let mut updated = review.clone();
@@ -288,12 +493,25 @@ fn only_the_reviewed_app_moves_even_with_matching_markers() {
     assert!(move_to_trash(&review, &link.join("files"), false, owner).is_err());
     assert!(app.exists());
     assert!(!dir.join("files").exists());
+    assert!(trash_dir(&link.join("more/files"), owner).is_err());
+    assert!(!dir.join("more").exists());
+    assert!(move_to_trash(&review, &trash, false, owner ^ 1).is_err());
+    assert!(move_exclusive(&app, &helper).is_err());
+    assert!(fs::read_to_string(&helper).unwrap().starts_with("# Switchboard"));
+    let alias = dir.join("another-copy");
+    fs::hard_link(&app, &alias).unwrap();
+    assert!(move_to_trash(&review, &trash, false, owner).is_err());
+    fs::remove_file(alias).unwrap();
     let saved = dir.join("saved");
     fs::rename(&app, &saved).unwrap();
     fs::write(&app, "replacement").unwrap();
     assert!(move_to_trash(&review, &trash, false, owner).is_err());
     assert_eq!(fs::read_to_string(&app).unwrap(), "replacement");
     fs::rename(saved, &app).unwrap();
+    fs::write(&app, "different size").unwrap();
+    assert!(move_to_trash(&review, &trash, false, owner).is_err());
+    let mut review = review;
+    review.version = version(&app).unwrap();
     move_to_trash(&review, &trash, false, owner).unwrap();
     assert!(!app.exists() && login.exists() && cache.exists() && helper.exists());
     let info = fs::read_dir(trash.with_file_name("info")).unwrap().next().unwrap().unwrap().path();
@@ -304,6 +522,8 @@ fn only_the_reviewed_app_moves_even_with_matching_markers() {
 #[test]
 fn mac_trash_keeps_the_bundle_intact_and_leaves_neighboring_files() {
     let home = crate::testdir::path("mac-trash-review");
+    fs::create_dir_all(&home).unwrap();
+    let home = home.canonicalize().unwrap();
     let app = home.join("Applications/Switchboard.app");
     let exe = app.join("Contents/MacOS/Switchboard");
     let trash = home.join(".Trash");
@@ -313,11 +533,13 @@ fn mac_trash_keeps_the_bundle_intact_and_leaves_neighboring_files() {
     fs::write(&login, "existing").unwrap();
     let layout = Layout { app: app.clone(), login_item: Some(login.clone()), ..Default::default() };
     let plan = Review {
+        extras: vec![],
         inventory: Default::default(),
         helpers: None,
         files: selected(&layout, Path::exists),
         identity: identity(&app).unwrap(),
         executable: identity(&exe).unwrap(),
+        version: version(&exe).unwrap(),
     };
     let saved = home.join("before");
     fs::rename(&exe, &saved).unwrap();
@@ -381,7 +603,7 @@ pub struct Helpers {
 fn matching(path: &Path, original: &Path) -> Option<(u64, u64)> {
     use std::io::Read;
     let regular = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_file());
-    if !regular(path) || !regular(original) {
+    if !ours(path, owner_id(), false) || !regular(original) {
         return None;
     }
     let id = identity(path).ok()?;
@@ -529,6 +751,9 @@ pub fn remove_helpers(plan: &Review, (path, digest): (PathBuf, String)) -> Resul
     }
     let changed = "Work or settings changed, so review removal again.";
     let parts = plan.helpers.as_ref().ok_or(changed)?;
+    if review()?.helpers != plan.helpers {
+        return Err(changed.into());
+    }
     let home = PathBuf::from(std::env::var_os("HOME").ok_or(changed)?);
     let failed = "Removal may be incomplete. Review the files again before retrying.";
     let idle = || {
@@ -593,6 +818,7 @@ pub fn remove_helpers(plan: &Review, (path, digest): (PathBuf, String)) -> Resul
 fn only_matching_regular_helpers_are_offered() {
     let dir = crate::testdir::path("sb-reviewed-helper");
     fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
     let source = dir.join("source");
     let installed = dir.join("installed");
     fs::write(&source, "bundle").unwrap();
@@ -609,6 +835,8 @@ fn only_matching_regular_helpers_are_offered() {
 #[test]
 fn link_removal_checks_login_service_and_program_after_the_uninstaller() {
     let home = crate::testdir::path("link-removal");
+    fs::create_dir_all(&home).unwrap();
+    let home = home.canonicalize().unwrap();
     let kit = home.join("kit");
     let program = home.join(".local/bin/switchboard-node");
     let service = home.join(if cfg!(target_os = "macos") {
@@ -631,4 +859,87 @@ fn link_removal_checks_login_service_and_program_after_the_uninstaller() {
     }));
     assert!(kit.exists());
     fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn removal_inventory_before_and_after_login_and_cache_cleanup() {
+    for mac in [true, false] {
+        let root = crate::testdir::path(if mac { "remove-mac-items" } else { "remove-linux-items" });
+        fs::create_dir_all(&root).unwrap();
+        let home = root.canonicalize().unwrap();
+        let owner = home.metadata().unwrap().uid();
+        let app = home.join(if mac { "Switchboard.app" } else { "Switchboard" });
+        let exe = if mac { app.join("Contents/MacOS/Switchboard") } else { app.clone() };
+        let login = home.join(if mac {
+            "Library/LaunchAgents/app.launcher.plist"
+        } else {
+            ".config/autostart/switchboard.desktop"
+        });
+        let server = home.join(".config/switchboard/server.json");
+        let cache = home.join("sessions.json");
+        let log = home.join(crate::logs::FILE);
+        let existing = home.join("folders.json");
+        let other = home.join("switchboard.png");
+        for path in [&exe, &login, &server, &log, &existing, &other] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "fixture").unwrap();
+        }
+        assert!(!sb_core::desktop_file::can_mark(&existing, &existing));
+        sb_core::cache::write_atomic(&cache, b"snapshot").unwrap();
+        sb_core::cache::write_atomic(&cache, b"refresh").unwrap();
+        sb_core::cache::write_atomic(&existing, b"fixture").unwrap();
+        for (file, scope) in [(&login, app.as_path()), (&log, Path::new("log"))] {
+            sb_core::desktop_file::mark(&fs::File::options().write(true).open(file).unwrap(), scope);
+        }
+        let layout = Layout {
+            app: app.clone(),
+            login_item: Some(login.clone()),
+            shortcuts: vec![other.clone()],
+            caches: vec![cache.clone(), log.clone(), existing.clone()],
+            ..Default::default()
+        };
+        let mut files = selected(&layout, Path::exists);
+        let extras = reviewed_files(&mut files, &app, owner, |_| true);
+        let before = crate::removal_inventory::Inventory::local(&home);
+        assert!(before.protect_home());
+        let mut review = Review {
+            files,
+            extras,
+            inventory: before,
+            helpers: None,
+            identity: identity(&app).unwrap(),
+            executable: identity(&exe).unwrap(),
+            version: version(&exe).unwrap(),
+        };
+        let trash = home.join(if mac { ".Trash" } else { "Trash/files" });
+        if !sb_core::desktop_file::matches(&login, &app) {
+            assert!(review.extras.iter().all(|(p, _)| p != &login));
+            fs::remove_dir_all(home).unwrap();
+            continue;
+        }
+        assert_eq!(review.extras.len(), 3);
+        assert!(owned(&login, &home.join("second-copy"), owner).is_none());
+        assert!(owned(&cache, &app, owner ^ 1).is_none());
+        let mut redirected = selected(&layout, Path::exists);
+        let allowed = reviewed_files(&mut redirected, &app, owner, |p| standard_location(p, &home));
+        assert!(allowed.iter().all(|(p, _)| p != &cache && p != &log));
+        assert!(redirected.keep.iter().any(|i| i.path == cache));
+        fs::write(&login, "changed after review").unwrap();
+        assert!(move_to_trash(&review, &trash, mac, owner).is_err());
+        assert!(app.exists() && cache.exists());
+        review.extras.retain(|(p, _)| p != &login);
+        let mut files = selected(&layout, Path::exists);
+        assert_eq!(reviewed_files(&mut files, &app, owner, |_| true), review.extras);
+        sb_core::desktop_file::mark(&fs::File::options().write(true).open(&login).unwrap(), &app);
+        review.extras = reviewed_files(&mut selected(&layout, Path::exists), &app, owner, |_| true);
+        move_to_trash(&review, &trash, mac, owner).unwrap();
+        assert!(!login.exists() && !cache.exists() && !log.exists() && !app.exists());
+        assert_eq!(fs::read_dir(&trash).unwrap().count(), 4);
+        for path in [&server, &existing, &other] {
+            assert_eq!(fs::read_to_string(path).unwrap(), "fixture");
+        }
+        assert_eq!(crate::removal_inventory::Inventory::local(&home), review.inventory);
+        fs::remove_dir_all(home).unwrap();
+    }
 }

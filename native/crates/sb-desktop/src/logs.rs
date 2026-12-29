@@ -135,7 +135,16 @@ impl Sink {
     fn open(dir: &Path) -> Sink {
         let _ = std::fs::create_dir_all(dir);
         let path = dir.join(FILE);
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok();
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open(&path)
+            .inspect(|_f| {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                sb_core::desktop_file::mark(_f, Path::new("log"));
+            })
+            .or_else(|_| std::fs::OpenOptions::new().append(true).open(&path))
+            .ok();
         let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         Sink { dir: dir.to_path_buf(), file, len }
     }
@@ -146,10 +155,18 @@ impl Sink {
             rotate(&self.dir);
             *self = Sink::open(&self.dir.clone());
         }
-        if let Some(f) = self.file.as_mut()
-            && f.write_all(line).is_ok()
-        {
+        if let Some(f) = self.file.as_mut() {
+            // An append must never adopt a pre-existing or edited log.
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let ours = sb_core::desktop_file::matches_file(f, Path::new("log"));
+            if f.write_all(line).is_err() {
+                return;
+            }
             self.len += line.len() as u64;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if ours && f.metadata().is_ok_and(|m| m.len() == self.len) {
+                sb_core::desktop_file::mark(f, Path::new("log"));
+            }
         }
     }
 }
@@ -422,6 +439,33 @@ mod tests {
             frames_only("   0: 0x1f - app::f\n             at /build/x.rs:1:2\n   1: 0x2f - g\n"),
             "   0: 0x1f - app::f\n   1: 0x2f - g\n"
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn opening_an_existing_log_does_not_claim_it() {
+        let dir = temp("log-owner");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(FILE);
+        std::fs::write(&file, "existing").unwrap();
+        Sink::open(&dir).write(b"append");
+        assert!(!sb_core::desktop_file::matches(&file, std::path::Path::new("log")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_edit_breaks_the_receipt_even_after_another_append() {
+        let dir = temp("log-edit");
+        let mut sink = Sink::open(&dir);
+        let file = dir.join(FILE);
+        let marked = || sb_core::desktop_file::matches(&file, Path::new("log"));
+        let supported = marked();
+        sink.write(b"first");
+        assert_eq!(marked(), supported);
+        std::fs::write(&file, "personal notes").unwrap();
+        sink.write(b"second");
+        assert!(!marked());
     }
 
     #[test]

@@ -18,6 +18,15 @@ use crate::state::AppState;
 use crate::theme::Theme;
 use crate::ui;
 
+#[derive(Clone)]
+struct SwitchTarget {
+    key: String,
+    agent: String,
+    label: String,
+    title: String,
+    seq: u64,
+}
+
 pub struct LimitSwitch {
     app: Entity<AppState>,
     pub open: bool,
@@ -32,6 +41,8 @@ pub struct LimitSwitch {
     error: Option<String>,
     once: String,
     look_seq: u64,
+    preview_seq: u64,
+    home_epoch: u64,
     scroll: ScrollHandle,
     focus: FocusHandle,
     _sub: Subscription,
@@ -43,7 +54,17 @@ pub struct LimitSwitch {
 
 impl LimitSwitch {
     pub fn new(app: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let sub = cx.observe(&app, |_, _, cx| cx.notify());
+        let home_epoch = app.read(cx).prefs_epoch;
+        let sub = cx.observe(&app, |sheet, app, cx| {
+            if sheet.home_epoch != app.read(cx).prefs_epoch {
+                sheet.close(cx);
+                sheet.key = None;
+                sheet.candidates.clear();
+                sheet.preview = None;
+                sheet.home_epoch = app.read(cx).prefs_epoch;
+            }
+            cx.notify();
+        });
         Self {
             app,
             open: false,
@@ -58,6 +79,8 @@ impl LimitSwitch {
             error: None,
             once: talk::new_id(),
             look_seq: 0,
+            preview_seq: 0,
+            home_epoch,
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             _sub: sub,
@@ -73,6 +96,7 @@ impl LimitSwitch {
     }
 
     pub fn show(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.home_epoch = self.app.read(cx).prefs_epoch;
         self.open = true;
         self.key = Some(key.clone());
         self.selected = None;
@@ -82,6 +106,7 @@ impl LimitSwitch {
         self.error = None;
         self.once = talk::new_id();
         self.look_seq += 1;
+        self.preview_seq += 1;
 
         let (cands, core, machine, sid) = {
             let st = self.app.read(cx);
@@ -92,7 +117,7 @@ impl LimitSwitch {
                 .map(|s| limit_switch::candidates_from_snapshot(&st.snap, s, now))
                 .unwrap_or_default();
             let (m, sid) = key.split_once(':').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
-            (cands, st.core.clone(), m, sid)
+            (cands, st.page_core.clone(), m, sid)
         };
         self.candidates = cands;
         self.candidates_checked = (machine.is_empty() || sid.is_empty()).then_some(false);
@@ -106,7 +131,7 @@ impl LimitSwitch {
                 let res =
                     cx.background_executor().spawn(async move { core.limit_switch_options(&machine, &sid) }).await;
                 let _ = this.update(cx, |this, cx| {
-                    if !this.open || this.look_seq != seq {
+                    if !this.open || this.sending || this.look_seq != seq {
                         return;
                     }
                     this.candidates_checked = Some(res.is_ok());
@@ -134,6 +159,8 @@ impl LimitSwitch {
         if let Some((agent, id)) = prev {
             self.selected = self.candidates.iter().position(|c| c.available && c.agent == agent && c.id == id);
             if self.selected.is_none() {
+                self.preview_seq += 1;
+                self.loading_preview = false;
                 self.preview = None;
                 self.mode = None;
             }
@@ -169,8 +196,8 @@ impl LimitSwitch {
         self.error = None;
         self.once = talk::new_id();
         self.loading_preview = true;
-        self.look_seq += 1;
-        let seq = self.look_seq;
+        self.preview_seq += 1;
+        let seq = self.preview_seq;
         let Some((machine, sid)) = self.key.as_deref().and_then(|k| k.split_once(':')) else { return };
         let body = serde_json::json!({
             "op": "preview",
@@ -179,11 +206,11 @@ impl LimitSwitch {
             "agent": c.agent,
             "account": c.id,
         });
-        let core = self.app.read(cx).core.clone();
+        let core = self.app.read(cx).page_core.clone();
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.limit_switch_preview(&body) }).await;
             let _ = this.update(cx, |this, cx| {
-                if !this.open || this.look_seq != seq {
+                if !this.open || this.preview_seq != seq {
                     return;
                 }
                 this.loading_preview = false;
@@ -200,19 +227,23 @@ impl LimitSwitch {
         cx.notify();
     }
 
-    fn accepted(&mut self, job: String, agent: &str, label: String, title: String, cx: &mut Context<Self>) {
-        let Some(key) = self.key.clone() else { return };
+    fn accepted(&mut self, job: String, target: SwitchTarget, cx: &mut Context<Self>) {
+        let SwitchTarget { key, agent, label, title, seq } = target;
         let Some((machine, _)) = key.split_once(':') else { return };
         let machine = machine.to_string();
-        let talks = Agent::known(Some(agent)).filter(|a| a.is_acp());
-        self.open = false;
+        let talks = Agent::known(Some(&agent)).filter(|a| a.is_acp());
+        // Track a confirmed switch even if the person left the sheet for another chat.
+        let show = self.open && self.look_seq == seq && self.key.as_ref() == Some(&key);
+        if show {
+            self.close(cx);
+        }
         self.app.update(cx, |s, cx| {
-            s.handed_over(job, key, machine, label, title, talks, true, cx);
+            s.handed_over(job, key, machine, label, title, talks, show, cx);
         });
     }
 
     fn confirm(&mut self, cx: &mut Context<Self>) {
-        if self.sending || !matches!(self.preview, Some(Ok(_))) {
+        if self.home_epoch != self.app.read(cx).prefs_epoch || self.sending || !matches!(self.preview, Some(Ok(_))) {
             return;
         }
         let Some(idx) = self.selected else { return };
@@ -237,8 +268,9 @@ impl LimitSwitch {
         }
         self.sending = true;
         self.error = None;
-        let once = self.once.clone();
-        let core = self.app.read(cx).core.clone();
+        let body = serde_json::json!(req);
+        let once = self.app.read(cx).work_id("Switch account", &body, self.once.clone());
+        let core = self.app.read(cx).page_core.clone();
         let label =
             self.app.read(cx).snap.machine(machine).map(|m| m.label.clone()).unwrap_or_else(|| machine.to_string());
         let title = self
@@ -248,23 +280,45 @@ impl LimitSwitch {
             .session(self.key.as_deref().unwrap_or(""))
             .map(|s| s.title.clone())
             .unwrap_or_else(|| "Chat".into());
-        let agent = c.agent;
-        let seq = self.look_seq;
-        cx.spawn(async move |this, cx| {
-            let res = cx.background_executor().spawn(async move { core.limit_switch_confirm(&req, &once) }).await;
-            let _ = this.update(cx, |this, cx| {
-                if !this.open || this.look_seq != seq {
-                    this.app.update(cx, |s, cx| s.refresh(cx));
+        let target = SwitchTarget { key: format!("{machine}:{sid}"), agent: c.agent, label, title, seq: self.look_seq };
+        let epoch = self.app.read(cx).prefs_epoch;
+        let receipt = self.app.update(cx, |s, cx| {
+            s.remember_work("Switch account", format!("{} · {}", target.title, c.name), body, &once);
+            cx.notify();
+            s.track_settings()
+        });
+        let sheet = cx.entity();
+        cx.spawn(async move |_, cx| {
+            let sent = once.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::save::before_send(receipt)?;
+                    core.limit_switch_confirm(&req, &sent)
+                })
+                .await;
+            sheet.update(cx, |this, cx| {
+                this.app.update(cx, |s, cx| {
+                    s.settle_work(
+                        &once,
+                        matches!(res, Ok(None)) || matches!(talk::outcome(&res), talk::Outcome::Unsure),
+                        cx,
+                    );
+                });
+                if this.app.read(cx).prefs_epoch != epoch {
                     return;
                 }
-                this.sending = false;
                 match res {
-                    Ok(Some(job)) => this.accepted(job, &agent, label, title, cx),
+                    Ok(Some(job)) => this.accepted(job, target, cx),
+                    _ if !this.open || this.look_seq != target.seq => {
+                        this.app.update(cx, |s, cx| s.refresh(cx));
+                    }
                     Ok(None) => {
-                        this.open = false;
+                        this.close(cx);
                         this.app.update(cx, |s, cx| s.refresh(cx));
                     }
                     Err(e) => {
+                        this.sending = false;
                         this.error = Some(e.to_string());
                     }
                 }
@@ -634,12 +688,63 @@ mod tests {
         ls.update(vcx, |w, cx| {
             w.open = true;
             w.key = Some("studio:chat".into());
-            w.accepted("switch".into(), "antigravity", "Studio".into(), "Chat".into(), cx);
+            let target = SwitchTarget {
+                key: "studio:chat".into(),
+                agent: "antigravity".into(),
+                label: "Studio".into(),
+                title: "Chat".into(),
+                seq: w.look_seq,
+            };
+            w.accepted("switch".into(), target.clone(), cx);
+            let second = SwitchTarget { agent: "opencode".into(), ..target };
+            w.accepted("switch".into(), second, cx);
+            assert_eq!(w.app.read(cx).jobs.len(), 1);
             assert!(!w.open);
             let state = w.app.read(cx);
             assert_eq!(state.job_for("studio:chat").unwrap().id, "switch");
             assert_eq!(state.talk_job("switch"), Some(Agent::Antigravity));
         });
+    }
+
+    #[gpui::test]
+    fn late_switch_tracks_the_original_chat_without_closing_a_new_sheet(cx: &mut TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let (ls, vcx) = cx.add_window_view(|_, cx| LimitSwitch::new(app, cx));
+        ls.update(vcx, |w, cx| {
+            let target = SwitchTarget {
+                key: "studio:first".into(),
+                agent: "codex".into(),
+                label: "Studio".into(),
+                title: "Chat".into(),
+                seq: w.look_seq,
+            };
+            w.close(cx);
+            w.look_seq += 1;
+            w.open = true;
+            w.key = Some("studio:next".into());
+            w.accepted("late".into(), target, cx);
+            assert!(w.open);
+            let state = w.app.read(cx);
+            assert_eq!(state.job_for("studio:first").unwrap().id, "late");
+            assert!(state.job_for("studio:next").is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn changing_home_retires_the_switch_sheet(cx: &mut TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let (ls, vcx) = cx.add_window_view(|_, cx| LimitSwitch::new(app, cx));
+        ls.update(vcx, |w, cx| {
+            w.open = true;
+            w.sending = true;
+            w.key = Some("studio:first".into());
+            w.app.update(cx, |s, cx| {
+                s.prefs_epoch += 1;
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        assert!(ls.read_with(vcx, |w, _| !w.open && !w.sending && w.key.is_none()));
     }
 
     #[gpui::test]
@@ -676,6 +781,24 @@ mod tests {
         assert_eq!(sent[0]["op"], "confirm");
         assert_eq!(sent[0]["confirmed"], true);
         assert_eq!(sent[0]["account"], "work");
+    }
+
+    #[gpui::test]
+    fn a_fast_pick_keeps_the_account_refresh_alive(cx: &mut TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        app.update(cx, |a, _| a.snap = snap_with_limit());
+        let (ls, vcx) = cx.add_window_view(|_, cx| LimitSwitch::new(app, cx));
+        ls.update_in(vcx, |w, window, cx| {
+            w.show("studio:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".into(), window, cx);
+            let list = w.look_seq;
+            w.pick(0, cx);
+            assert_eq!(w.look_seq, list);
+            let preview = w.preview_seq;
+            assert!(w.loading_preview);
+            w.apply_refreshed_candidates(Vec::new());
+            assert_ne!(w.preview_seq, preview);
+            assert!(!w.loading_preview && w.selected.is_none());
+        });
     }
 
     #[gpui::test]

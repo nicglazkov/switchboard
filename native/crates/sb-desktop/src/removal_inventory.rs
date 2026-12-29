@@ -78,8 +78,19 @@ impl Inventory {
             "Library/LaunchAgents/com.switchboard.node.plist",
             "Library/LaunchAgents/com.switchboard.downloads.plist",
             "Library/Logs/switchboard-node.log",
+            "Library/Logs/switchboard-node.log.1",
+            ".local/bin/switchboard-node",
+            ".local/bin/switchboard-before",
         ] {
             found.check(&home.join(relative), false, true);
+        }
+        let id = sb_core::brand::DESKTOP_ID;
+        for relative in [
+            format!("Library/Preferences/{id}.plist"),
+            format!("Library/HTTPStorages/{id}"),
+            format!("Library/Saved Application State/{id}.savedState"),
+        ] {
+            found.check(&home.join(relative), false, false);
         }
         found
     }
@@ -112,18 +123,42 @@ impl Inventory {
     }
 
     #[cfg(unix)]
-    pub fn desktop(&mut self) {
+    pub fn protect_home(&self) -> bool {
+        self.server || self.incomplete
+    }
+
+    #[cfg(unix)]
+    pub fn desktop(&mut self, extras: &[(std::path::PathBuf, (u64, u64))]) {
         if let Some(logs) = crate::logs::dir() {
             self.check(&logs, false, false);
         }
+        self.check(&std::env::temp_dir().join("Switchboard-THIRD-PARTY-NOTICES.txt"), false, false);
         for dir in [sb_core::cache::default_dir(), sb_core::cache::settings_dir()] {
             if let Some(dir) = dir {
-                self.check(&dir, false, true);
+                self.check(&dir, false, false);
+                if dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                    if let Ok(entries) = fs::read_dir(&dir) {
+                        for entry in entries {
+                            let Ok(entry) = entry else {
+                                self.incomplete = true;
+                                continue;
+                            };
+                            let path = entry.path();
+                            if !extras.iter().any(|(p, _)| *p == path) {
+                                self.check(&path, false, false);
+                            }
+                        }
+                    } else {
+                        self.incomplete = true;
+                    }
+                }
             } else {
                 self.incomplete = true;
                 self.lines.push("Couldn’t locate a settings or cache folder.".into());
             }
         }
+        self.lines.sort();
+        self.lines.dedup();
     }
 }
 

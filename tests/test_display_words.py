@@ -4,7 +4,10 @@ from pathlib import Path
 
 
 def source(path):
-    return (Path(__file__).resolve().parents[1] / path).read_text(encoding='utf-8')
+    root = Path(__file__).resolve().parents[1]
+    if not (root / path.split('/')[0]).is_dir():
+        raise unittest.SkipTest('the phone apps are not in this copy')
+    return (root / path).read_text(encoding='utf-8')
 
 
 class DisplayWords(unittest.TestCase):

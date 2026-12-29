@@ -18554,7 +18554,7 @@ AGENT_FEATURES = ('list_changes', 'keep_awake', 'places', 'setup', 'flags', 'pin
                   'account_usage', 'agy_refresh', 'compact_at', 'projects', 'spend', 'transcript', 'subagents',
                   'stop_notes', 'proc_by', 'sched_check', 'accounts', 'codex', 'settings_flags', 'fork', 'codex_fork', 'codex_restart_approval', 'endpoints',
                    'answer', 'any_name', 'codex_history', 'codex_fresh', 'start_id', 'search', 'changes', 'chat_evidence', 'workspace_snap', 'remote_run', 'project_prep', 'prep_copy', 'prep_accounts', 'wait_awake', 'acp_wait_awake', 'antigravity', 'agent_setup', 'options_part', 'acp_report', 'handover', 'model_once', 'move_whole', 'chat_rules', 'sub_chats', 'sleep_check', 'user_todo', 'voice_mode', 'voice_turn', 'voice_playback', 'voice_interrupt', 'master_pinned', 'master_checks', 'worker_followup', CLAUDE_ANSWERS, 'agy_answers', 'agy_asks', AGY_FREE, SUB_FREE, 'sign_in_far', 'transcript_find', 'codex_default', 'shared_files', 'share_prefs', 'prep_names', 'project_notes', 'worker_cleanup', 'voice_lookup', 'carry_guard',
-                  *(('codex_windows',) if IS_WIN else ('agy_pick', AGENT_OC, AGENT_COP)))  # the server checks before it uses one. (agy_pick: a model for an Antigravity chat)
+                  'agy_pick', *(('codex_windows',) if IS_WIN else (AGENT_OC, AGENT_COP)))  # the server checks before it uses one. (agy_pick: a model for an Antigravity chat)
 
 
 def rpc_feat(verb, req, now, get_agents):
@@ -28117,8 +28117,9 @@ def _agy_shut():
 
 
 def agy_check(exe, run=None, no=True):
-    """Ask agy whether it's signed in. What it prints is not read. No answer changes nothing. On Linux a no is asked once more
+    """True only on a fresh yes from agy. What it prints is not read. No answer changes nothing. On Linux a no is asked once more
     about agy's file, so whoever is signed in through the keyring stays with it. no=False: only a yes is written down."""
+    generation = _agy_generation()
     end, rc = time.monotonic() + 30, None
     for in_file in (False, True) if _agy_linux() else (False,):
         try:
@@ -28126,12 +28127,16 @@ def agy_check(exe, run=None, no=True):
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **({'creationflags': 0x08000000} if IS_WIN else {})).returncode
         except (OSError, subprocess.SubprocessError):
             return
+        if generation != _agy_generation():
+            return
         if rc == 0:
-            return agy_signed_put(True, in_file=in_file)
+            agy_signed_put(True, in_file=in_file, expected_generation=generation)
+            return True
         if rc != 1:
             return
     if no and not _agy_shut():  # (there a "no" says nothing)
-        agy_signed_put(False)
+        agy_signed_put(False, expected_generation=generation)
+        return False
 
 
 def agy_now():
@@ -28175,9 +28180,17 @@ def _agy_models_file():
     return paths()['state'] / 'agy_models.json'
 
 
+def _agy_models_cached():
+    d = _jdict(_agy_models_file())
+    if d and d.get('generation', 0) != _agy_generation():
+        return {}
+    return d
+
+
 def agy_models_look(exe, ver, run=None, env=None):
     """Keep what `agy models` lists, for the model picker. It reads the sign-in as `login --status` does, so it only ever
     follows a look that found somebody signed in. No answer changes nothing. ver: the agy that says it."""
+    generation = _agy_generation()
     try:
         r = (run or subprocess.run)([exe, 'models'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding='utf-8', errors='replace', timeout=10,
                                     env=env or agy_env(), stdin=subprocess.DEVNULL, **({'creationflags': 0x08000000} if IS_WIN else {}))
@@ -28188,7 +28201,9 @@ def agy_models_look(exe, ver, run=None, env=None):
     models = [{'id': m.group(1), 'label': m.group(2)} for m in found if m][:100]
     if r.returncode == 0 and models:
         try:
-            _jput(_agy_models_file(), {'models': models, 'version': ver})
+            with held(_agy_usage_file()) as h:
+                if h.got and generation == _agy_generation():
+                    _jput(_agy_models_file(), {'models': models, 'version': ver, 'generation': generation})
         except OSError:
             pass
 
@@ -28196,14 +28211,14 @@ def agy_models_look(exe, ver, run=None, env=None):
 def agy_models_due(now, ver):
     """Whether to ask for the models without anybody there: somebody is signed in, or nobody has looked yet, and there is no list
     from this version of agy. While nobody knows, agy is asked once and not again: what is seen later (a chat, a sign-in here,
-    Check again) brings the list, and that first try doesn't hold it up. Windows waits for #632."""
-    d, yes = _jdict(_agy_models_file()), agy_signed()[0]
+    Check again) brings the list, and that first try doesn't hold it up."""
+    d, yes = _agy_models_cached(), agy_signed()[0]
     if yes and d.get('unsure'):
         d.pop('tried', None)
     if yes is None and d.get('unsure') == 'asked' and d.get('tried_version') == ver:
         return False
     tried = d.get('tried') if d.get('tried_version') == ver and isinstance(d.get('tried'), (int, float)) else None
-    return not IS_WIN and agy_new(ver) and yes is not False and not (d.get('models') and d.get('version') == ver) \
+    return not _agy_shut() and agy_new(ver) and yes is not False and not (d.get('models') and d.get('version') == ver) \
         and not (tried is not None and 0 <= now - tried < AGY_MODELS_AGAIN_S)
 
 
@@ -28212,11 +28227,18 @@ def agy_models_alone(exe, ver):
     Nobody is there to answer a prompt, so agy is asked only where none can come up: with the keyring open, or on Linux about its
     own file, and then without a way to the keyring (_agy_no_bus). Else there is no list, and `why` says so. unsure: this was
     tried while nobody knew of a sign-in, and whether agy was asked (written down before it is)."""
-    quiet, own = _agy_quiet(), _jdict(_agy_signed_file()).get('in_file') is True
-    ways = ([False] if not own and quiet else []) + ([True] if _agy_linux() else [])
+    if IS_WIN:
+        if _agy_shut():
+            return
+        quiet, ways = True, [False]  # local Windows node, with the same status check as Accounts
+    else:
+        quiet, own = _agy_quiet(), _jdict(_agy_signed_file()).get('in_file') is True
+        ways = ([False] if not own and quiet else []) + ([True] if _agy_linux() else [])
+    generation = _agy_generation()
     try:
-        d = {k: v for k, v in _jdict(_agy_models_file()).items() if k not in ('why', 'unsure')}
-        _jput(_agy_models_file(), dict(d, tried=time.time(), tried_version=ver, **({} if quiet else {'why': 'prompt'}),
+        d = {k: v for k, v in _agy_models_cached().items() if k not in ('why', 'unsure')}
+        d.update(tried=time.time(), tried_version=ver, generation=generation)
+        _jput(_agy_models_file(), dict(d, **({} if quiet else {'why': 'prompt'}),
                                        **({'unsure': 'asked' if ways else 'shut'} if agy_signed()[0] is None else {})))
     except OSError:
         return  # (it would be asked again at every list)
@@ -28224,12 +28246,21 @@ def agy_models_alone(exe, ver):
         env = _agy_no_bus(agy_env(True)) if in_file else agy_env(False)
         try:  # signed out, `agy models` could start a sign-in
             rc = subprocess.run([exe, 'login', '--status'], timeout=10, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL).returncode
+                                stderr=subprocess.DEVNULL, **({'creationflags': 0x08000000} if IS_WIN else {})).returncode
         except (OSError, subprocess.SubprocessError):
             return
         if rc == 0:
+            if generation != _agy_generation():
+                return
             if agy_signed()[0] is None:
-                agy_signed_put(True, in_file=in_file)
+                agy_signed_put(True, in_file=in_file, expected_generation=generation)
+                # Status succeeded. A failed models command now gets the usual retry interval.
+                try:
+                    if agy_signed()[0] is not True:
+                        return
+                    _jput(_agy_models_file(), {'tried': d['tried'], 'tried_version': ver, 'generation': _agy_generation()})
+                except OSError:
+                    return
             return agy_models_look(exe, ver, env=env)
 
 
@@ -28272,12 +28303,10 @@ def agy_pick(model, effort=None):
         return {}
     if model is None:
         raise ValueError('Pick a model too, not only an effort.')
-    if IS_WIN:
-        raise ValueError("Antigravity's model can't be picked on Windows yet.")
     if not isinstance(model, str) or not AGY_MODEL_ID.fullmatch(model) or not isinstance(effort, (str, type(None))):
         raise ValueError('bad model')
     has = {}
-    for m in _jdict(_agy_models_file()).get('models') or []:
+    for m in _agy_models_cached().get('models') or []:
         base, own = agy_split(m['id'])
         has.setdefault(base, []).extend([own] if own else [])
     if not has:
@@ -28628,8 +28657,9 @@ def agy_wire(now, wait=True):
     if state == 'ok' and _agy_shut() and not (yes and _jdict(_agy_signed_file()).get('ssh')):
         state, yes, at = 'signed_out', None, None  # (a yes from the computer itself doesn't count over SSH)
     brew = exe and _brew_update(exe)
-    d = _jdict(_agy_models_file()) if state == 'ok' else {}
-    models, why = d.get('models'), d.get('why')
+    d = _agy_models_cached() if state == 'ok' else {}
+    models = d.get('models') if d.get('version') == ver else None
+    why = d.get('why')
     usage = agy_usage_view() if state == 'ok' and yes is True and agy_new(ver, AGY_USAGE_NEED) else None
     return {**({'models': models} if models else {'models_why': why} if why else {}), **({'held': True} if isinstance(unseen, AgyHeld) else {}), **({'usage': usage} if usage else {}), 'state': state, 'version': ver, 'need': _agy_need(), 'signed_in': yes, 'checked': at, 'brew': ' '.join(['brew'] + brew[1:]) if brew else None,
             'can_sign_in': not _agy_shut()}
@@ -28935,8 +28965,7 @@ def rpc_agy_account(verb, req, now):
             try:
                 exe, ver = agy_find(now, again=True)
                 if agy_new(ver):
-                    agy_check(exe)
-                    if agy_signed()[0]:
+                    if agy_check(exe) and not _agy_shut():
                         agy_models_look(exe, ver)
                         agy_usage_soon()
             except AgyUnseen:
@@ -28974,10 +29003,7 @@ def agy_term(login, run=None, watch=None, out=sys.stderr):
     argv = [exe, action] + (['--no-browser'] if action == 'login' and login.get('method') == 'device' else [])
     code = _term_run(action, AGENT_AGY, argv, agy_env(not _agy_keyring() if action == 'login' else None), run, watch, out)
     agy_usage_soon(changed=True)
-    began = time.time()
-    agy_check(exe, run)
-    yes, at = agy_signed()
-    yes = yes if at and at >= began - 1 else None
+    yes = agy_check(exe, run)
     if yes:
         agy_models_look(exe, ver, run)
     out.write('Switchboard: ' + ('This computer is signed in to Antigravity.' if yes else
@@ -29431,7 +29457,7 @@ class Antigravity(AcpAgent):
         return agy_split(name)
 
     def whole(self, model, effort):  # without an effort, the middle one of that model
-        ids = [m['id'] for m in _jdict(_agy_models_file()).get('models') or []]
+        ids = [m['id'] for m in _agy_models_cached().get('models') or []]
         has = [e for e in AGY_EFFORTS if f'{model}-{e}' in ids]
         effort = effort or (has[(len(has) - 1) // 2] if has else None)
         return f'{model}-{effort}' if effort else model
@@ -38377,26 +38403,124 @@ def _preview_name(name):
             and not _key_path(name))
 
 
+def _clip_name(name):
+    return (isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 _-]{0,90}\.(mp4|mov|webm)', name, re.I | re.ASCII)
+            and not _key_path(name))
+
+
+def _clip_info(path):
+    if not path.exists():
+        return {}
+    if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+        raise RpcError('Cannot open this clip.')
+    with path.open('rb') as f:
+        header = f.readline(8192)
+        try:
+            info = json.loads(header)
+        except ValueError:
+            info = None
+        if (not isinstance(info, dict) or not header.endswith(b'\n') or
+                os.fstat(f.fileno()).st_size - len(header) != info.get('bytes')):
+            raise RpcError('This clip is incomplete.')
+        return info
+
+
+def _idea_clip(req, own, root, rid):
+    op = req['op']
+    saved = root / 'saved.clip'
+    draft = root / (rid + '.clipdraft')
+    if op == 'clip-preview':
+        top, revision = _idea_revision(req, own)
+        name = req.get('source')
+        if not _clip_name(name):
+            raise RpcError('Use a simple name like preview.mp4, preview.mov or preview.webm in the project root. Keep the original extension.')
+        data = _preview_bytes(top, name, UPLOAD_MAX)
+        with tempfile.TemporaryDirectory(prefix='sb-git-', dir=own) as again:
+            if (top, revision) != _idea_revision(req, Path(again)):
+                raise RpcError('The project changed while reading the clip. Preview it again.')
+        kind = name.rsplit('.', 1)[1].lower()
+        if len(data) > UPLOAD_MAX:
+            raise RpcError('Choose a clip up to 20 MB.')
+        webm = data.startswith(b'\x1aE\xdf\xa3') and b'webm' in data[:4096]
+        movie = data[4:8] in (b'ftyp', b'moov', b'mdat', b'wide', b'free')
+        if len(data) < 16 or not (webm if kind == 'webm' else movie):
+            raise RpcError('Choose a video in the selected format.')
+        desc = req.get('description') or 'Screen recording'
+        if not isinstance(desc, str) or len(desc) > 240:
+            raise RpcError('Describe the clip in up to 240 characters.')
+        rid = os.urandom(16).hex()
+        info = dict(ticket=rid, kind=kind, source=name, description=desc, at=int(time.time()),
+                    bytes=len(data), revision=revision, previous=_clip_info(saved).get('ticket', ''))
+        draft = root / (rid + '.clipdraft')
+        fd = os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, 'wb') as f:
+                f.write(json.dumps(info).encode() + b'\n')
+                f.write(data)
+        except OSError:
+            draft.unlink(missing_ok=True)
+            raise
+        return dict(ok=True, clip=info)
+    if not rid:
+        raise RpcError('Open the clip again.')
+    with held(saved) as claim:
+        if not claim.got:
+            raise RpcError('Clip in use. Try again.')
+        current = _clip_info(saved)
+        if op == 'clip-save' and current.get('ticket') == rid:
+            return dict(ok=True, clip=current)
+        if op == 'clip-delete' and current.get('ticket') == rid:
+            for other in root.glob('*.clipdraft'):
+                other.unlink(missing_ok=True)
+            saved.unlink()
+            return dict(ok=True)
+        if op == 'clip-discard':
+            draft.unlink(missing_ok=True)
+            return dict(ok=True)
+        path = saved if current.get('ticket') == rid else draft
+        info = _clip_info(path)
+        if info.get('ticket') != rid or (path == draft and not _idea_recent(info, 900)):
+            raise RpcError('This clip changed or expired. Open it again.')
+        if op == 'clip-save' and path == draft and info['previous'] == current.get('ticket', ''):
+            draft.replace(saved)
+            return dict(ok=True, clip=info)
+        if op == 'clip-read':
+            offset = req.get('ref')
+            if not isinstance(offset, str) or not re.fullmatch('[0-9]{1,8}', offset) or int(offset) >= info['bytes']:
+                raise RpcError('Open the clip again.')
+            with path.open('rb') as f:
+                if f.readline(8192) != json.dumps(info).encode() + b'\n':
+                    raise RpcError('Clip changed. Check again.')
+                f.seek(int(offset), 1)
+                return dict(ok=True, chunk=_b64.b64encode(f.read(512 * 1024)).decode())
+        raise RpcError('Clip changed. Check again.')
+
+
 def _idea_png(top, name):
     # The project exports a still. No arbitrary path, URL, recording or window access.
     if not _preview_name(name):
         raise RpcError('Use a PNG name in the project root, such as preview.png.')
-    p = Path(top) / name
-    same = lambda: p.parent.resolve() == Path(top) and os.path.normcase(str(p.resolve())) == os.path.normcase(str(p))
-    try:
-        if p.is_symlink() or not p.is_file() or not same() or p.stat().st_nlink != 1:
-            raise RpcError('Picture missing. Export this view as a PNG in the project folder.')
-        expected = p.stat()
-        with p.open('rb') as f:
-            if not os.path.samestat(expected, os.fstat(f.fileno())) or not same():
-                raise RpcError('The preview file changed. Try again.')
-            data = f.read(720001)
-    except OSError:
-        raise RpcError('Cannot read this picture. Check access to the project folder.')
+    data = _preview_bytes(top, name, 720000)
     image, w, h = _idea_still(data)
     now = int(time.time())
     return dict(png=_b64.b64encode(image).decode(), size=f'{w} × {h}', at=now, source=name,
                 date=time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(now)))
+
+
+def _preview_bytes(top, name, limit):
+    p = Path(top) / name
+    same = lambda: p.parent.resolve() == Path(top) and os.path.normcase(str(p.resolve())) == os.path.normcase(str(p))
+    try:
+        if p.is_symlink() or not p.is_file() or not same() or p.stat().st_nlink != 1:
+            raise RpcError('Preview missing. Export it in the project folder.')
+        expected = p.stat()
+        with p.open('rb') as f:
+            if not os.path.samestat(expected, os.fstat(f.fileno())) or not same():
+                raise RpcError('The preview file changed. Try again.')
+            data = f.read(limit + 1)
+    except OSError:
+        raise RpcError('Cannot read this preview. Check access to the project folder.')
+    return data
 
 
 def _idea_still(data):
@@ -38517,9 +38641,11 @@ def _idea_chat(req, own):
     if not isinstance(rid, str) or (rid and not re.fullmatch('[0-9a-f]{32}', rid)):
         raise RpcError('Open the chat again.')
     ticket = root / (rid + '.json') if rid else None
+    if isinstance(op, str) and op.startswith('clip-'):
+        return _idea_clip(req, own, root, rid)
     if op == 'status':
         for stale in root.iterdir():
-            if stale.suffix in ('.pngdraft', '.preview'):
+            if stale.suffix in ('.pngdraft', '.preview', '.clipdraft'):
                 try:
                     if stale.stat().st_mtime < time.time() - 900:
                         stale.unlink()
@@ -38532,6 +38658,11 @@ def _idea_chat(req, own):
                 if row:
                     rows.append(row)
         out = dict(ok=True, followups=True, reviews=sorted(rows, key=lambda r: r['at'], reverse=True), **_idea_read(path))
+        out['clips'] = True
+        try:
+            out['clip'] = _clip_info(root / 'saved.clip') or None
+        except (OSError, RpcError):
+            out['clipError'] = 'Could not read the saved clip.'
         if not codex_find(sid):
             out['unavailable'] = _NO_CODEX_REVIEW
         return out

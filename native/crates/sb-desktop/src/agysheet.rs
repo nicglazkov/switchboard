@@ -262,7 +262,9 @@ impl NewSheet {
     /// The id for this start, and what it asks for (kept to know the same start again).
     pub(super) fn agy_once(&self, req: &NewRequest, cx: &App) -> (String, String) {
         let body = serde_json::to_string(req).unwrap_or_default();
-        (start_id(self.app.read(cx).settings.unsure_start.as_ref(), &body, AppState::now()), body)
+        let app = self.app.read(cx);
+        let fallback = start_id(app.settings.unsure_start.as_ref(), &body, AppState::now());
+        (app.work_id("Start", &serde_json::json!(req), fallback), body)
     }
 
     /// `msg` went out as a start of this agent's and nobody knows if it arrived: starting it again counts once.

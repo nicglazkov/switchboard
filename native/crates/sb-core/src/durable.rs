@@ -168,7 +168,7 @@ fn mode_of(_path: &Path) -> Option<u32> {
 }
 
 /// Creates a new file and forces it to disk. On Unix, sets permissions before writing.
-fn write_new(path: &Path, raw: &[u8], mode: Option<u32>) -> io::Result<()> {
+fn write_new(path: &Path, raw: &[u8], mode: Option<u32>) -> io::Result<fs::File> {
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -186,7 +186,7 @@ fn write_new(path: &Path, raw: &[u8], mode: Option<u32>) -> io::Result<()> {
     result
 }
 
-fn fill_new(mut f: fs::File, raw: &[u8], mode: Option<u32>) -> io::Result<()> {
+fn fill_new(mut f: fs::File, raw: &[u8], mode: Option<u32>) -> io::Result<fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -197,7 +197,8 @@ fn fill_new(mut f: fs::File, raw: &[u8], mode: Option<u32>) -> io::Result<()> {
     #[cfg(not(unix))]
     let _ = mode;
     f.write_all(raw)?;
-    f.sync_all()
+    f.sync_all()?;
+    Ok(f)
 }
 
 /// Forces the folder's own entry (the rename) to disk. Windows has no such call for a folder.
@@ -421,7 +422,15 @@ impl Store {
             match write_new(&tmp, bytes, self.private.then_some(0o600)) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
-                Ok(()) => break tmp,
+                Ok(_file) => {
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    if matches!(path.file_name().and_then(|n| n.to_str()), Some("sessions.json" | "folders.json"))
+                        && crate::desktop_file::can_mark(path, path)
+                    {
+                        crate::desktop_file::mark(&_file, path);
+                    }
+                    break tmp;
+                }
             }
         };
         if bak == Bak::Keep {

@@ -1481,6 +1481,13 @@ class Voice:
                         and re.search(r'\b(?:if|unless|until|only|before|after|later|tomorrow|wait|not|never|instead)\b', command_word))
                     or (means is None and re.match(r'^(?:yes|yeah|sure|okay)[, ]+', command_word))):
                 return self.again(owner, action)
+            if board_mode and body.get('counts') is True and 'new' in action:
+                topic = re.fullmatch(r"(?:change the topic to|make (?:it|that) about|i meant about) (.+)", text, re.I)
+                if topic and not text.endswith(('?', '？')):
+                    updated = topic[1].strip()
+                    if updated:
+                        action.update(text=updated, subject=spoken_name(updated))
+                        return self.confirm(owner, action, action['what'])
             # Anything else belongs to the request: another computer or agent, or more to say.
             correction = re.sub(r'^(?:change that to|switch that to|make that|i meant|i mean) ', 'use ', more or command_word, flags=re.I)
             changed = self.change(action, correction)

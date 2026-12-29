@@ -197,12 +197,36 @@ class AgyServerTest(unittest.TestCase):
         self.assertEqual(controls(), ['relaunch', 'transcript'])
         desk['features'] = [*desk['features'], 'model_once']
         self.assertEqual(controls(), ['relaunch', 'model_once', 'transcript'])
-        stale = desk['features'] + ['agy_model', 'opencode', 'copilot']
+        stale = [f for f in desk['features'] if f != 'agy_pick'] + ['agy_model', 'opencode', 'copilot']
         windows = app._features('desk', stale, os_name='windows')
         self.assertFalse({'agy_model', 'agy_pick', 'opencode', 'copilot'} & set(windows))
         desk[ME]['models_why'] = 'prompt'
         self.assertEqual(controls(), ['transcript'])
         self.assertIn('summary', desk['agent_features'][ME])
+
+    def test_windows_lists_starts_and_changes_the_model(self):
+        app = self.pickable()
+        app.fleet.machines['desk']['os'] = 'windows'
+        st = app.fleet.state['desk']
+        st['features'] = [*st['features'], 'model_once']
+        st['agent_features'] = {ME: ['start', 'relaunch', 'model_once']}
+        desk = next(m for m in app.sessions()['machines'] if m['name'] == 'desk')
+        self.assertEqual(desk['os'], 'windows')
+        self.assertIn('agy_model', desk['features'])
+        self.assertNotIn('agy_pick', desk['features'])
+        self.assertEqual(desk['agent_features'][ME], ['start', 'relaunch', 'model_once'])
+        listing = app.get('/api/models', {'agent': [ME], 'machine': ['desk']})
+        self.assertEqual(listing['source'], ME)
+        self.assertEqual(listing['models'][0]['efforts'], ['low', 'high'])
+        new = dict(machine='desk', agent=ME, folder='p', prompt='hi', model='gemini-4-neon')
+        self.wait(app, app.post('/api/new', new)['job'])
+        self.assertEqual(self.m.got('start')[-1]['model'], new['model'])
+        change = dict(machine='desk', sid=SID, model='gemini-4-neon', effort='low')
+        self.wait(app, app.post('/api/relaunch', change)['job'])
+        r = self.m.got('resume')[-1]
+        self.assertEqual((r['sid'], r['model'], r['effort']), (SID, new['model'], 'low'))
+        self.assertNotIn('prompt', r)
+        self.fails(app, 400, '/api/new', **dict(new, model='unknown'))
 
     def test_another_model_for_a_chat(self):
         app = self.pickable()
