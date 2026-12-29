@@ -1,0 +1,41 @@
+"""Keep shared user instructions consistent across separately built apps."""
+import unittest
+from pathlib import Path
+
+
+def source(path):
+    return (Path(__file__).resolve().parents[1] / path).read_text(encoding='utf-8')
+
+
+class DisplayWords(unittest.TestCase):
+    def test_waiting_is_distinct_from_answering_or_waking(self):
+        for path in ('ios/App/V4/V4Talk.swift', 'native/crates/sb-desktop/src/chatpage.rs'):
+            with self.subTest(path=path):
+                hint = next(line for line in source(path).splitlines() if '15 minutes' in line
+                            and ('accessibilityHint' in line or 'aria_label' in line))
+                self.assertIn('won’t wake the chat or answer a question', hint)
+
+    def test_older_reading_has_its_own_age_on_all_three_apps(self):
+        for path in ('ios/App/Views/ProviderUsage.swift', 'native/crates/sb-core/src/accounts.rs',
+                     'android-native/app/src/main/kotlin/dev/switchboard/android/ui/Usage.kt'):
+            with self.subTest(path=path):
+                words = source(path)
+                self.assertIn('Last reading:', words)
+                self.assertNotIn('added usage back', words)
+
+    def test_installed_app_and_installer_have_different_instructions(self):
+        words = source('ios/App/Views/MachinesView.swift')
+        self.assertIn('Get an invitation link', words)
+        self.assertIn('Get a new install code', words)
+        self.assertIn('Install code:', words)
+
+    def test_both_switch_recovery_screens_explain_what_stopping_does(self):
+        words = source('ios/App/V4/V4ModelSwitch.swift')
+        self.assertEqual(words.count('Button("Stop checking",'), 2)
+        self.assertEqual(words.count('won’t cancel the switch'), 2)
+        self.assertIn('stop checking', source('ios/UITests/EverythingUITests.swift'))
+
+    def test_message_search_names_its_scope(self):
+        self.assertIn('Search chat messages', source('ios/App/Views/SearchView.swift'))
+        for path in ('ios/App/Views/SaidSearchView.swift', 'native/crates/sb-desktop/src/said.rs'):
+            self.assertIn('Older helpers search only Claude Code and Codex chats', source(path))

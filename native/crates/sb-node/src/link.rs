@@ -337,6 +337,7 @@ async fn link_for(
         format!("Bearer {}", cfg.token).parse().map_err(|_| Err("the saved token isn't valid text".to_string()))?;
     req.headers_mut().insert("Authorization", auth);
     let dialer = Dialer::pick(cfg, keys);
+    let progress = sb_hub::progress::Progress::default();
     let connect = async {
         let wire = match dialer.dial(cfg).await {
             Ok(w) => w,
@@ -344,7 +345,7 @@ async fn link_for(
             Err(_) if matches!(dialer, Dialer::Iroh(_)) && !cfg.hub.is_empty() => Dialer::Tcp.dial(cfg).await?,
             Err(e) => return Err(tungstenite::Error::Io(e)),
         };
-        tokio_tungstenite::client_async(req, wire).await
+        tokio_tungstenite::client_async(req, progress.track(wire)).await
     };
     let ws = match tokio::time::timeout(Duration::from_secs(15), connect).await {
         Err(_) => return Err(Err("timed out".into())),
@@ -493,7 +494,9 @@ async fn link_for(
                     if let Some(Some(_)) = stream.as_mut().peek().now_or_never() {
                         continue;
                     }
-                    break Ok("the hub went quiet".into());
+                    if progress.quiet(PING_EVERY * QUIET_PINGS) {
+                        break Ok("the hub went quiet".into());
+                    }
                 }
                 let _ = tx.try_send(Message::Ping(Vec::new().into()));
                 holding.take();
@@ -1198,17 +1201,20 @@ mod tests {
         // A hub that asks for something slow and then goes away.
         let hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = hub.local_addr().unwrap().to_string();
+        let sb = script("cancel", "cd \"$(dirname \"$0\")\"; cat >/dev/null; touch began; sleep 3; touch finished\n");
+        let dir = sb.parent().unwrap().to_path_buf();
+        let started = dir.join("began");
         tokio::spawn(async move {
             let (s, _) = hub.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
             let m = ToNode::Rpc { id: 1, req: json!({}), timeout: 30 };
             ws.send(Message::Text(link_proto::encode(&m).into())).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(700)).await;
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             drop(ws);
         });
         // it says when it started, and would say when it finished
-        let sb = script("cancel", "cd \"$(dirname \"$0\")\"; cat >/dev/null; touch began; sleep 3; touch finished\n");
-        let dir = sb.parent().unwrap().to_path_buf();
         let cfg = lab_cfg(&addr, Some(&sb));
         let lock = dir.join("node.lock");
         let grace = Duration::from_millis(500);
@@ -1228,16 +1234,19 @@ mod tests {
         // The hub restarts while sb.py is between the two steps of one verb: it is not stopped there.
         let hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = hub.local_addr().unwrap().to_string();
+        let sb = script("grace", "cd \"$(dirname \"$0\")\"; cat >/dev/null; touch began; sleep 2; touch finished\n");
+        let dir = sb.parent().unwrap().to_path_buf();
+        let started = dir.join("began");
         tokio::spawn(async move {
             let (s, _) = hub.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
             let m = ToNode::Rpc { id: 1, req: json!({}), timeout: 30 };
             ws.send(Message::Text(link_proto::encode(&m).into())).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(700)).await;
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             drop(ws);
         });
-        let sb = script("grace", "cd \"$(dirname \"$0\")\"; cat >/dev/null; touch began; sleep 2; touch finished\n");
-        let dir = sb.parent().unwrap().to_path_buf();
         let cfg = lab_cfg(&addr, Some(&sb));
         let lock = dir.join("node.lock");
         let began = Instant::now();
@@ -1245,7 +1254,10 @@ mod tests {
         assert!(end.expect("never ended").is_ok(), "the link just dropped");
         assert!(began.elapsed() < Duration::from_millis(1900), "the next link does not wait for it");
         assert!(dir.join("began").exists() && !dir.join("finished").exists(), "the request was running");
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let until = Instant::now() + Duration::from_millis(2500);
+        while !dir.join("finished").exists() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert!(dir.join("finished").exists(), "it was stopped half way");
         let _ = std::fs::remove_dir_all(&dir);
     }

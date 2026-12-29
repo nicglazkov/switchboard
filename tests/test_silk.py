@@ -303,6 +303,11 @@ class StatusAndUsageTest(SilkBase):
         self.assertIsNone(self.sb.account_limits(r))  # no 5 hours, no week
         r = self.sb.balance_report(dict(DOC_BALANCE, plan={'remaining': 3.75, 'allowance': 10, 'resets_at': 1796083200}), NOW)
         self.assertEqual(r['plan_used_pct'], 62.5)
+        tiny = self.sb.balance_report(dict(DOC_BALANCE, plan=dict(remaining=.001, allowance=10, resets_at=1796083235)), NOW)
+        self.assertEqual(tiny['resets_at'], 1796083235)
+        self.assertLess(tiny['plan_used_pct'], 100)
+        for allowance in (-1, 0, 1):
+            self.assertIsNone(self.sb.balance_report(dict(DOC_BALANCE, plan=dict(remaining=2, allowance=allowance)), NOW)['plan_used_pct'])
         r = self.sb.balance_report({'object': 'balance', 'currency': 'usd', 'balance': 0, 'plan': None}, NOW)
         self.assertEqual((r['balance'], r['plan_active'], r['resets_at']), (0, False, None))
         for bad in (None, [], {}, {'balance': 'lots'}, {'balance': True}):

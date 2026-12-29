@@ -3,7 +3,7 @@ widget pushes), and the session browser (index, search, summary, rename)."""
 import http.client, json, os, sys, threading, time, unittest
 from pathlib import Path
 from tempfile import mkdtemp
-from tests.helpers import Waits, assistant, entry, hub_says, user, write_transcript
+from tests.helpers import Waits, assistant, entry, hub_says, until, user, write_transcript
 from tests.test_rpc import RpcBase, NOW, SID_A, SID_B, _iso
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
@@ -294,10 +294,7 @@ class NewWithFlagsTest(ServerBase):
         r = self.app.post('/api/new', {'machine': 'desk', 'folder': 'p', 'prompt': 'hi', 'model': 'opus', 'effort': 'high',
                                        'flags': [['--chrome'], ['--permission-mode', 'plan']], 'other': '--add-dir proj/x'})
         self.assertTrue(r['ok'])
-        for _ in range(50):
-            if self.jobs():
-                break
-            time.sleep(0.05)
+        until(lambda: self.jobs(), 'live update')
         req = self.jobs()[0]
         self.assertEqual((req['chrome'], req['effort'], req['model'], req['flags']),
                          (True, 'high', 'opus', [['--permission-mode', 'plan'], ['--add-dir', 'proj/x']]))
@@ -331,7 +328,7 @@ class NewWithFlagsTest(ServerBase):
                 self.app.post('/api/prefs', bad)
         self.assertEqual({k: v for k, v in self.app.sessions()['prefs'].items() if k != 'appearance'}, {'chrome_machine': 'tower', 'summary_model': 'opus', 'auto_stop_h': 0.5, 'cmd_stop_h': 24, 'show_claude_procs': False, 'show_all_chats': False, 'antigravity': False, 'opencode': False, 'copilot': False,
                           'chat_starts': True, 'sub_ask': False, 'sub_notify': False, 'chat_notify': False,
-                          'never_ask': dict.fromkeys(server.subchats_mod.PROVIDERS, True), 'sub_limits': {'chat': 5, 'computer': 5, 'all': 12, 'line': 20, 'lines': 80}, 'compact_at': 300_000, 'ai_ask_cards': False, 'ai_chat_names': False,
+                          'never_ask': dict.fromkeys(server.subchats_mod.PROVIDERS, True), 'sub_limits': {'chat': 100, 'computer': 100, 'all': 100, 'line': 100, 'lines': 300}, 'compact_at': 300_000, 'ai_ask_cards': False, 'ai_chat_names': False,
                           'ai_auto_machine': False, 'ai_stop_check': False, 'setup_subagent_rule': False, 'setup_explore_agent': False,
                           'setup_compact_window': False, 'setup_shared_context': False, 'setup_own_codex': False,
                           'continue_at_reset': False, 'hide_alert_text': False})
@@ -420,11 +417,17 @@ class LiveTest(ServerBase):
             self.assertEqual((r.status, r.getheader('Content-Type')), (200, 'text/event-stream'))
             buf = b''
             while b'event: hello' not in buf:
-                buf += r.fp.readline()
+                line = r.fp.readline()
+                self.assertTrue(line, 'stream closed before event')
+                buf += line
+                self.assertLess(len(buf), 65536)
             threading.Timer(0.2, self.app.bump).start()
             buf = b''
             while b'event: change' not in buf:  # (a beat first would mean it was not sent at once)
-                buf += r.fp.readline()
+                line = r.fp.readline()
+                self.assertTrue(line, 'stream closed before event')
+                buf += line
+                self.assertLess(len(buf), 65536)
             self.assertNotIn(b': beat', buf)
             c.close()
             c = http.client.HTTPConnection('127.0.0.1', srv.server_address[1], timeout=5)
@@ -450,10 +453,7 @@ class LiveTest(ServerBase):
         self.assertEqual(pushed, [], 'the first look after a restart sends nothing')
         self.f.sessions['desk'] = [live(3, 'busy')]
         self.app.fleet.poll()
-        for _ in range(40):
-            if pushed:
-                break
-            time.sleep(0.05)
+        until(lambda: pushed, 'live update')
         self.assertEqual(pushed, [1])
         self.f.sessions['desk'] = [live(3, 'busy', ctx=5000)]
         self.app.fleet.poll()  # the context grew: the widgets do not show that
@@ -530,10 +530,7 @@ class BrowseServerTest(ServerBase):
         self.app.set_name(f'desk/{sid(7)}', 'Mine')
         self.app._name_tries[f'desk/{sid(7)}'] = 0  # long ago
         self.app.sessions()
-        for _ in range(50):
-            if ('desk', {'verb': 'rename', 'sid': sid(7), 'name': 'Mine'}) in self.f.calls:
-                break
-            time.sleep(0.05)
+        until(lambda: ('desk', {'verb': 'rename', 'sid': sid(7), 'name': 'Mine'}) in self.f.calls, 'live update')
         self.assertIn(('desk', {'verb': 'rename', 'sid': sid(7), 'name': 'Mine'}), self.f.calls)
 
 

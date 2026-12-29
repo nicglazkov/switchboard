@@ -5,7 +5,8 @@
 //! server tells the other devices; the machine writes it where Claude Code's own /resume list reads it.
 
 use gpui::{
-    AnyElement, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled, div, px, relative,
+    AnyElement, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, StatefulInteractiveElement,
+    Styled, div, px, relative,
 };
 use sb_core::names;
 
@@ -249,6 +250,7 @@ impl BoardView {
                                         ui::primary_btn(&t, "rename-save", 30.)
                                             .px(px(14.))
                                             .text_size(crate::ui::font(13.))
+                                            .aria_label("Save")
                                             .child("Save")
                                             .on_mouse_down(
                                                 MouseButton::Left,

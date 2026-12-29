@@ -475,7 +475,7 @@ impl BoardView {
         // Undo from the last page is still work in progress. Keep its
         // remaining receipts if the app quits between two reversals.
         let page = if s.behind() == Page::Done
-            && ((s.page == Page::SoFar && s.undo.iter().any(undo::Change::can_undo))
+            && ((s.page == Page::SoFar && s.undo.iter().any(undo::reversible))
                 || s.undo.iter().any(|step| matches!(step, undo::Change::Pair { .. })))
         {
             Page::Options
@@ -833,15 +833,20 @@ impl BoardView {
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
         let (tx, rx) = smol::channel::unbounded::<Said>();
         let installer = s.installer.clone();
-        let os = s.os;
+        let first_install = !s.before && !s.again;
         let spawned = std::thread::Builder::new().name("sb-install".into()).spawn(move || {
-            let fresh = hostsetup::rollback::fresh(os);
+            let mut sealed = None;
             let mut cmd = sb_core::quiet::command(&prog);
             cmd.args(&args)
+                .env_remove("SB_DESKTOP_RECEIPT")
+                .env_remove("SB_DESKTOP_RECEIPT_VERSION")
                 .env("PATH", path)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
+            if first_install && let Ok(exe) = std::env::current_exe() {
+                cmd.env("SB_DESKTOP_RECEIPT", exe).env("SB_DESKTOP_RECEIPT_VERSION", "4");
+            }
             if let Some(h) = &home {
                 cmd.current_dir(h);
             }
@@ -859,13 +864,17 @@ impl BoardView {
             let err = child.stderr.take().map(|e| {
                 let tx = tx.clone();
                 std::thread::spawn(move || {
-                    for l in std::io::BufReader::new(e).lines().map_while(Result::ok) {
+                    for l in installer_lines(e) {
                         let _ = tx.send_blocking(Said::Line(l));
                     }
                 })
             });
             if let Some(out) = child.stdout.take() {
-                for l in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                for l in installer_lines(out) {
+                    if let Some(line) = l.strip_prefix("SB_RECEIPT ") {
+                        sealed = serde_json::from_str::<hostsetup::rollback::Receipt>(line).ok();
+                        continue;
+                    }
                     let _ = tx.send_blocking(Said::Line(l));
                 }
             }
@@ -875,8 +884,9 @@ impl BoardView {
             installer.runs(None);
             let ok = child.wait().is_ok_and(|s| s.success());
             if ok
-                && fresh
-                && let Some(receipt) = hostsetup::rollback::Receipt::capture(os, &kit)
+                && first_install
+                && let Some(receipt) = sealed
+                && receipt.checked_services()
             {
                 let _ = tx.send_blocking(Said::Installed(receipt));
             }
@@ -1572,6 +1582,7 @@ impl BoardView {
             (Key::Python, Mark::Bad) if s.os == Os::Mac && matches!(s.python, Some(Python::Missing(_))) => Some(
                 ui::line_btn(&t, "setup-clt", 28.)
                     .px(px(12.))
+                    .aria_label("Open Apple's command line tools installer")
                     .child("Open Apple's command line tools installer")
                     .on_click(cx.listener(|_, _: &ClickEvent, _, _| {
                         // Apple's own installer asks first; nothing is installed without the user's yes there.
@@ -1585,6 +1596,7 @@ impl BoardView {
                 let url = h.url.clone();
                 ui::line_btn(&t, "setup-use-here", 28.)
                     .px(px(12.))
+                    .aria_label("Use this server")
                     .child("Use this server")
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.setup = None;
@@ -1878,8 +1890,7 @@ impl BoardView {
             }
             return strip;
         };
-        // Each switch is under its own flag: there's room for four, also on a page with fewer.
-        let narrow = self.win_w < 940.;
+        let narrow = stack_options(self.win_w, ui::text_scale(c.app.settings.ui_text_scale), on_page.len());
         let cols = on_page.iter().filter_map(|&i| Some((&ch.rows[i], s.rows.get(i)?))).map(|(o, focus)| {
             let key = o.key.clone();
             let on = o.key.clone();
@@ -1924,8 +1935,7 @@ impl BoardView {
             .flex()
             .when(narrow, |d| d.flex_col().gap(px(14.)))
             .when(!narrow, |d| d.items_start().gap(px(28.)))
-            .children(cols)
-            .when(!narrow, |d| d.children((on_page.len()..4).map(|_| div().flex_1())));
+            .children(cols);
         strip.body = Some(div().flex().flex_col().gap(px(12.)).child(rows).children(err).into_any_element());
         let last = s.opt + 1 >= pages;
         let on = ch.rows.iter().filter(|o| o.on).count();
@@ -2010,13 +2020,13 @@ impl BoardView {
         let cols = cols.when(!far, |d| {
             let login = (!s.again).then(|| {
                 let note = if s.before {
-                    "Your existing choice was kept."
+                    "Your existing choice was kept.".to_string()
                 } else if s.start_at_login && !s.install.by_hand {
-                    "On. The server starts when you sign in."
+                    "On. The server starts when you sign in.".to_string()
                 } else {
-                    "Off. Start the server yourself after restarting this computer."
+                    format!("Off. {}", hostsetup::login_tip(s.os, true))
                 };
-                col("Starting at login", note.into(), None)
+                col("Starting at login", note, None)
             });
             d.child(col("Keep the home computer awake", awake, open)).children(login)
         });
@@ -2237,6 +2247,19 @@ impl BoardView {
     }
 }
 
+fn installer_lines(stream: impl std::io::Read) -> impl Iterator<Item = String> {
+    std::io::BufReader::new(stream)
+        .split(b'\n')
+        .map_while(Result::ok)
+        .map(|bytes| String::from_utf8_lossy(&bytes).trim_end_matches('\r').to_owned())
+}
+
+#[test]
+fn installer_keeps_reading_after_a_local_code_page_line() {
+    let mut lines = installer_lines(&b"\xe9\r\nSB_RECEIPT []\r\n"[..]);
+    assert_eq!(lines.nth(1).as_deref(), Some("SB_RECEIPT []"));
+}
+
 fn capital(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
@@ -2336,10 +2359,10 @@ mod tests {
             let saved = v.app.read(cx).settings.setup_progress.clone().unwrap();
             assert_eq!(saved.page, Page::Options);
             assert_eq!(saved.undo.len(), 1);
-            let receipt = serde_json::from_str(r#"[["service","v2-test"]]"#).unwrap();
+            let receipt = serde_json::from_str(r#"[["service","v4-test"]]"#).unwrap();
             v.setup.as_mut().unwrap().undo = vec![undo::Change::Install(receipt)];
             v.remember_setup(cx);
-            assert!(v.app.read(cx).settings.setup_progress.is_none());
+            assert!(v.app.read(cx).settings.setup_progress.is_some());
             let s = v.setup.as_mut().unwrap();
             s.undo = vec![undo::Change::Pair { tag: 7, name: "Tablet".into(), kind: "phone".into(), paired: 10 }];
             s.turn(Page::Done);
@@ -3209,4 +3232,17 @@ fn resume_never_runs_an_installer_from_a_saved_page() {
     assert_eq!(resume_page(Page::Options, false, false), Page::Checks);
     assert_eq!(resume_page(Page::Options, true, false), Page::Options);
     assert_eq!(resume_page(Page::Phone, false, true), Page::Phone);
+}
+
+// Allow for the strip insets and the gap between each pair of switches.
+fn stack_options(width: f32, scale: f32, count: usize) -> bool {
+    width < 80. + 28. * count.saturating_sub(1) as f32 + 220. * scale * count as f32
+}
+
+#[test]
+fn optional_settings_use_only_the_columns_on_this_page() {
+    assert!(!stack_options(1280., 1.5, 2));
+    assert!(!stack_options(820., 1., 2));
+    assert!(stack_options(820., 1., 4));
+    assert!(stack_options(1280., 1.5, 4));
 }

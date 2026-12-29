@@ -39,7 +39,13 @@ def groups(claude, codex):
     yield 'Preferences', rows + [('Accounts', 'accounts', 'accounts=add/1'), ('Tools', 'pick', 'chrome=set')]
 
 
-def plan(keys, sizes, themes):
+TEXT_SIZES = (100, 115, 130, 150)
+
+
+def plan(keys, sizes, themes, text_size=100):
+    if text_size not in TEXT_SIZES:
+        raise ValueError('Choose a supported text size.')
+    suffix = '' if text_size == 100 else f'-text{text_size}'
     for size in sizes:
         for theme in themes:
             for section, rows in groups(*keys):
@@ -48,7 +54,7 @@ def plan(keys, sizes, themes):
                         for i in range(start, start+5):
                             title, a, b = rows[i]
                             state = (a, b)[side-1]
-                            name = f'{section}-{size}-{theme}-{i}-{side}'
+                            name = f'{section}-{size}-{theme}-{i}-{side}{suffix}'
                             yield section, size, theme, name, state, title, 'AB'[side-1]
 
 
@@ -109,10 +115,11 @@ def main():
     parser.add_argument('codex')
     parser.add_argument('--theme', choices=THEMES, action='append')
     parser.add_argument('--size', choices=SIZES, action='append')
+    parser.add_argument('--text-size', type=int, choices=TEXT_SIZES, default=100, help='Interface text percentage')
     parser.add_argument('--index-only', action='store_true')
     parser.add_argument('--before', type=Path, help='Optional earlier capture folder using the same frame names.')
     args = parser.parse_args()
-    frames = list(plan((args.claude, args.codex), args.size or SIZES, args.theme or THEMES))
+    frames = list(plan((args.claude, args.codex), args.size or SIZES, args.theme or THEMES, args.text_size))
     folder = args.folder.resolve()
     if not args.index_only:
         if not os.environ.get('SWITCHBOARD_URL') or os.environ.get('SB_DRIVE_FILE'):
@@ -121,7 +128,8 @@ def main():
             parser.error('Use a plain fixture URL and no drive script.')
         folder.mkdir(parents=True, exist_ok=False)
         specs = [f'{name}:{state}:{theme}:{size}' for _, size, theme, name, state, _, _ in frames]
-        subprocess.run(['bash', str(HERE/'linux-shots.sh'), str(folder), *specs], check=True)
+        env = dict(os.environ, SB_SHOT_TEXT=str(args.text_size))
+        subprocess.run(['bash', str(HERE/'linux-shots.sh'), str(folder), *specs], check=True, env=env)
     missing = gallery(folder, frames, args.before)
     if missing:
         raise SystemExit(f'{len(missing)} missing frames. See index.html.')

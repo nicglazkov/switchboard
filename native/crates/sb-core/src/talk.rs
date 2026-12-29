@@ -469,6 +469,14 @@ pub fn outcome<T>(res: &Result<T, CoreError>) -> Outcome {
     }
 }
 
+/// A guarded message is only safe to put back when the job rules out delivery.
+pub fn waiting_job_outcome(j: &crate::api::ApiJob) -> Option<Outcome> {
+    if j.state.as_deref() == Some("error") && j.maybe_sent.is_none() {
+        return Some(Outcome::Unsure);
+    }
+    job_outcome(j)
+}
+
 /// How a message's job stands. None: it is still on its way.
 pub fn job_outcome(j: &crate::api::ApiJob) -> Option<Outcome> {
     match j.state.as_deref() {
@@ -506,6 +514,7 @@ pub const TOO_OLD: &str = "Your message may have arrived. Check the chat before 
 pub struct Unsent {
     /// "<machine>:<sid>"
     pub chat: String,
+    #[serde(serialize_with = "save_unsent_id", deserialize_with = "load_unsent_id")]
     pub id: String,
     pub text: String,
     /// When it first went out.
@@ -513,6 +522,17 @@ pub struct Unsent {
     /// It was refused while no page was open to say so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+}
+
+// Older desktops offer a manual retry without the waiting rule. Their tty- prefix
+// keeps the text available for recovery but disables retry. Only use it on disk.
+fn save_unsent_id<S: serde::Serializer>(id: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    if id.starts_with("wait-") { serializer.serialize_str(&format!("tty-{id}")) } else { serializer.serialize_str(id) }
+}
+
+fn load_unsent_id<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<String, D::Error> {
+    let id = String::deserialize(decoder)?;
+    Ok(if id.starts_with("tty-wait-") { id[4..].to_owned() } else { id })
 }
 
 /// A start nobody knows the end of: what was asked, and the id it went out under.
@@ -631,10 +651,8 @@ impl Page {
         (self.loaded && self.more).then_some(self.start)
     }
 
-    /// The message written at `o`.
-    pub fn said_at(&self, o: u64) -> Option<&str> {
-        let i = self.items.iter().find(|i| i.o == Some(o) && matches!(i.k.as_str(), "user" | "text"))?;
-        i.text.as_deref()
+    pub(crate) fn row_offset(&self, n: usize) -> Option<u64> {
+        self.items[self.rows.get(n)?.0].o
     }
 
     /// What of the chat is here: from where, to where, and how many things. The same again: nothing new was read.
@@ -650,6 +668,12 @@ impl Page {
         let fresh = asked.is_none() || t.reset;
         let mut rebuild = false;
         let new = if fresh {
+            // A replacement transcript may no longer contain the terminal echo.
+            for s in &mut self.out {
+                if s.id.starts_with("tty-") {
+                    s.seen = false;
+                }
+            }
             self.start = t.start;
             self.more = t.more;
             self.loaded = true;
@@ -679,13 +703,17 @@ impl Page {
                 }
                 !fresh
                     && !s.seen
-                    && s.state != SendState::Unsure
+                    && (s.state != SendState::Unsure || (s.id.starts_with("tty-") && i.k == "user"))
                     && match i.k.as_str() {
                         "user" => s.text == text,
                         _ => text.ends_with(&format!("Not sent: {}", s.text)),
                     }
             });
             match at {
+                // Terminal echoes affect presentation only, even if they arrive after the timeout.
+                Some(at) if self.out[at].state == SendState::Unsure && request.is_none() => {
+                    self.out[at].seen = true;
+                }
                 Some(at) if self.out[at].state == SendState::Going => {
                     self.out[at].seen = true;
                     self.out[at].confirmed |= request.is_some();
@@ -770,6 +798,14 @@ impl Page {
         }
     }
 
+    /// Keep the delivery rule on the saved message, including a manual retry after reopening.
+    pub fn wait_send(&mut self, text: &str) -> Option<Sending> {
+        self.send(text)?;
+        let s = self.out.last_mut()?;
+        s.id.insert_str(0, "wait-");
+        Some(s.clone())
+    }
+
     /// A terminal has no request IDs. Keep this distinction even when the page is reopened.
     pub fn terminal_send(&mut self, text: &str) -> Option<Sending> {
         self.send(text)?;
@@ -795,7 +831,7 @@ impl Page {
             }
             Outcome::Done => self.out[at].state = SendState::Taken,
             Outcome::Unsure => {
-                self.out[at].seen = false;
+                self.out[at].seen &= id.starts_with("tty-");
                 self.out[at].state = SendState::Unsure;
             }
         }
@@ -1060,6 +1096,29 @@ mod tests {
     }
 
     #[test]
+    fn terminal_echo_hides_only_the_extra_copy_on_either_side_of_timeout() {
+        for early in [true, false] {
+            let mut p = page();
+            let s = p.terminal_send("go on").unwrap();
+            let echo = slice(serde_json::json!({"end":50,"items":[said("user","1","go on")]}));
+            if early {
+                p.take(Some(40), echo.clone());
+            }
+            p.sent(&s.id, Outcome::Unsure);
+            if !early {
+                p.take(Some(40), echo);
+            }
+            assert!(p.out()[0].seen);
+            assert_eq!(p.out()[0].state, SendState::Unsure);
+            assert!(!p.can_send());
+            assert!(p.send_again().is_none());
+            p.take(Some(50), slice(serde_json::json!({"reset":true,"end":0,"items":[]})));
+            assert!(!p.out()[0].seen);
+            assert_eq!(p.forget().as_deref(), Some("go on"));
+        }
+    }
+
+    #[test]
     fn a_terminal_message_cannot_be_replayed_even_after_reopening() {
         let mut p = page();
         let s = p.terminal_send("hello").unwrap();
@@ -1187,6 +1246,29 @@ mod tests {
         assert!(p.out().is_empty());
         assert_eq!(p.rows(), [Row::You("hello"), Row::Said("Looking"), Row::You("and the footer")]);
         assert!(p.working);
+    }
+
+    #[test]
+    fn downgraded_desktop_cannot_retry_a_waiting_message_as_an_ordinary_one() {
+        for id in ["wait-123", "tty-123", "123"] {
+            let pending = Unsent { id: id.into(), text: "Later".into(), ..Default::default() };
+            let disk = serde_json::to_value(&pending).unwrap();
+            let mut old = Page::default();
+            old.hold(disk["id"].as_str().unwrap(), disk["text"].as_str().unwrap());
+            assert_eq!(old.send_again().is_some(), id == "123");
+            assert_eq!(serde_json::from_value::<Unsent>(disk).unwrap(), pending);
+        }
+    }
+
+    #[test]
+    fn waiting_message_keeps_its_rule_after_reopening() {
+        let mut page = Page::default();
+        let sent = page.wait_send("Later").unwrap();
+        assert!(sent.id.starts_with("wait-"));
+        let mut reopened = Page::default();
+        reopened.hold(&sent.id, &sent.text);
+        assert_eq!(reopened.send_again().unwrap().id, sent.id);
+        assert!(reopened.send_again().is_none());
     }
 
     #[test]
@@ -1372,6 +1454,18 @@ mod tests {
         // without the command nobody could see what runs
         assert_eq!(a(serde_json::json!({"state": "old"})).fix(), None);
         assert_eq!(a(serde_json::json!({"state": "ok"})).fix(), None);
+    }
+
+    #[test]
+    fn waiting_job_needs_a_definite_refusal_to_return_the_draft() {
+        let mut page = Page::default();
+        let send = page.wait_send("Later").unwrap();
+        let mut job: crate::api::ApiJob =
+            serde_json::from_value(serde_json::json!({"state":"error","error":"Timed out"})).unwrap();
+        assert_eq!(waiting_job_outcome(&job), Some(Outcome::Unsure));
+        job.maybe_sent = Some(false);
+        let back = page.sent(&send.id, waiting_job_outcome(&job).unwrap());
+        assert_eq!(back, Some(("Later".into(), "Timed out".into())));
     }
 
     #[test]

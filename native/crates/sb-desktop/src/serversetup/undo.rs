@@ -38,6 +38,10 @@ impl Change {
         !matches!(self, Self::Server { .. } | Self::Install(_))
     }
 
+    fn last_install(&self, steps: &[Change]) -> bool {
+        matches!(self, Self::Install(r) if r.checked_services()) && steps.len() == 1 && steps.first() == Some(self)
+    }
+
     fn description(&self) -> String {
         match self {
             Self::Notify(change) => format!(
@@ -46,6 +50,7 @@ impl Change {
             ),
             Self::Name { was, now, .. } => format!("Change {now} back to {was}"),
             Self::Switch { label, on, .. } => format!("Turn {label} {}", if *on { "off" } else { "on" }),
+            Self::Install(r) if r.checked_services() => r.preview(),
             Self::Install(_) => {
                 "Setup installed the home server. Its files and login services stay so other devices keep working."
                     .into()
@@ -89,6 +94,14 @@ pub(super) enum Target {
     Pairs(Vec<Change>),
 }
 
+fn undo_label(steps: &[Change]) -> &'static str {
+    if steps.iter().any(|s| matches!(s, Change::Install(_) | Change::Server { .. })) {
+        "Undo changes and keep server running"
+    } else {
+        "Undo listed changes"
+    }
+}
+
 fn last_pair(steps: &[Change]) -> Option<usize> {
     steps.iter().rposition(|step| matches!(step, Change::Pair { .. }))
 }
@@ -96,7 +109,11 @@ fn last_pair(steps: &[Change]) -> Option<usize> {
 impl Target {
     fn confirmed(&self, index: usize, change: &Change) -> bool {
         match self {
-            Self::One(i, step) => *i == index && step == change && step.can_undo(),
+            Self::One(i, step) => {
+                *i == index
+                    && step == change
+                    && (step.can_undo() || (*i == 0 && matches!(step, Change::Install(r) if r.checked_services())))
+            }
             Self::All(list) => list.get(index) == Some(change) && change.can_undo(),
             Self::Pairs(list) => list.get(index) == Some(change) && matches!(change, Change::Pair { .. }),
         }
@@ -112,7 +129,9 @@ impl Target {
 
     fn index(&self, steps: &[Change]) -> Option<usize> {
         match self {
-            Self::One(i, step) if step.can_undo() && steps.get(*i) == Some(step) => Some(*i),
+            Self::One(i, step) if (step.can_undo() || step.last_install(steps)) && steps.get(*i) == Some(step) => {
+                Some(*i)
+            }
             Self::All(list) if list.as_slice() == steps => steps.iter().rposition(Change::can_undo),
             Self::Pairs(list) if list.as_slice() == steps => last_pair(steps),
             _ => None,
@@ -296,32 +315,41 @@ impl BoardView {
             return panel.into_any_element();
         }
         panel = panel
-            .child(ui::wrap("Undo keeps the home server, chats, folders, accounts and sign-ins. Only pairings you include lose access. Earlier pairings stay."));
+            .child(ui::wrap("Undo keeps chats, folders, accounts and sign-ins. Only the devices you select lose access. Undo other changes before stopping a new home server."));
         let action = |id: String, label: &'static str, target: Target| {
             let confirm = s.undo_ask.as_ref() == Some(&target);
-            named(
-                ui::line_btn(&c.t, gpui::SharedString::from(id), 30.).px(px(12.)),
-                if !confirm {
-                    label
-                } else if matches!(&target, Target::Pairs(_)) {
-                    "Confirm unpair"
-                } else {
-                    "Confirm undo"
-                },
-            )
-            .on_click(c.cx.listener(move |v, _: &ClickEvent, _, cx| {
-                let Some(s) = v.setup.as_mut().filter(|s| !s.saving && s.page == Page::SoFar) else { return };
-                let Some(index) = target.index(&s.undo) else { return };
-                if confirm && s.undo_ask.as_ref() == Some(&target) {
-                    s.undo_ask = None;
-                    s.undo_notes.clear();
-                    v.remember_setup(cx);
-                    v.undo_next(index, target.clone(), cx);
-                } else {
-                    s.undo_ask = Some(target.clone());
-                    cx.notify();
-                }
-            }))
+            let caption = if !confirm {
+                label
+            } else if matches!(&target, Target::Pairs(_)) {
+                "Confirm unpairing"
+            } else if matches!(&target, Target::One(_, Change::Install(_))) {
+                "Confirm stop and back up"
+            } else {
+                "Confirm undo"
+            };
+            let spoken = match &target {
+                Target::One(i, step) if step.can_undo() => format!("{caption}, step {}. {}", i + 1, step.description()),
+                Target::All(list) if confirm => format!("Confirm. {}", undo_label(list)),
+                _ => caption.to_string(),
+            };
+            ui::line_btn(&c.t, gpui::SharedString::from(id), 30.)
+                .px(px(12.))
+                .role(gpui::Role::Button)
+                .aria_label(spoken)
+                .child(caption)
+                .on_click(c.cx.listener(move |v, _: &ClickEvent, _, cx| {
+                    let Some(s) = v.setup.as_mut().filter(|s| !s.saving && s.page == Page::SoFar) else { return };
+                    let Some(index) = target.index(&s.undo) else { return };
+                    if confirm && s.undo_ask.as_ref() == Some(&target) {
+                        s.undo_ask = None;
+                        s.undo_notes.clear();
+                        v.remember_setup(cx);
+                        v.undo_next(index, target.clone(), cx);
+                    } else {
+                        s.undo_ask = Some(target.clone());
+                        cx.notify();
+                    }
+                }))
         };
         for (i, step) in s.undo.iter().enumerate().rev() {
             panel = panel.child(
@@ -353,6 +381,9 @@ impl BoardView {
                                 })),
                         )
                     })
+                    .when(!s.again && step.last_install(&s.undo), |d| {
+                        d.child(action("undo-install".into(), "Stop and back up server", Target::One(i, step.clone())))
+                    })
                     .when(step.can_undo(), |d| {
                         d.child(action(format!("undo-step-{i}"), "Undo", Target::One(i, step.clone())))
                     }),
@@ -369,13 +400,15 @@ impl BoardView {
                 return panel.into_any_element();
             }
         }
-        panel.child(action("undo-all".into(), "Undo listed changes", Target::All(s.undo.clone()))).into_any_element()
+        panel.child(action("undo-all".into(), undo_label(&s.undo), Target::All(s.undo.clone()))).into_any_element()
     }
 
     fn undo_next(&mut self, index: usize, target: Target, cx: &mut Context<Self>) {
         let Some(s) = &mut self.setup else { return };
         let Some(change) = s.undo.get(index).cloned() else { return };
-        if !target.confirmed(index, &change) {
+        if !target.confirmed(index, &change)
+            || (matches!(&change, Change::Install(_)) && (s.again || !change.last_install(&s.undo)))
+        {
             s.undo_notes.push("The list changed. Review it before undoing more changes.".into());
             cx.notify();
             return;
@@ -400,7 +433,8 @@ impl BoardView {
                 .background_executor()
                 .spawn(async move {
                     match job {
-                        Change::Server { .. } | Change::Install(_) => false,
+                        Change::Server { .. } => false,
+                        Change::Install(receipt) => receipt.undo(Os::this()),
                         Change::Pair { tag, name, kind, paired } => {
                             if !server_matches(core.server().as_deref(), &base) {
                                 return false;
@@ -471,7 +505,19 @@ impl BoardView {
                     s.undo.remove(index);
                     s.undo_notes.push(format!("Done. {desc}."));
                     match &change {
-                        Change::Server { .. } | Change::Install(_) => return,
+                        Change::Server { .. } => return,
+                        Change::Install(_) => {
+                            s.installed = false;
+                            s.from = Page::Checks;
+                            s.restore = None;
+                            s.choices = None;
+                            s.install = Install::new(&hostsetup::plan(s.os, s.hub()));
+                            s.undo_notes.clear();
+                            s.undo_notes.push(
+                                "Home server stopped. We added .setup-backup to each listed file or folder name."
+                                    .into(),
+                            );
+                        }
                         Change::Pair { tag, .. } => {
                             s.pair_revision += 1;
                             s.phones.retain(|p| setup_tag(&p.id) != *tag);
@@ -533,13 +579,17 @@ fn undo_preview_reverses_both_switch_directions() {
 }
 
 #[test]
-fn undo_leaves_the_server_running_even_with_a_new_install_receipt() {
-    let receipt = serde_json::from_str(r#"[["service","v2-test"]]"#).unwrap();
+fn only_a_separate_final_confirmation_can_stop_a_new_server() {
+    let receipt = serde_json::from_str(r#"[["service","v4-test"]]"#).unwrap();
     let install = Change::Install(receipt);
     let mut steps = vec![install.clone()];
-    assert_eq!(Target::One(0, install).index(&steps), None);
+    let stop = Target::One(0, install);
+    assert_eq!(undo_label(&steps), "Undo changes and keep server running");
+    assert_eq!(undo_label(&[]), "Undo listed changes");
+    assert_eq!(stop.index(&steps), Some(0));
     assert_eq!(Target::All(steps.clone()).index(&steps), None);
     record_switch(&mut steps, "a", "Alerts", true);
+    assert_eq!(stop.index(&steps), None);
     let all = Target::All(steps.clone());
     assert_eq!(all.index(&steps), Some(1));
     assert!(!all.confirmed(0, &steps[0]));

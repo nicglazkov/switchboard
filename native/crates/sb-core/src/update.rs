@@ -1081,6 +1081,7 @@ pub fn restore_if_stranded(kind: Kind, running: &Path) -> Option<PathBuf> {
 /// Informational only. App installs still require a verified Offer.
 #[derive(Clone, Deserialize)]
 pub struct ComputerUpdate {
+    pub needs_code: Option<bool>,
     pub id: String,
     pub target: String,
     pub kind: String,
@@ -1102,6 +1103,10 @@ pub struct PendingList {
 }
 
 impl ComputerUpdate {
+    pub fn helper_guide(&self) -> Option<String> {
+        (self.kind == "helper").then(|| crate::brand::docs("updates/#update-the-helper-on-a-computer"))
+    }
+
     pub fn description(&self) -> String {
         let what = if self.kind == "server" { "Home server" } else { "Helper" };
         let mut text = format!("{what} on {}", self.label);
@@ -1117,7 +1122,10 @@ impl ComputerUpdate {
         } else if self.kind == "server" {
             text.push_str(". See server settings");
         } else {
-            text.push_str(". Update on that computer");
+            text.push_str(". Open Update instructions and follow the steps on that computer");
+            if self.needs_code == Some(true) {
+                text.push_str(". Get a new code from the home computer to update the link too");
+            }
         }
         if !self.restarts.is_empty() {
             text.push_str(&format!(". Restarts {}", self.restarts.join(", ")));
@@ -1130,6 +1138,22 @@ impl ComputerUpdate {
         }
         text
     }
+}
+
+#[test]
+fn helper_update_points_to_instructions_and_explains_when_a_code_is_needed() {
+    let mut item: ComputerUpdate = serde_json::from_str(
+        r#"{"id":"helper:work","target":"2+3","kind":"helper","needs_code":true,
+        "label":"Work","state":"ready","restarts":["link"],"chats":0,"later":false}"#,
+    )
+    .unwrap();
+    assert!(item.helper_guide().unwrap().ends_with("#update-the-helper-on-a-computer"));
+    assert!(item.description().contains("new code"));
+    item.needs_code = Some(false);
+    assert!(!item.description().contains("new code"));
+    assert!(item.description().contains("Open Update instructions"));
+    item.kind = "server".into();
+    assert!(item.helper_guide().is_none());
 }
 
 #[test]

@@ -11,6 +11,7 @@ pub mod machines;
 pub mod nodeapi;
 pub mod nodes;
 pub mod origin;
+pub mod progress;
 pub mod proto;
 pub mod pty;
 pub mod server;

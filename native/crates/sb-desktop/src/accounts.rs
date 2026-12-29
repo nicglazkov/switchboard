@@ -44,8 +44,29 @@ fn table_layout(width: f32, details: bool, spend: bool) -> (bool, bool) {
     (available < table_width(false, spend), stacked)
 }
 
+fn account_hint(default: Option<bool>, loaded: bool) -> Option<(&'static str, &'static str)> {
+    if !loaded {
+        return None;
+    }
+    let more = "Add another account to keep chats, limits and budgets separate.";
+    Some(match default {
+        None => ("No accounts yet.", "Add an account to sign in to an agent."),
+        Some(true) => ("You're using the default account.", more),
+        Some(false) => ("You have one account.", more),
+    })
+}
+
+#[test]
+fn account_hint_requires_a_read_and_distinguishes_the_default() {
+    assert_eq!(account_hint(None, false), None);
+    assert_eq!(account_hint(Some(true), false), None);
+    assert_eq!(account_hint(None, true).unwrap().0, "No accounts yet.");
+    assert_eq!(account_hint(Some(true), true).unwrap().0, "You're using the default account.");
+    assert_eq!(account_hint(Some(false), true).unwrap().0, "You have one account.");
+}
+
 /// An account on an API Switchboard reads no usage from (a custom endpoint): what stands in for its limits.
-pub(crate) const QUIET_LINE: &str = "Its API doesn't report a balance or limits, so there is nothing to show here.";
+pub(crate) const QUIET_LINE: &str = "This provider doesn't report a balance or usage limits.";
 
 /// What Add account offers: the accounts a computer can have several of, and the agents with one sign-in for each
 /// computer (Agent::ACP).
@@ -494,9 +515,13 @@ impl AccountsView {
 /// Why there is no computer to pick for a new account, and whether something is wrong.
 fn none_can(app: &AppState) -> (String, bool) {
     match (&app.accounts_list, &app.accounts_err) {
-        (None, _) if app.accounts_loading => ("Checking which computers can take it".into(), false),
+        (None, _) if app.accounts_loading => ("Checking which computers can use this account".into(), false),
         (None, Some(e)) => (format!("The list of accounts couldn't be read. {}", crate::term::ensure_stop(e)), true),
-        _ => ("No computer can take it right now.".into(), true),
+        _ => (
+            "No computer is ready to use this account. Check that the agent is installed and the computer is online."
+                .into(),
+            true,
+        ),
     }
 }
 
@@ -561,7 +586,7 @@ fn program(agent: Agent) -> Agent {
 
 /// A field to paste an API key into: masked, empty.
 fn key_field(window: &mut Window, cx: &mut Context<AccountsView>) -> Entity<InputState> {
-    let key = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Paste the key"));
+    let key = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Paste the API key"));
     cx.subscribe(&key, |_, _, ev: &InputEvent, cx| {
         if let InputEvent::Change = ev {
             cx.notify();
@@ -605,32 +630,36 @@ impl Render for AccountsView {
         let t = Theme::get(cx);
         let now = AppState::now();
         let app = self.app.read(cx);
+        let scale = ui::text_scale(app.settings.ui_text_scale);
+        window.set_rem_size(px(16. * scale));
         app.accounts_shown.set(now);
         let mut accts = app.accounts_told();
         let mut groups = app.usage_groups();
         // Keep setup's fresh sign-in answers and all original action targets.
-        let split = groups.iter().filter(|g| g.row.id == ac::DEFAULT_ID).count() > 1;
-        for g in &mut groups {
-            if split && g.row.id == ac::DEFAULT_ID {
-                continue;
-            }
-            if g.row.agent == Agent::Claude
-                && let Some(a) = accts.iter().find(|a| a.id == g.row.id)
-            {
-                g.row.state = a.state.clone();
-                g.row.machines = a.machines.clone();
+        let scoped = |a: &Account| a.agent == Agent::Codex || (a.agent == Agent::Claude && !a.api_key);
+        if let Some(default) = accts.iter().find(|a| a.id == ac::DEFAULT_ID) {
+            for g in &mut groups {
+                for account in std::iter::once(&mut g.row).chain(&mut g.members) {
+                    if account.id == ac::DEFAULT_ID {
+                        let states = default
+                            .machines
+                            .iter()
+                            .filter(|m| account.machines.iter().any(|x| x.machine == m.machine))
+                            .map(|m| (m.machine.clone(), m.label.clone(), m.state.clone()))
+                            .collect();
+                        ac::fill_told(std::slice::from_mut(account), states);
+                    }
+                }
             }
         }
-        if split {
-            accts.retain(|a| a.id != ac::DEFAULT_ID);
-            accts.extend(groups.iter().filter(|g| g.row.id == ac::DEFAULT_ID).map(|g| g.row.clone()));
-        }
-        accts.retain(|a| a.agent != Agent::Codex);
-        accts.extend(groups.iter().filter(|g| g.row.agent == Agent::Codex).flat_map(|g| g.members.clone()));
+        accts.retain(|a| !scoped(a));
+        accts.extend(groups.iter().flat_map(|g| &g.members).filter(|a| scoped(a)).cloned());
         let err = app.acct_err.clone().or_else(|| app.accounts_err.clone().filter(|_| app.accounts_list.is_none()));
         let machines: std::collections::BTreeSet<&str> =
             groups.iter().flat_map(|g| g.row.machines.iter().map(|m| m.machine.as_str())).collect();
+        let fresh = app.accounts_list.is_some() && app.accounts_err.is_none();
         let sub = match machines.len() {
+            _ if app.accounts_list.is_none() => pending_count(app.accounts_loading, app.accounts_err.is_some()).into(),
             0 | 1 => ac::count_words(groups.len()),
             n => format!("{} on {n} computers", ac::count_words(groups.len())),
         };
@@ -649,7 +678,7 @@ impl Render for AccountsView {
         let sel =
             self.sel.as_ref().and_then(|id| accts.iter().find(|a| &a.id == id || ac::usage_key(a) == *id)).cloned();
         let w = f32::from(window.viewport_size().width);
-        let (narrow, stacked) = table_layout(w, sel.is_some(), self.spend);
+        let (narrow, stacked) = table_layout(w / scale, sel.is_some(), self.spend);
         let header = div()
             .flex_none()
             .px(px(24.))
@@ -680,6 +709,7 @@ impl Render for AccountsView {
                     .px(px(12.))
                     .text_size(crate::ui::font(13.))
                     .child(ui::icon("relaunch", 13., t.ink2))
+                    .aria_label("Check again")
                     .child("Check again")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.app.update(cx, |s, cx| s.refresh_accounts(cx));
@@ -687,6 +717,7 @@ impl Render for AccountsView {
             )
             .child(
                 ui::line_btn(&t, "acct-many", 32.)
+                    .aria_label(crate::agents_win::TITLE)
                     .px(px(12.))
                     .text_size(crate::ui::font(13.))
                     .child(crate::agents_win::TITLE)
@@ -696,10 +727,16 @@ impl Render for AccountsView {
             .child(
                 ui::primary_btn(&t, "acct-add", 32.)
                     .child(ui::icon("plus", 13., t.on_accent))
+                    .aria_label("Add account")
                     .child("Add account")
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.start_add(window, cx))),
             );
-        let mut table = div().flex().flex_col().px(px(if narrow { 16. } else { 24. })).pb(px(24.));
+        let mut table = div()
+            .min_w(ui::font(table_width(narrow, self.spend)))
+            .flex()
+            .flex_col()
+            .px(px(if narrow { 16. } else { 24. }))
+            .pb(px(24.));
         if let Some(e) = err {
             table = table.child(
                 div()
@@ -750,8 +787,10 @@ impl Render for AccountsView {
         for agent in Agent::ACP {
             table = table.children(self.acp_group(&t, agent, narrow, &groups, cx));
         }
-        if groups.len() <= 1 {
-            table = table.child(self.empty_card(&t, cx));
+        if groups.len() <= 1
+            && let Some((title, note)) = account_hint(groups.first().map(|g| g.row.default), fresh)
+        {
+            table = table.child(self.empty_card(&t, title, note, cx));
         }
         let main =
             div().flex_1().min_w_0().min_h_0().when(!stacked, |d| d.h_full()).flex().flex_col().child(header).child(
@@ -760,7 +799,13 @@ impl Render for AccountsView {
                     .min_h_0()
                     .relative()
                     .child(
-                        div().id("acct-scroll").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(table),
+                        div()
+                            .id("acct-scroll")
+                            .size_full()
+                            .overflow_x_scroll()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .child(table),
                     )
                     .child(ui::scrollbar(&self.scroll)),
             );
@@ -779,7 +824,7 @@ impl Render for AccountsView {
                 &t,
                 a,
                 groups.iter().filter(|g| g.row.agent == a.agent).count() > 1,
-                split && a.id == ac::DEFAULT_ID,
+                accts.iter().filter(|x| x.id == a.id).count() > 1,
                 now,
                 stacked,
                 cx,
@@ -789,7 +834,7 @@ impl Render for AccountsView {
             body = body.child(self.add_sheet(&t, window, cx));
         } else if let Some((key, del)) = self.remove.clone() {
             if let Some(a) = remove_target(&accts, &key) {
-                body = body.child(self.remove_sheet(&t, a, del, cx));
+                body = body.child(self.remove_sheet(&t, a, del, window, cx));
             } else {
                 self.remove = None;
             }
@@ -851,7 +896,7 @@ impl AccountsView {
             .text_color(t.dim)
             .child(div().flex_1().min_w(px(if narrow { 156. } else { 180. })).pl(px(41.)).child("Profile"));
         for (name, w) in cols(narrow, self.spend) {
-            row = row.child(div().flex_none().w(px(w)).child(name));
+            row = row.child(div().flex_none().w(ui::font(w)).child(name));
         }
         row.into_any_element()
     }
@@ -893,7 +938,7 @@ impl AccountsView {
                 let right = if !agy_wins.is_empty() {
                     let mut col = div().flex_1().min_w_0().flex().flex_col().gap(px(6.));
                     let mut last_group: Option<&str> = None;
-                    for (k, win) in agy_wins.iter().enumerate().filter(|(_, w)| !w.absent && w.pct.is_some()) {
+                    for (k, win) in agy_wins.iter().enumerate().filter(|(_, w)| !w.absent) {
                         if let Some(g) = win.group.as_deref()
                             && last_group != Some(g)
                         {
@@ -906,6 +951,12 @@ impl AccountsView {
                                     .child(g.to_string()),
                             );
                         }
+                        if let Some(note) = &win.sub {
+                            col = col.child(ui::wrap(format!("{}: {note}", win.label())).text_color(t.dim));
+                        }
+                        if win.pct.is_none() {
+                            continue;
+                        }
                         col = col.child(
                             div()
                                 .id(SharedString::from(format!("acct-agy-label-{name}-{k}")))
@@ -916,7 +967,7 @@ impl AccountsView {
                                 .gap(px(8.))
                                 .child(
                                     div()
-                                        .w(px(36.))
+                                        .w(ui::font(36.))
                                         .text_size(crate::ui::font(11.5))
                                         .text_color(t.dim)
                                         .child(win.label()),
@@ -929,7 +980,7 @@ impl AccountsView {
                                     win,
                                     5.,
                                 )))
-                                .child(div().w(px(36.)).flex().justify_end().child(au::value(
+                                .child(div().w(ui::font(36.)).flex().justify_end().child(au::value(
                                     t,
                                     win.value(),
                                     win.tone(),
@@ -948,13 +999,9 @@ impl AccountsView {
                     if let Some(age) = agy_age {
                         col = col.child(div().text_size(crate::ui::font(11.5)).text_color(t.dim).child(age));
                     }
-                    if let Some(err) = agy_err {
-                        col = col.child(
-                            div()
-                                .text_size(crate::ui::font(11.5))
-                                .text_color(t.cold)
-                                .child(format!("Couldn't refresh: {err}")),
-                        );
+                    if agy_err.is_some() {
+                        col = col
+                            .child(div().text_size(crate::ui::font(11.5)).text_color(t.cold).child("Couldn't check."));
                     }
                     col.into_any_element()
                 } else {
@@ -997,16 +1044,23 @@ impl AccountsView {
                                         .map(|v| ui::line(v).text_size(crate::ui::font(12.)).text_color(t.dim)),
                                 ),
                         )
-                        .child(div().flex_none().w(px(span)).flex().items_center().gap(px(12.)).child(right).children(
-                            press.map(|label| {
-                                ui::line_btn(t, SharedString::from(format!("acct-{}-{name}", agent.key())), 28.)
-                                    .aria_label(format!("{label} on {}", m.label))
-                                    .child(format!("{label} on {}", m.label))
-                                    .on_click(move |_: &ClickEvent, _, cx| {
-                                        crate::agents_win::open(Some(agent), Some(name.clone()), cx)
-                                    })
-                            }),
-                        ))
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(ui::font(span))
+                                .flex()
+                                .items_center()
+                                .gap(px(12.))
+                                .child(right)
+                                .children(press.map(|label| {
+                                    ui::line_btn(t, SharedString::from(format!("acct-{}-{name}", agent.key())), 28.)
+                                        .aria_label(format!("{label} on {}", m.label))
+                                        .child(format!("{label} on {}", m.label))
+                                        .on_click(move |_: &ClickEvent, _, cx| {
+                                            crate::agents_win::open(Some(agent), Some(name.clone()), cx)
+                                        })
+                                })),
+                        )
                         .into_any_element(),
                 )
             })
@@ -1107,7 +1161,10 @@ impl AccountsView {
                             .when(a.default_tag(), |d| d.child(ui::tag(t, "Default"))),
                     )
                     .child(ui::line(a.plan_long()).text_size(crate::ui::font(12.)).text_color(t.dim))
-                    .when(a.agent == Agent::Codex, |d| {
+                    .children(
+                        a.usage_age(now).map(|age| ui::line(age).text_size(crate::ui::font(12.)).text_color(t.dim)),
+                    )
+                    .when(a.agent == Agent::Codex || multiple || a.machines.len() > 1, |d| {
                         d.child(
                             ui::wrap(a.machines.iter().map(|m| m.label.as_str()).collect::<Vec<_>>().join(", "))
                                 .text_size(crate::ui::font(12.))
@@ -1138,7 +1195,7 @@ impl AccountsView {
             }))
             .child(div().absolute().left_0().top(px(8.)).bottom(px(8.)).w(px(3.)).rounded_r(px(2.)).bg(edge))
             .child(profile)
-            .child(div().flex_none().w(px(132.)).flex().child(au::state_pill(t, a, now)));
+            .child(div().flex_none().w(ui::font(132.)).flex().child(au::state_pill(t, a, now)));
         let span: f32 = cols(narrow, self.spend).iter().skip(1).map(|c| c.1).sum::<f32>()
             + 12. * (cols(narrow, self.spend).len() - 2) as f32;
         // An account that can't show limits: one line and its one action across the cells.
@@ -1154,7 +1211,7 @@ impl AccountsView {
                 .child(
                     div()
                         .flex_none()
-                        .w(px(span))
+                        .w(ui::font(span))
                         .flex()
                         .items_center()
                         .gap(px(12.))
@@ -1183,7 +1240,7 @@ impl AccountsView {
                 .child(
                     div()
                         .flex_none()
-                        .w(px(span))
+                        .w(ui::font(span))
                         .text_size(crate::ui::font(12.5))
                         .text_color(if a.usage_error.is_some() { t.bad } else { t.dim })
                         .child(a.unread_line()),
@@ -1192,7 +1249,7 @@ impl AccountsView {
         }
         let main = a.main().filter(|w| !w.absent);
         let cw = cols(narrow, self.spend);
-        row = row.child(div().flex_none().w(px(cw[1].1)).children(if a.metered {
+        row = row.child(div().flex_none().w(ui::font(cw[1].1)).children(if a.metered {
             // An account that pays by credit: its balance in place of a meter, and what is left of its plan
             Some(
                 div()
@@ -1217,7 +1274,7 @@ impl AccountsView {
             main.map(|w| cell_meter(t, format!("tbl-{i}-main"), epoch, delay, w, w.long_label(), now))
         }));
         let five = a.five();
-        row = row.child(div().flex_none().w(px(cw[2].1)).child(match five {
+        row = row.child(div().flex_none().w(ui::font(cw[2].1)).child(match five {
             Some(w) if !w.absent => cell_meter(t, format!("tbl-{i}-five"), epoch, delay, w, "", now),
             _ => div().into_any_element(),
         }));
@@ -1226,13 +1283,13 @@ impl AccountsView {
             row = row.child(
                 div()
                     .flex_none()
-                    .w(px(118.))
+                    .w(ui::font(118.))
                     .text_size(crate::ui::font(12.5))
                     .text_color(if a.limit(now).is_some() { t.bad } else { t.ink2 })
                     .child(reset),
             );
         }
-        row = row.child(div().flex_none().w(px(84.)).child(match a.activity() {
+        row = row.child(div().flex_none().w(ui::font(84.)).child(match a.activity() {
             Some((words, run)) => au::run_text(t, words, run).into_any_element(),
             None => div().text_size(crate::ui::font(12.5)).text_color(t.faint).child("Idle").into_any_element(),
         }));
@@ -1240,7 +1297,7 @@ impl AccountsView {
             row = row.child(
                 div()
                     .flex_none()
-                    .w(px(92.))
+                    .w(ui::font(92.))
                     .font_family(NUM)
                     .text_size(crate::ui::font(12.5))
                     .text_color(t.ink2)
@@ -1278,7 +1335,7 @@ impl AccountsView {
         self.app.read(cx).snap.machine(machine).is_some_and(|m| !m.is_offline())
     }
 
-    fn empty_card(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
+    fn empty_card(&self, t: &Theme, title: &'static str, note: &'static str, cx: &Context<Self>) -> AnyElement {
         let marks = div()
             .flex()
             .items_center()
@@ -1299,23 +1356,16 @@ impl AccountsView {
             .gap(px(10.))
             .child(marks)
             .child(
-                div()
-                    .text_size(crate::ui::font(15.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.ink)
-                    .child("Only the default account so far."),
+                div().text_size(crate::ui::font(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.ink).child(title),
             )
-            .child(
-                ui::wrap("Add a second account, like Work, to keep its chats, limits and budget apart.")
-                    .text_size(crate::ui::font(13.))
-                    .text_color(t.dim),
-            )
+            .child(ui::wrap(note).text_size(crate::ui::font(13.)).text_color(t.dim))
             .child(
                 ui::line_btn(t, "acct-add-empty", 32.)
                     .mt(px(4.))
                     .px(px(14.))
                     .text_size(crate::ui::font(13.))
                     .child(ui::icon("plus", 13., t.ink2))
+                    .aria_label("Add account")
                     .child("Add account")
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.start_add(window, cx))),
             )
@@ -1338,7 +1388,7 @@ fn cell_meter(t: &Theme, id: String, epoch: u64, delay: u64, w: &ac::Win, label:
                 .items_center()
                 .gap(px(8.))
                 .child(div().flex_1().child(au::win_meter(t, id, epoch, delay, w, 6.)))
-                .child(div().w(px(38.)).flex().justify_end().child(au::value(t, w.value(), w.tone(), 12.5))),
+                .child(div().w(ui::font(38.)).flex().justify_end().child(au::value(t, w.value(), w.tone(), 12.5))),
         )
         .when(!label.is_empty(), |d| d.child(div().text_size(crate::ui::font(11.5)).text_color(t.dim).child(label)))
         .children(w.sub.clone().map(|s| div().text_size(crate::ui::font(11.5)).text_color(t.dim).child(s)))
@@ -1484,7 +1534,7 @@ impl AccountsView {
                 .child(section(t, "Limits").child(ui::wrap(line).text_size(crate::ui::font(12.5)).text_color(t.dim)));
         }
         // Use by day
-        let usage = if a.default { app.usage.as_ref() } else { app.acct_usage.get(&a.id) };
+        let usage = if a.id == ac::DEFAULT_ID { app.usage.as_ref() } else { app.acct_usage.get(&a.id) };
         let source = usage.and_then(|u| u.account.as_ref()).and_then(|x| x.machine.as_deref());
         let (history, extra) = usage_scope(a, split_default, source);
         if let Some(u) = usage.filter(|_| history) {
@@ -1496,8 +1546,8 @@ impl AccountsView {
             }
         }
         // This week: budget
-        let budget = if a.default { app.snap.budget.clone() } else { app.acct_budget.get(&a.id).cloned() };
-        let mut week = section(t, if split_default { "Shared default budget" } else { "This week" });
+        let budget = if a.id == ac::DEFAULT_ID { app.snap.budget.clone() } else { app.acct_budget.get(&a.id).cloned() };
+        let mut week = section(t, if split_default { "Shared budget" } else { "This week" });
         let mut stats = div().flex().gap(px(12.));
         if let Some(c) = a.week_cost {
             stats = stats.child(stat(t, "Spend", format!("${c:.2}")));
@@ -1507,7 +1557,7 @@ impl AccountsView {
             // It pays by credit: the server's one line on it, and no budget numbers or settings.
             let line =
                 budget.as_ref().and_then(|b| b.status().summary).filter(|x| !x.trim().is_empty()).unwrap_or_else(
-                    || "This account pays by credit on its API, so it has no plan limits to budget.".into(),
+                    || "This account uses API credit. It has no subscription limits to budget against.".into(),
                 );
             if a.week_cost.is_some() {
                 week = week.child(stats);
@@ -1646,7 +1696,7 @@ impl AccountsView {
             .id("acct-ins")
             .flex_none()
             .when(stacked, |d| d.w_full().h(relative(0.5)).border_t_1())
-            .when(!stacked, |d| d.w(px(INSPECTOR_W)).h_full().border_l_1())
+            .when(!stacked, |d| d.w(ui::font(INSPECTOR_W)).h_full().border_l_1())
             .flex()
             .flex_col()
             .bg(t.panel)
@@ -1973,6 +2023,8 @@ impl AccountsView {
                         .child(au::mark(t, agent, Color::Named(if on { 0 } else { 5 }), 26.))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
@@ -1984,10 +2036,10 @@ impl AccountsView {
                                         .child(agent.name()),
                                 )
                                 .child(div().text_size(crate::ui::font(11.5)).text_color(t.dim).child(match agent {
-                                    Agent::Claude => "Its own sign-in",
+                                    Agent::Claude => "Sign in with your Claude account",
                                     Agent::Codex if codex_here => "ChatGPT or an API key",
                                     Agent::Codex => "See what each computer needs",
-                                    Agent::Silk => "Claude Code with an API key",
+                                    Agent::Silk => "Use Claude Code with a Silk Compute API key",
                                     a if app.acp_chats(a) == Some(false) => "Turned off in Settings",
                                     Agent::OpenCode => "Works without a sign-in",
                                     _ => "One sign-in per computer",
@@ -2007,6 +2059,7 @@ impl AccountsView {
                 body = body.child(grid);
                 foot = foot.child(ui::spacer()).child(cancel_btn(t, cx)).child(
                     ui::primary_btn(t, "add-next", 30.)
+                        .aria_label("Next")
                         .child("Next")
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.next(window, cx))),
                 );
@@ -2040,7 +2093,7 @@ impl AccountsView {
                             div()
                                 .text_size(crate::ui::font(12.))
                                 .text_color(t.bad)
-                                .child("There is already an account with that name on this computer."),
+                                .child("This computer already has an account with that name. Choose another name."),
                         )
                     })
                     .child(field_lbl(t, "Color"));
@@ -2122,9 +2175,9 @@ impl AccountsView {
                         );
                     }
                     let hint = match f.how {
-                        How::Plan => "Codex's own sign-in opens in a terminal tab and finishes in your browser.",
-                        How::Device => "Codex shows a code to enter on another device. Good for a computer far away.",
-                        How::Key => "The key goes into that computer's keychain and nowhere else.",
+                        How::Plan => "Sign in to Codex in a terminal tab. Finish in your browser.",
+                        How::Device => "Codex shows a code. Enter it in a browser on another device to sign in.",
+                        How::Key => "Switchboard saves the API key in the selected computer's keychain.",
                     };
                     body = body.child(field_lbl(t, "Sign in with")).child(seg).child(
                         ui::wrap(hint).text_size(crate::ui::font(12.)).line_height(relative(1.4)).text_color(t.faint),
@@ -2258,9 +2311,10 @@ impl AccountsView {
                 let can = typed && !busy;
                 foot = foot.child(ui::spacer()).child(cancel_btn(t, cx)).child(
                     ui::primary_btn(t, "key-save", 30.)
+                        .aria_label("Save API key")
                         .when(!can, |d| d.opacity(0.5).cursor_default())
                         .when(busy, |d| d.child(ui::spinner("key-spin", 12., t.on_accent)))
-                        .child("Save key")
+                        .child("Save API key")
                         .when(can, |d| d.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_key(cx)))),
                 );
             }
@@ -2297,12 +2351,14 @@ impl AccountsView {
                                 .text_color(t.dim),
                             );
                         foot = foot.child(ui::spacer()).child(
-                            ui::line_btn(t, "signin-later", 30.).px(px(12.)).child("Finish later").on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                            ui::line_btn(t, "signin-later", 30.)
+                                .px(px(12.))
+                                .aria_label("Finish later")
+                                .child("Finish later")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.add = None;
                                     cx.notify();
-                                }),
-                            ),
+                                })),
                         );
                     }
                     SignInState::Done => {
@@ -2322,12 +2378,12 @@ impl AccountsView {
                                 ),
                         );
                         foot = foot.child(ui::spacer()).child(
-                            ui::primary_btn(t, "signin-done", 30.).child("Close").on_click(cx.listener(
-                                |this, _: &ClickEvent, _, cx| {
+                            ui::primary_btn(t, "signin-done", 30.).aria_label("Close").child("Close").on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.add = None;
                                     cx.notify();
-                                },
-                            )),
+                                }),
+                            ),
                         );
                     }
                     SignInState::Failed(why) => {
@@ -2349,14 +2405,16 @@ impl AccountsView {
                             )
                             .child(
                                 ui::wrap(format!(
-                                    "{name} was added. Sign in to it from here or from its row any time."
+                                    "{name} was added, but sign-in didn't finish. Try again here or in Accounts."
                                 ))
                                 .text_size(crate::ui::font(12.5))
                                 .text_color(t.dim),
                             );
                         foot = foot.child(ui::spacer()).child(cancel_btn(t, cx)).child(
-                            ui::primary_btn(t, "signin-again", 30.).child("Retry sign-in").on_click(cx.listener(
-                                |this, _: &ClickEvent, _, cx| {
+                            ui::primary_btn(t, "signin-again", 30.)
+                                .aria_label("Retry sign-in")
+                                .child("Retry sign-in")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     let of = this.add.as_ref().and_then(|f| f.signing.as_ref());
                                     let si = of.and_then(|(m, a)| this.app.read(cx).sign_in_of(m, a)).cloned();
                                     let Some(si) = si else { return };
@@ -2368,8 +2426,7 @@ impl AccountsView {
                                         .find(|a| a.id == si.account)
                                         .unwrap_or_else(|| Account { name: si.name.clone(), ..blank(&si.account) });
                                     this.app.update(cx, |s, cx| s.start_sign_in(si.machine.clone(), &a, si.method, cx));
-                                },
-                            )),
+                                })),
                         );
                     }
                 }
@@ -2393,7 +2450,7 @@ impl AccountsView {
         a.machines.iter().map(|m| (m.machine.clone(), asked && !own_codex_on(app, a, &m.machine))).collect()
     }
 
-    fn remove_sheet(&self, t: &Theme, a: &Account, delete: bool, cx: &Context<Self>) -> AnyElement {
+    fn remove_sheet(&self, t: &Theme, a: &Account, delete: bool, window: &Window, cx: &Context<Self>) -> AnyElement {
         let busy = self.app.read(cx).acct_busy > 0;
         let err = self.app.read(cx).acct_err.clone();
         let acct = a.clone();
@@ -2410,7 +2467,7 @@ impl AccountsView {
         let machines = self.removes(a, delete, cx);
         let check = ui::focusable(div().id("rm-delete"), t)
             .role(gpui::Role::CheckBox)
-            .aria_label("Also delete the account folder")
+            .aria_label("Also delete the account folder and its chats")
             .aria_toggled(if delete { gpui::Toggled::True } else { gpui::Toggled::False })
             .flex()
             .items_center()
@@ -2429,7 +2486,7 @@ impl AccountsView {
                     .when(!delete, |d| d.shadow(vec![Theme::ring(t.line2)]))
                     .when(delete, |d| d.child(ui::icon("check", 11., gpui::white()))),
             )
-            .child("Also delete the account folder")
+            .child("Also delete the account folder and its chats")
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 if let Some(r) = this.remove.as_mut() {
                     r.1 = !r.1;
@@ -2439,10 +2496,14 @@ impl AccountsView {
         let bad = t.bad;
         let card = div()
             .id("rm-card")
+            .max_h(px((f32::from(window.viewport_size().height) - 144.).max(200.)))
             .flex()
             .flex_col()
             .child(
                 div()
+                    .id("rm-description")
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .px(px(22.))
                     .pt(px(20.))
                     .pb(px(16.))
@@ -2472,6 +2533,8 @@ impl AccountsView {
             )
             .child(
                 div()
+                    .flex_none()
+                    .flex_wrap()
                     .px(px(22.))
                     .py(px(14.))
                     .border_t_1()
@@ -2482,7 +2545,7 @@ impl AccountsView {
                     .child(ui::spacer())
                     .child(cancel_btn(t, cx))
                     .child(
-                        ui::primary_btn(t, "rm-go", 30.)
+                        ui::primary_btn(t, "rm-go", 30.).aria_label("Remove account")
                             .bg(bad)
                             .hover(move |s| s.bg(bad.alpha(0.9)))
                             .text_color(gpui::white())
@@ -2538,6 +2601,7 @@ fn field_lbl(t: &Theme, text: &'static str) -> gpui::Div {
 fn cancel_btn(t: &Theme, cx: &Context<AccountsView>) -> gpui::Stateful<gpui::Div> {
     ui::line_btn(t, "acct-cancel", 30.)
         .px(px(12.))
+        .aria_label("Cancel")
         .child("Cancel")
         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx)))
 }
@@ -2685,7 +2749,7 @@ mod tests {
             .unwrap()
         };
         app.update(cx, |s, _| (s.accounts_list, s.accounts_loading) = (None, true));
-        assert_eq!(next(cx), (true, ("Checking which computers can take it".into(), false)));
+        assert_eq!(next(cx), (true, ("Checking which computers can use this account".into(), false)));
         app.update(cx, |s, _| (s.accounts_err, s.accounts_loading) = (Some("No answer".into()), false));
         assert_eq!(next(cx), (true, ("The list of accounts couldn't be read. No answer.".into(), true)));
     }
@@ -2828,4 +2892,21 @@ fn turning_chats_off_keeps_the_real_sign_in_state() {
     assert_eq!(account_status("Signed in".into(), None, true), ("Signed in. Chats are off in Settings.".into(), None));
     assert_eq!(account_status("Signed out".into(), Some("Sign in"), true).1, None);
     assert_eq!(account_status("Signed out".into(), Some("Sign in"), false).1, Some("Sign in"));
+}
+
+pub(crate) fn pending_count(loading: bool, failed: bool) -> &'static str {
+    if loading {
+        "Loading accounts…"
+    } else if failed {
+        "Couldn't load accounts"
+    } else {
+        "Accounts unavailable"
+    }
+}
+
+#[test]
+fn unknown_account_count_never_says_zero() {
+    assert_eq!(pending_count(false, false), "Accounts unavailable");
+    assert_eq!(pending_count(false, true), "Couldn't load accounts");
+    assert_eq!(pending_count(true, true), "Loading accounts…");
 }

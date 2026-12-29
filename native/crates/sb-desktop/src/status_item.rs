@@ -409,7 +409,7 @@ pub(crate) fn waiting(a: &crate::AppState, now: f64) -> impl Iterator<Item = &st
         .machines
         .iter()
         .flat_map(|m| &m.sessions)
-        .filter(move |s| a.live && !s.stale && !a.is_hidden(&s.key) && s.needs_you(now) && (subs || s.parent.is_none()))
+        .filter(move |s| a.live && !a.is_hidden(&s.key) && s.needs_you(now) && (subs || s.parent.is_none()))
         .map(|s| s.key.as_str())
 }
 
@@ -450,6 +450,7 @@ fn links_wait_for_the_board_and_open_in_order() {
     tx.send("b:2".into()).unwrap();
     assert_eq!(next_link(&rx, false), None);
     assert_eq!(next_link(&rx, true).as_deref(), Some("a:1"));
+    assert_eq!(next_link(&rx, false), None);
     assert_eq!(next_link(&rx, true).as_deref(), Some("b:2"));
     assert_eq!(next_link(&rx, true), None);
 }

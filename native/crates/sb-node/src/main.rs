@@ -826,14 +826,99 @@ fn install() -> i32 {
     }
 }
 
+fn reviewed_service(file: &Path, expected: &str) -> bool {
+    match file.symlink_metadata() {
+        Ok(meta) => meta.is_file() && std::fs::read_to_string(file).is_ok_and(|text| text == expected),
+        Err(_) => false,
+    }
+}
+
+fn finish_reviewed(
+    steps: &mut [uninstall::Step],
+    service: &Path,
+    expected: &str,
+    program: &Path,
+    lock: &Path,
+    sh_run: uninstall::Sh<'_>,
+) -> Result<(), &'static str> {
+    // The desktop runs from a separate copy. Keep both files it needs for another review until the end.
+    use uninstall::Step;
+    steps.sort_by_key(|step| match step {
+        Step::Remove { path, .. } if path == service => 2,
+        Step::Remove { path, .. } if path == program => 3,
+        Step::Remove { .. } => 1,
+        Step::Run { args, .. } if args.iter().any(|a| a == "daemon-reload") => 4,
+        _ => 0,
+    });
+    let mut held = None;
+    for step in steps.iter() {
+        if let Step::Remove { path, .. } = step {
+            if path != program && !reviewed_service(service, expected) {
+                return Err("The login service changed. Review removal again.");
+            }
+            if held.is_none() && path != program {
+                let busy = "Could not confirm that the link stopped. Review removal again.";
+                if lock.try_exists().map_err(|_| busy)? {
+                    held = Some(link::Held::take(lock).ok_or(busy)?);
+                }
+            }
+        }
+        if let Step::Run { cmd, args, .. } = step {
+            let required = args.iter().any(|a| a == "stop" || a == "bootout" || a == "disable");
+            if required {
+                if sh_run(cmd, args).is_err() {
+                    let absent = *cmd == "launchctl"
+                        && args.last().is_some_and(|target| {
+                            std::process::Command::new("launchctl")
+                                .args(["print", target])
+                                .output()
+                                .is_ok_and(|o| o.status.code() == Some(113))
+                        });
+                    if !absent {
+                        return Err("Could not stop the login service. Review removal again.");
+                    }
+                }
+                continue;
+            }
+        }
+        if uninstall::carry_out_saying(std::slice::from_ref(step), sh_run, Duration::ZERO, &mut |_| {}) {
+            if matches!(step, Step::Remove { path, .. } if path == program) {
+                use std::io::Write;
+                if let Ok(mut file) = std::fs::File::create_new(service) {
+                    let _ = file.write_all(expected.as_bytes());
+                }
+            }
+            return Err("Could not finish removing the link. Review removal again.");
+        }
+    }
+    Ok(())
+}
+
 /// `uninstall`: stop the node, take it out of what starts it at login, and remove the program, node.json (with the
 /// token) and node.lock. Says each thing it removed. This computer's key and its list of paired devices stay,
 /// so installing again needs no pairing again, unless `--purge` is given. See uninstall.rs.
 fn uninstall(args: &[String]) -> i32 {
     use uninstall::{Os, Places};
+    let mut reviewed = None;
     let purge = match args {
         [] => false,
         [a] if a == "--purge" => true,
+        [a] if !cfg!(windows) && matches!(a.as_str(), "--check-reviewed" | "--reviewed") => {
+            let service = if cfg!(target_os = "macos") {
+                home().join(format!("Library/LaunchAgents/{LABEL}.plist"))
+            } else {
+                home().join(".config/systemd/user/switchboard-node.service")
+            };
+            let expected = service_text(&install_path().display().to_string(), &home().display().to_string());
+            if !reviewed_service(&service, &expected) {
+                return fail("The login service changed. Its files stay here.", 1);
+            }
+            if a == "--check-reviewed" {
+                return 0;
+            }
+            reviewed = Some((service, expected));
+            false
+        }
         _ => return usage(),
     };
     let (config, program) = (config_path(), install_path());
@@ -880,7 +965,14 @@ fn uninstall(args: &[String]) -> i32 {
     // Each line is printed as its step is done, and the reminder with the first of them: on a Mac and on Linux
     // the last step stops the node, which may be what this is running under.
     let mut any = false;
-    let failed = uninstall::carry_out_saying(&uninstall::plan(&places), &sh_run, patience, &mut |line| {
+    let mut steps = uninstall::plan(&places);
+    if let Some((service, expected)) = reviewed {
+        return match finish_reviewed(&mut steps, &service, &expected, &places.program, &places.lock, &sh_run) {
+            Ok(()) => 0,
+            Err(note) => fail(note, 1),
+        };
+    }
+    let failed = uninstall::carry_out_saying(&steps, &sh_run, patience, &mut |line| {
         if !any && let Some(m) = &machine {
             say!("Switchboard still lists this computer, as {m}, until you remove it in Settings, Computers.");
         }
@@ -988,7 +1080,7 @@ fn taken_for_good(times: u32, hub: &str) -> String {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LinkWait {
-    Backoff,
+    Backoff(Duration),
     Locked,
     Parked,
 }
@@ -1199,7 +1291,7 @@ async fn run_link(
                         } else if p.until.is_none() {
                             LinkWait::Parked
                         } else {
-                            LinkWait::Backoff
+                            LinkWait::Backoff(p.wait)
                         });
                     }
                 }
@@ -1461,6 +1553,49 @@ mod tests {
         std::fs::write(&path, json("192.0.2.10:8132")).unwrap();
         assert_eq!(load_from(&path).unwrap().hub, "192.0.2.10:8132");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reviewed_failure_keeps_the_program_and_service_for_retry() {
+        use uninstall::Step;
+        let dir = std::env::temp_dir().join(format!("sb-retry-review-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let service = dir.join("service");
+        let program = dir.join("program");
+        let config = dir.join("config");
+        std::fs::write(&service, "original").unwrap();
+        std::fs::write(&program, "program").unwrap();
+        std::fs::create_dir(&config).unwrap();
+        let mut steps =
+            [service.clone(), program.clone(), config.clone()].map(|path| Step::Remove { what: "file", path });
+        let never = |_: &str, _: &[String]| -> Result<String, String> { panic!() };
+        let lock = dir.join("node.lock");
+        assert!(finish_reviewed(&mut steps, &service, "original", &program, &lock, &never).is_err());
+        assert!(program.exists() && service.exists());
+        std::fs::remove_dir(&config).unwrap();
+        std::fs::write(&config, "settings").unwrap();
+        let active = link::Held::take(&lock).unwrap();
+        assert!(finish_reviewed(&mut steps, &service, "original", &program, &lock, &never).is_err());
+        assert!(config.exists());
+        drop(active);
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::write(&service, "edited").unwrap();
+        assert!(finish_reviewed(&mut steps, &service, "original", &program, &lock, &never).is_err());
+        assert!(config.exists());
+        std::fs::write(&service, "original").unwrap();
+        finish_reviewed(&mut steps, &service, "original", &program, &lock, &never).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn edited_service_is_kept() {
+        let file = std::env::temp_dir().join(format!("sb-service-review-{}", std::process::id()));
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&file).unwrap();
+        std::fs::write(&file, "original").unwrap();
+        assert!(reviewed_service(&file, "original"));
+        assert!(!reviewed_service(&file, "another service"));
+        std::fs::remove_file(&file).unwrap();
+        assert!(!reviewed_service(&file, "original"));
     }
 
     #[test]
@@ -1853,7 +1988,7 @@ mod tests {
     }
 
     /// A hub where another node with this token already took over: it closes every link as replaced.
-    async fn replacing_hub(first_delay: Duration) -> (String, Arc<AtomicUsize>) {
+    async fn replacing_hub(mut first_gate: Option<tokio::sync::oneshot::Receiver<()>>) -> (String, Arc<AtomicUsize>) {
         use futures_util::StreamExt;
         use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
         let hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1862,11 +1997,14 @@ mod tests {
         let n = tries.clone();
         tokio::spawn(async move {
             while let Ok((s, _)) = hub.accept().await {
-                let first = n.fetch_add(1, SeqCst) == 0;
+                let gate = first_gate.take();
+                n.fetch_add(1, SeqCst);
                 tokio::spawn(async move {
                     let Ok(mut ws) = tokio_tungstenite::accept_async(s).await else { return };
-                    if first && !first_delay.is_zero() {
-                        tokio::time::sleep(first_delay).await;
+                    if let Some(gate) = gate
+                        && !matches!(tokio::time::timeout(Duration::from_secs(15), gate).await, Ok(Ok(())))
+                    {
+                        return;
                     }
                     let code = CloseCode::from(sb_hub::link_proto::CLOSE_REPLACED);
                     let _ = ws.close(Some(CloseFrame { code, reason: "".into() })).await;
@@ -1897,7 +2035,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_replaced_node_does_not_take_the_link_back_at_once() {
-        let (addr, tries) = replacing_hub(Duration::ZERO).await;
+        let (addr, tries) = replacing_hub(None).await;
         let d = scratch("replaced");
         let path = d.join("node.json");
         let c = NodeConfig {
@@ -1915,8 +2053,7 @@ mod tests {
             async move { run(&path, Duration::from_millis(10), SLOW, None).await }
         }));
         assert!(wait_for_tries(&tries, 1, Duration::from_secs(10)).await >= 1, "it links once");
-        wait_for_state(&mut rx, LinkWait::Backoff).await;
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        wait_for_state(&mut rx, LinkWait::Backoff(SLOW.first)).await;
         assert_eq!(tries.load(SeqCst), 1, "it links once and then leaves the link to the other node");
         assert!(!node.is_finished());
         node.abort();
@@ -1926,7 +2063,8 @@ mod tests {
     #[tokio::test]
     async fn a_replaced_node_takes_the_link_back_only_when_no_node_here_has_it() {
         // The old 400 ms assertion could pass before the first replacement arrived.
-        let (addr, tries) = replacing_hub(Duration::from_millis(600)).await;
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let (addr, tries) = replacing_hub(Some(gate)).await;
         let d = scratch("replaced-again");
         let path = d.join("node.json");
         let c = NodeConfig {
@@ -1948,6 +2086,8 @@ mod tests {
             async move { run(&path, Duration::from_millis(10), QUICK, None).await }
         }));
         assert!(wait_for_tries(&tries, 1, Duration::from_secs(10)).await >= 1, "initial connect");
+        assert_eq!(*rx.borrow(), None, "a TCP accept alone says nothing about replacement");
+        release.send(()).unwrap();
         wait_for_state(&mut rx, LinkWait::Locked).await;
         assert_eq!(tries.load(SeqCst), 1, "the two would take the link from each other in turns");
         // that node is gone (it was run by hand, and stopped): this one is the machine's node again
@@ -1963,7 +2103,7 @@ mod tests {
     #[tokio::test]
     async fn a_node_replaced_three_times_in_a_row_stops_taking_the_link_back() {
         // another computer has this token: nothing on this one holds node.lock, and the hub keeps saying replaced
-        let (addr, tries) = replacing_hub(Duration::ZERO).await;
+        let (addr, tries) = replacing_hub(None).await;
         let d = scratch("replaced-elsewhere");
         let path = d.join("node.json");
         let c = NodeConfig {
@@ -1996,7 +2136,7 @@ mod tests {
     #[tokio::test]
     async fn a_link_kept_for_a_long_stretch_starts_the_count_of_replacements_again() {
         // (here every link counts as kept long enough, so no run of three ever builds up)
-        let (addr, tries) = replacing_hub(Duration::ZERO).await;
+        let (addr, tries) = replacing_hub(None).await;
         let d = scratch("replaced-steady");
         let path = d.join("node.json");
         let c = NodeConfig {

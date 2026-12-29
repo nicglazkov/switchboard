@@ -6,6 +6,7 @@ with Finish switch / Dismiss actions."""
 import os
 import re
 import threading
+import uuid
 
 import durable
 
@@ -81,6 +82,10 @@ class ModelSwitches:
     def _take(self, raw, _status):
         self.items = {k: dict(v, recovered=True) for k, v in raw.items() if isinstance(v, dict)} if isinstance(raw, dict) else {}
 
+        for entry in self.items.values():
+            if not entry.get('revision'):
+                entry['revision'] = uuid.uuid4().hex
+
     def _save(self):
         self.mem.save(self.items)
         if os.name != 'nt':
@@ -138,6 +143,7 @@ class ModelSwitches:
             'saw_busy': bool(had_message),
             'returning': False,
             'state': 'switching',
+            'revision': uuid.uuid4().hex,
             'job': job or '',
             'at': self.app.clock(),
             'active_seen': active_now,
@@ -359,7 +365,7 @@ class ModelSwitches:
             self.mem.open()
             if not self.items:
                 return
-            by_key = dict(self.items)
+            by_key = {key: dict(entry) for key, entry in self.items.items()}
         for m in snap.get('machines') or ():
             mname = m.get('name')
             for s in m.get('sessions') or ():
@@ -368,6 +374,7 @@ class ModelSwitches:
                 entry = by_key.get(self._key(mname, s.get('sid') or ''))
                 if entry:
                     s['model_switch'] = {
+                        'revision': entry.get('revision'),
                         'state': entry.get('state') or 'interrupted',
                         'from_model': entry.get('from_model') or '',
                         'from_effort': entry.get('from_effort') or '',
@@ -388,9 +395,16 @@ class ModelSwitches:
             raise self.HttpError(400, 'bad session id')
         key = self._key(machine, sid)
 
+        def reviewed(entry):
+            if 'revision' in body and (not entry or not body['revision']
+                                       or body['revision'] != entry.get('revision')
+                                       or entry.get('state') != 'interrupted' or key in self.submitting):
+                raise self.HttpError(409, 'The switch changed. Check the chat again.')
+
         if op == 'dismiss':
             with self.lock:
                 self.mem.need()
+                reviewed(self.items.get(key))
                 self.items.pop(key, None)
                 self._save()
             if hasattr(self.app, 'bump'):
@@ -403,6 +417,7 @@ class ModelSwitches:
                 entry = self.items.get(key)
                 if not entry:
                     raise self.HttpError(404, 'No interrupted model switch for this chat.')
+                reviewed(entry)
                 if entry.get('state') != 'interrupted' or key in self.submitting:
                     raise self.HttpError(409, 'This switch is already in progress.')
                 self.submitting.add(key)
@@ -416,15 +431,26 @@ class ModelSwitches:
             target_effort = (entry.get('from_effort') if restoring else entry.get('to_effort')) or None
             try:
                 r = self.app._other_model(machine, sid, entry.get('agent') or 'claude', target_model, target_effort, '', 'idle', None, track=False)
-            except Exception:
+            except Exception as error:
+                changed = False
                 with self.lock:
                     self.submitting.discard(key)
+                    # A definite refusal may be retried after the person resolves it.
+                    if (isinstance(error, self.HttpError) and 400 <= error.code < 500
+                            and not getattr(error, 'maybe_delivered', False)
+                            and self.mem.open() and self.items.get(key) == entry):
+                        self.items[key]['revision'] = uuid.uuid4().hex
+                        self._save()
+                        changed = True
+                if changed and hasattr(self.app, 'bump'):
+                    self.app.bump()
                 raise
             jid = r.get('job') if isinstance(r, dict) else ''
             with self.lock:
                 self.submitting.discard(key)
                 if jid and self.mem.open() and self.items.get(key) == entry:
                     cur = dict(entry)
+                    cur['revision'] = uuid.uuid4().hex
                     cur['returning'] = restoring
                     cur['state'] = 'restoring' if restoring else 'switching'
                     cur['job'] = jid or ''

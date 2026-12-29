@@ -133,6 +133,26 @@ fn open_alert(app: &gpui::Entity<AppState>, key: String, cx: &mut App) {
 }
 
 fn main() {
+    // The installer calls these two steps synchronously under its installation lock.
+    use sb_core::hostsetup::{Kit, Os, rollback};
+    match std::env::args_os().nth(1).as_deref().and_then(|a| a.to_str()) {
+        Some("--setup-check") => {
+            if rollback::fresh(Os::this()) {
+                println!("SB_FIRST_HOME");
+            }
+            return;
+        }
+        Some("--setup-receipt") => {
+            if let Some(kit) = Kit::find()
+                && let Some(receipt) = rollback::Receipt::capture(Os::this(), &kit)
+                && let Ok(line) = serde_json::to_string(&receipt)
+            {
+                println!("SB_RECEIPT {line}");
+            }
+            return;
+        }
+        _ => {}
+    }
     #[cfg(windows)]
     term::local::interrupt_helper();
     #[cfg(target_os = "linux")]

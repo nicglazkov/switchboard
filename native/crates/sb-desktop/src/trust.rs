@@ -179,6 +179,7 @@ pub fn card(
                     ui::line_btn(t, gpui::ElementId::from(format!("{id}-no")), 32.)
                         .px(px(14.))
                         .text_size(crate::ui::font(13.))
+                        .aria_label("Not now")
                         .child("Not now")
                         .on_click(no),
                 )

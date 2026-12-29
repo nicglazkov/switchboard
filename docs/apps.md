@@ -87,16 +87,16 @@ Download the file for your system from the
 
 ### Connect it to your home computer
 
-When it first opens, the app searches your network for a home computer and connects to the one it finds. There
-is no account to sign in to. If it finds none, it offers two choices:
+To join an existing home, open **Settings > Devices > Add a device** on the home computer.
+Paste the invitation link into Switchboard on the new computer and choose **Connect**.
+If a short code is available, you can type it instead.
 
-**Type an address**
-:   Enter your home computer's address, such as `http://192.0.2.10:8130`, and click **Connect**. Replace
-    `192.0.2.10` with your home computer's address.
+If the app searches your network, it connects when it finds one home computer. If it finds several,
+choose yours. To enter an address instead, choose **Connect by address**. On the pairing screen,
+open **More ways to connect** to see this option.
 
-**Run the server on this computer**
-:   Makes this computer the home computer. Setup then asks about the optional settings, your Claude and Codex
-    accounts, your phone and your other computers. You can skip any of them. See [Install Switchboard](install.md).
+To run the server here, choose **Set up this home computer**. You can skip optional settings,
+accounts, phones and other computers. See [Install Switchboard](install.md).
 
 While setup is open you can:
 
@@ -105,8 +105,8 @@ While setup is open you can:
 - Add as many Claude Code and Codex accounts as you use. A sign-in opens the agent's own window.
   If an agent isn't on this computer yet, **Install** shows the command and runs it in a window you see.
 - Go back a page with **Back**.
-- Choose **What's done so far** to see what setup changed, and undo any of it there. Closing setup keeps it all.
-- Quit while the server installs. It asks first. **Keep going** stays, and **Stop and quit** ends the install. On Windows
+- Choose **Stop or undo** to review changes. You can undo some of them there.
+- Quit while the server installs. It asks first. **Continue setup** keeps it running. **Stop setup and quit** ends the install. On Windows
   it can't be stopped halfway, so the app quits when it's done.
 
 If you stop an update of the server, the one that was here before is put back, or the new one stays if it already runs. If

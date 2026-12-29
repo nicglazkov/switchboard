@@ -529,6 +529,28 @@ class WakeTest(unittest.TestCase):
         machine['online'] = False
         self.assertTrue(app._message_hold('desk', sid(1)))
 
+    def test_waiting_message_needs_a_complete_list_and_a_current_helper(self):
+        app = self.asleep(agent='codex')
+        machine = app.fleet.state['desk']
+        machine['features'] = [*machine['features'], 'wait_awake']
+        row = machine['sessions'][0]
+        hold = lambda: app._message_hold('desk', sid(1))
+        self.assertIn('start this chat', hold())
+        row.update(status='idle')
+        for flag, bad in [('agents_ok', False), ('online', False)]:
+            machine[flag] = bad
+            self.assertTrue(hold())
+            with self.assertRaises(server.HttpError) as exc:
+                app._session('desk', sid(9))
+            self.assertEqual(exc.exception.code, 409)
+            machine[flag] = not bad
+        row['state'] = 'running'
+        self.assertTrue(hold())
+        row['state'] = 'done'
+        self.assertIsNone(hold())
+        machine['features'].remove('wait_awake')
+        self.assertIn('helper update', hold())
+
     def test_old_acp_helper_holds_a_waiting_message_until_updated(self):
         app = self.asleep(agent=fleet.AGY)
         machine = app.fleet.state['desk']

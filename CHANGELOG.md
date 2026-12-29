@@ -3,6 +3,40 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.49 (2026-12-28)
+
+### Added
+
+- Search messages from all five agents. Older helpers can search only Claude Code and Codex chats.
+- On desktop and iPhone, choose Send when awake and idle. Your message waits up to 15 minutes without waking the chat or answering a question.
+- In a voice call, say “Check on” followed by a chat’s name to open it. During the three-second countdown before a new chat starts, say “Wait” to pause or “No” to cancel.
+- Ask the board “Anyone need me?” or “Which computers are up?” Say “The second one” to pick from a list, or “Say that slower” to hear a question again.
+- iPhone: Choose a chat at the top of a voice call. You can switch chats without ending the call.
+- In Notices, choose Dismiss on all devices to clear an alert everywhere. You can also dismiss it from an iPhone notification. The question stays open.
+- iPhone: Browse Actions in Search or open Actions in a chat to find a setting or command.
+- iPhone: Switch chats, move tabs or close a group from Open tabs. Clear saved terminal screens for closed tabs in Settings.
+- iPhone: Read What’s new in About Switchboard even when you’re offline.
+- Android: Open Projects from Computers to group folders, split them apart or undo a join. Grouping leaves your files alone.
+- Android: Usage shows more accounts, their plan limits and reset times when available.
+- If setup installed a new home server, you can undo the other changes first, then stop the server and back up its files. Earlier installations stay in place.
+- On Mac and Linux, you can review and remove helpers before deleting the app. The list shows which programs and settings you’ll lose.
+
+### Changed
+
+- Usage shows when each reading was taken. When Switchboard can confirm that several computers use the same account, it shows the newest reading in one place.
+- Voice replies start sooner. When the board offers to start a chat, say “Yes, and use Codex” to choose an agent. You can also ask a question without losing your request.
+- By default, up to 100 sub-chats can work at once. To change the limits, open Chats in Settings.
+
+### Fixed
+
+- iPhone: Opening a chat or scrolling back through messages no longer makes the app quit. An open chat keeps updating after your phone was locked.
+- Short replies appear sooner on desktop and iPhone. On iPhone, the page follows a growing reply when you’re at the bottom.
+- iPhone: Pictures, pastes and long messages no longer say Sending after the chat receives them.
+- Several chats can start at once on the same computer.
+- Switching agents opens the right chat view or terminal for the new agent.
+- In long chats, selecting a search result now takes you to the matching message even when the words span two lines.
+- Windows: Closing a local terminal tab also closes programs Switchboard could track with the shell, even if a paste got stuck.
+
 ## 0.9.47 (2026-12-28)
 
 ### Added

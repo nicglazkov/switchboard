@@ -32,8 +32,12 @@ fn stack_preview(width: f32) -> bool {
     width < SIDEBAR_W + PANE_W + 410.
 }
 
-fn machine_segments(stacked: bool, machines: &[(String, String, bool)]) -> bool {
-    machines.len() <= (if stacked { 2 } else { 4 }) && machines.iter().all(|(_, label, _)| label.chars().count() <= 15)
+fn machine_segments(width: f32, machines: &[(String, String, bool)]) -> bool {
+    // Leave space for Files, Add a computer, Reload, insets and gaps.
+    let buttons = machines.iter().map(|(_, label, _)| 44. + label.chars().count() as f32 * 13.).sum::<f32>();
+    machines.len() <= (if stack_preview(width) { 2 } else { 4 })
+        && machines.iter().all(|(_, label, _)| label.chars().count() <= 15)
+        && buttons + 310. <= width
 }
 const ROW_H: f32 = 32.;
 /// The list's size and date columns.
@@ -1176,6 +1180,7 @@ impl FilesView {
                 ui::line_btn(t, "fx-closed-home", 32.)
                     .px(px(14.))
                     .text_size(crate::ui::font(12.5))
+                    .aria_label("Open the Claude folder")
                     .child("Open the Claude folder")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go(String::new(), cx)))
                     .into_any_element(),
@@ -1236,6 +1241,7 @@ impl FilesView {
                         ui::line_btn(t, SharedString::from(format!("fx-open-{k1}")), 26.)
                             .px(px(9.))
                             .text_size(crate::ui::font(12.))
+                            .aria_label("Open terminal")
                             .child("Open terminal")
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 let key = k1.clone();
@@ -1481,6 +1487,7 @@ fn size_text(bytes: f64) -> String {
 
 impl Render for FilesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(px(16. * ui::text_scale(self.app.read(cx).settings.ui_text_scale)));
         let body = self.body(window, cx);
         if self.choose.is_some() {
             // Drawn inside the window that asked, which has its own frame.
@@ -1497,8 +1504,10 @@ impl FilesView {
         let cur_machine = self.machine(cx);
         let machines: Vec<(String, String, bool)> =
             self.app.read(cx).snap.machines.iter().map(|m| (m.name.clone(), m.label.clone(), files_ok(m))).collect();
-        let stacked = stack_preview(f32::from(window.viewport_size().width));
-        let mseg = if machine_segments(stacked, &machines) {
+        let scale = ui::text_scale(self.app.read(cx).settings.ui_text_scale);
+        let width = f32::from(window.viewport_size().width) / scale;
+        let stacked = stack_preview(width);
+        let mseg = if scale <= 1. && machine_segments(width, &machines) {
             let mut seg = ui::seg_box(&t);
             for (name, label, ok) in machines {
                 let on = cur_machine == name;
@@ -1556,7 +1565,8 @@ impl FilesView {
         }
         let header = div()
             .flex_none()
-            .h(px(52.))
+            .min_h(ui::font(52.))
+            .flex_wrap()
             .px(px(16.))
             .flex()
             .items_center()
@@ -1569,6 +1579,7 @@ impl FilesView {
             .child(div().flex_1())
             .child(
                 ui::ghost(&t, "fx-pair", None, None)
+                    .aria_label("Add a computer")
                     .h(crate::ui::font(28.))
                     .text_size(crate::ui::font(12.5))
                     .child(ui::icon("plus", 12., t.dim))
@@ -1660,6 +1671,10 @@ impl FilesView {
             let claude = self.nav.read(cx).claude_name();
             places::name_of(f, &claude)
         });
+        let choose_label = match picked_name {
+            Some(n) => format!("{ok} \u{201c}{n}\u{201d}"),
+            None => format!("{ok} this folder"),
+        };
         let header = div()
             .flex_none()
             .h(crate::ui::font(48.))
@@ -1672,8 +1687,7 @@ impl FilesView {
             .bg(t.bg2)
             .child(ui::icon("folder", 15., t.accent))
             .child(div().flex_none().text_size(crate::ui::font(14.)).font_weight(FontWeight::BOLD).child(title))
-            .child(div().text_size(crate::ui::font(12.5)).text_color(t.dim).child(format!("on {label}")))
-            .child(div().flex_1())
+            .child(ui::line(format!("on {label}")).flex_1().min_w_0().text_size(ui::font(12.5)).text_color(t.dim))
             .child(
                 ui::icon_btn(t, "fx-reload", "restore", 28.)
                     .aria_label("Reload files")
@@ -1681,7 +1695,7 @@ impl FilesView {
             );
         let foot = div()
             .flex_none()
-            .h(px(54.))
+            .h(ui::font(54.))
             .px(px(16.))
             .flex()
             .items_center()
@@ -1703,6 +1717,7 @@ impl FilesView {
                 ui::line_btn(t, "fx-cancel", 32.)
                     .px(px(14.))
                     .text_size(crate::ui::font(13.))
+                    .aria_label("Cancel")
                     .child("Cancel")
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(FilesEvent::Cancel))),
             )
@@ -1711,10 +1726,11 @@ impl FilesView {
                     .px(px(16.))
                     .text_size(crate::ui::font(13.))
                     .when(blocked, |d| d.opacity(0.45).cursor_default())
-                    .child(match picked_name {
-                        Some(n) => format!("{ok} \u{201c}{n}\u{201d}"),
-                        None => format!("{ok} this folder"),
-                    })
+                    .max_w(relative(0.55))
+                    .min_w_0()
+                    .aria_label(choose_label.clone())
+                    .tooltip(ui::tip_text(choose_label.clone()))
+                    .child(ui::line(choose_label))
                     .when(!blocked, |d| d.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_now(cx)))),
             );
         div()
@@ -2066,6 +2082,7 @@ impl PairView {
                         ui::line_btn(&t, "pair-linked", 30.)
                             .px(px(12.))
                             .text_size(crate::ui::font(13.))
+                            .aria_label("Choose start folder")
                             .child("Choose start folder")
                             .on_click(|_: &ClickEvent, _, cx| {
                                 crate::settings::open_at(crate::settings::Section::Machines, cx)
@@ -2187,9 +2204,12 @@ mod tests {
     #[test]
     fn computer_picker_keeps_long_labels_out_of_the_toolbar() {
         let short = vec![("id".into(), "Studio".into(), true); 3];
-        assert!(super::machine_segments(false, &short));
-        assert!(!super::machine_segments(true, &short));
-        assert!(!super::machine_segments(false, &[("id".into(), "A very long computer name".into(), true)]));
+        assert!(super::machine_segments(1024., &short));
+        let wide = vec![("id".into(), "W".repeat(15), true); 4];
+        assert!(!super::machine_segments(1024., &wide));
+        assert!(super::machine_segments(1440., &wide));
+        assert!(!super::machine_segments(900., &short));
+        assert!(!super::machine_segments(1024., &[("id".into(), "A very long computer name".into(), true)]));
     }
 
     #[test]

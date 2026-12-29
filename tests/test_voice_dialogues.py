@@ -177,7 +177,7 @@ class BoardDialogues(unittest.TestCase):
                    ('yes', 'On it'), ('Go back', 'board')], [('laptop', None, 'check prices')])
         for answer in ('allow once', 'deny', 'approve it'):
             self.play([('Open Launch', 'Talk'), ('yes', 'Talking'), (answer, 'Tap'),
-                       ('yes', 'Nothing pending')])
+                       ('yes', 'Nothing sent')])
 
     def test_start(self):
         for start, agent, name, topic, agreement in [

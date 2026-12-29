@@ -614,6 +614,7 @@ impl TermTab {
                     )
                     .children(wrote.map(|text| {
                         ui::line_btn(t, SharedString::from(format!("up-copy-{id}")), 24.)
+                            .aria_label("Copy")
                             .child("Copy")
                             .on_click(move |_: &gpui::ClickEvent, _, cx| crate::state::copy_text(cx, text.clone()))
                     }))

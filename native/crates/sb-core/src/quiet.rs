@@ -28,7 +28,6 @@ mod tests {
         ("sb-desktop/src/hang.rs", "/usr/bin/sample"),
         ("sb-desktop/src/library.rs", "\"security\""),
         ("sb-desktop/src/serversetup.rs", "/usr/bin/xcode-select"),
-        ("sb-desktop/src/term/local.rs", "\"ps\""),
         ("sb-desktop/src/update.rs", "\"sh\""),
         ("sb-desktop/src/view.rs", "\"import\""),
         ("sb-install/src/ui/mod.rs", "\"import\""),

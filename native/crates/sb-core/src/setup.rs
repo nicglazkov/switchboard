@@ -106,7 +106,7 @@ pub fn look(machine: &str, agent: Agent) -> serde_json::Value {
 }
 
 impl ApiSetup {
-    /// It is there, but too slow to say its version.
+    /// The computer could not confirm the installation or version.
     pub fn slow(&self) -> bool {
         self.state.as_deref() == Some("unknown")
     }
@@ -127,7 +127,8 @@ impl ApiSetup {
             return self
                 .why
                 .clone()
-                .unwrap_or_else(|| "Installed, but the version check timed out. Check again.".into());
+                .filter(|why| !why.trim().is_empty())
+                .unwrap_or_else(|| "Couldn’t verify the installation. Try again.".into());
         }
         if let (Some(why), None) = (&self.why, &self.action) {
             return self.version.iter().map(|v| format!("Version {v}. ")).chain([why.clone()]).collect();
@@ -283,11 +284,7 @@ mod tests {
         let s = |v: serde_json::Value| serde_json::from_value::<ApiSetup>(v).unwrap();
         let slow =
             s(serde_json::json!({"state": "unknown", "version": null, "action": "install", "command": "get it"}));
-        assert!(
-            slow.slow() && slow.line() == "Installed, but the version check timed out. Check again.",
-            "{}",
-            slow.line()
-        );
+        assert!(slow.slow() && slow.line() == "Couldn’t verify the installation. Try again.", "{}", slow.line());
         let held = s(serde_json::json!({"state": "unknown", "why": "Run claude once."}));
         assert!(held.slow() && held.line() == "Run claude once." && held.action().is_none());
         let gone = s(serde_json::json!({"version": null, "action": "install", "command": "get it"}));

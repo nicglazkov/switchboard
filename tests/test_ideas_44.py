@@ -188,6 +188,8 @@ class PermissionTest(unittest.TestCase):
         rows.append(dict(kind='interactive', sid='8', asks=rows[0]['asks']))
         machine = dict(name='node', online=True, features=['answer'], sessions=rows)
         self.assertEqual(fleet.matching_permissions([dict(machine, sessions=[rows[0], rows[0]])]), [])
+        self.assertEqual(len(fleet.matching_permissions([dict(machine, slow=True)])[0]), 5)  # late answers hide nothing
+        self.assertEqual(fleet.matching_permissions([dict(machine, agents_ok=False)]), [])
         group, = fleet.matching_permissions([machine])
         self.assertEqual([r['sid'] for r in group], list('01234'))
         with self.assertRaises(sb.RpcError):
@@ -211,6 +213,15 @@ class PermissionTest(unittest.TestCase):
         app.fleet.state = {'node': dict(online=True, sessions=[
             dict(sid=r['sid'], kind='background', asks=[dict(id=r['id'], review=r['review'], line='make test',
                  folder='/project', kind='permission', tool='Bash', choices=['allow', 'deny'])]) for r in frozen])}
+        machine = app.fleet.state['node']
+        sessions, first = machine['sessions'], dict(frozen[0])
+        for flag, bad, rows, code in [('online', False, sessions, 409), ('online', False, [], 503), ('agents_ok', False, [], 503)]:
+            machine.update({flag: bad, 'sessions': rows})
+            with self.assertRaises(server.HttpError) as refused:
+                server.App.answer(app, dict(first), 'desktop', None)
+            self.assertEqual(refused.exception.code, code)
+            machine.update({flag: not bad, 'sessions': sessions})
+        app._call.assert_not_called()
         selected = [frozen[0], frozen[2], frozen[4]]
         selected.remove(frozen[2])
         with self.assertRaises(server.HttpError):

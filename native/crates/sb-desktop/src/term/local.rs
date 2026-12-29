@@ -26,7 +26,6 @@ pub struct Pty {
 }
 
 impl Pty {
-    #[cfg(windows)]
     pub(super) fn take_interrupt_notice(&self) -> Option<FromHub> {
         self.keys.lock().interrupt_notice.take()
     }
@@ -63,7 +62,7 @@ fn name_of(pid: u32) -> Option<String> {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn name_of(pid: u32) -> Option<String> {
-    let out = std::process::Command::new("ps").args(["-o", "comm=", "-p", &pid.to_string()]).output().ok()?;
+    let out = sb_core::quiet::command("ps").args(["-o", "comm=", "-p", &pid.to_string()]).output().ok()?;
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let base = s.rsplit('/').next().unwrap_or(&s).trim_start_matches('-').to_string();
     Some(base).filter(|s| !s.is_empty())
@@ -94,7 +93,6 @@ struct Keys {
 #[derive(Default)]
 struct KeysState {
     waiting: VecDeque<(Vec<u8>, bool)>,
-    #[cfg(any(windows, test))]
     interrupt_notice: Option<FromHub>,
     pastes: usize,
     /// A write is under way, and may be stuck.
@@ -122,7 +120,6 @@ impl Keys {
 
     // A full output queue already guarantees another batch. Keep the notice for
     // that batch without blocking Close, and prefer a failure over a later cutoff.
-    #[cfg(any(windows, test))]
     fn report_interrupt(&self, tell: &smol::channel::Sender<FromHub>, ok: bool) {
         let mut state = self.lock();
         let notice = if ok { FromHub::CutOff } else { FromHub::InputFailed };
@@ -170,7 +167,6 @@ impl Keys {
     }
 
     // Check cancellation before each retry, even after a short or interrupted write.
-    #[cfg(any(test, windows))]
     fn write_piece(&self, to: &mut impl Write, mut piece: &[u8], began: u64) -> bool {
         while !piece.is_empty() {
             if self.lock().called_off != began {
@@ -206,9 +202,6 @@ impl Keys {
                 }
                 drop(g);
                 // (it fails once the shell is gone, which the tab hears about by itself)
-                #[cfg(not(windows))]
-                let ok = to.write_all(piece).and_then(|_| to.flush()).is_ok();
-                #[cfg(windows)]
                 let ok = self.write_piece(to, piece, began);
                 g = self.lock();
                 if !ok {
@@ -271,11 +264,12 @@ fn ctrl_c(keys: &Keys, master: &Master) -> bool {
             keys.call_off();
             flush_input(master);
             // the piece that was stuck goes in now: that goes too
-            if keys.sent(CTRL_C_WAIT) {
-                flush_input(master);
+            let ready = keys.sent(CTRL_C_WAIT);
+            flush_input(master);
+            if ready {
                 keys.push(vec![CTRL_C]);
             }
-            if !keys.sent(CTRL_C_WAIT) {
+            if !ready || !keys.sent(CTRL_C_WAIT) {
                 keys.call_off();
                 signal_front(master, libc::SIGINT);
             }
@@ -295,7 +289,30 @@ fn close(keys: &Keys, master: &Master, killer: &Killer, pid: Option<u32>) {
     let alive = || killer.lock().is_ok_and(|k| k.is_some());
     keys.call_off();
     if alive() {
-        // As when a terminal's window closes: the shell hears of it, and so does the program in front.
+        // The foreground group is still attached while the shell is alive.
+        #[cfg(unix)]
+        let end = Instant::now() + HANGUP_WAIT;
+        #[cfg(unix)]
+        {
+            // The piece that was stuck goes in once there is room, so clear again until nothing is on its way. The
+            // shell reads what is left as commands when the program in front of it ends.
+            flush_input(master);
+            while !keys.sent(GOES_IN) && Instant::now() < end {
+                flush_input(master);
+            }
+            flush_input(master);
+            let front = || master.lock().ok().and_then(|m| m.process_group_leader());
+            if let Some(group) = front().filter(|g| *g > 1 && Some(*g as u32) != pid) {
+                signal_front(master, libc::SIGHUP);
+                while alive() && front() == Some(group) && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if alive() && front() == Some(group) {
+                    // SAFETY: only the foreground group of this terminal.
+                    unsafe { libc::kill(-group, libc::SIGKILL) };
+                }
+            }
+        }
         if let Ok(mut k) = killer.lock()
             && let Some(k) = k.as_mut()
         {
@@ -303,8 +320,6 @@ fn close(keys: &Keys, master: &Master, killer: &Killer, pid: Option<u32>) {
         }
         #[cfg(unix)]
         {
-            signal_front(master, libc::SIGHUP);
-            let end = Instant::now() + HANGUP_WAIT;
             while alive() && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -352,11 +367,13 @@ pub fn spawn(p: &Profile, cols: u16, rows: u16) -> std::io::Result<(Conn, Pty)> 
     if let Some(h) = home() {
         cmd.cwd(h);
     }
+    let mut reader = pair.master.try_clone_reader().map_err(io_err)?;
+    let mut writer = pair.master.take_writer().map_err(io_err)?;
     let mut child = pair.slave.spawn_command(cmd).map_err(io_err)?;
     drop(pair.slave); // the shell holds the only slave side, so its exit ends our reads
     let pid = child.process_id();
-    let mut reader = pair.master.try_clone_reader().map_err(io_err)?;
-    let mut writer = pair.master.take_writer().map_err(io_err)?;
+    #[cfg(windows)]
+    let job = pid.and_then(shell_job);
     let killer: Arc<Killer> = Arc::new(Mutex::new(Some(child.clone_killer())));
     let master = Arc::new(Mutex::new(pair.master));
 
@@ -388,7 +405,7 @@ pub fn spawn(p: &Profile, cols: u16, rows: u16) -> std::io::Result<(Conn, Pty)> 
     let report = out_tx.clone();
     let _writer_thread = std::thread::Builder::new().name("local-write".into()).spawn(move || {
         k.write_to(&mut writer, || {
-            let _ = report.send_blocking(FromHub::InputFailed);
+            k.report_interrupt(&report, false);
         });
     })?;
 
@@ -406,8 +423,7 @@ pub fn spawn(p: &Profile, cols: u16, rows: u16) -> std::io::Result<(Conn, Pty)> 
                         continue;
                     }
                     if ctrl_c(&keys, &m) {
-                        // (it only fails once the tab is gone)
-                        let _ = tell.send_blocking(FromHub::CutOff);
+                        keys.report_interrupt(&tell, true);
                     }
                 }
                 ToHub::Input(b) => keys.push(b),
@@ -421,8 +437,13 @@ pub fn spawn(p: &Profile, cols: u16, rows: u16) -> std::io::Result<(Conn, Pty)> 
                 ToHub::Close | ToHub::Cut => break,
             }
         }
+        // A closed tab may still own its receiver without draining it.
+        tell.close();
         #[cfg(windows)]
-        cancel_pipe(&keys, &_writer_thread);
+        {
+            cancel_pipe(&keys, &_writer_thread);
+            drop(job);
+        }
         close(&keys, &m, &k, pid);
     })?;
 
@@ -529,8 +550,19 @@ mod tests {
         #[cfg(target_os = "linux")]
         until("no thread is left", || threads() == 0);
 
+        // Keep the receiver alive, with no consumer, even after Close.
+        let sh = Profile { id: "sh".into(), name: "sh".into(), program: "/bin/sh".into(), args: vec!["-i".into()] };
+        let (full, terminal) = spawn(&sh, 80, 24).unwrap();
+        full.tx.try_send(ToHub::Input(b"while :; do echo output; done\n".to_vec())).unwrap();
+        until("full output queue", || full.rx.is_full());
+        full.tx.try_send(ToHub::Close).unwrap();
+        until("closed output", || full.rx.is_closed());
+        #[cfg(target_os = "linux")]
+        until("no blocked sender", || threads() == 0);
+        drop((full, terminal));
+
         // Close ends the shell and the program, also a program and a shell that ignore a hangup.
-        for (program, name) in [("sleep 600", "sleep"), ("trap '' HUP; sleep 5", "sleep")] {
+        for (program, name) in [("sleep 600", "sleep"), ("trap '' HUP; sleep 600", "sleep")] {
             let (conn, pty, front, _) = stuck(program, name, &ran);
             let shell = pty.pid.unwrap() as i32;
             conn.tx.try_send(ToHub::Close).unwrap();
@@ -617,8 +649,39 @@ fn cancel_pipe(keys: &Keys, writer: &std::thread::JoinHandle<()>) {
     }
 }
 
-// A console attachment applies to the entire process. Use a short-lived copy of
-// this executable so other tabs and the desktop's own console stay untouched.
+// End the shell's children too, even when one still owns a console pipe.
+#[cfg(windows)]
+fn shell_job(pid: u32) -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::*;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+    // SAFETY: the shell handle is still held by the child. Neither handle is inherited.
+    unsafe {
+        let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let process = OwnedHandle::from_raw_handle(process);
+        let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if raw.is_null() {
+            return None;
+        }
+        let job = OwnedHandle::from_raw_handle(raw);
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            raw,
+            JobObjectExtendedLimitInformation,
+            std::ptr::addr_of!(limits).cast(),
+            std::mem::size_of_val(&limits) as u32,
+        ) == 0
+        {
+            return None;
+        }
+        (AssignProcessToJobObject(raw, process.as_raw_handle()) != 0).then_some(job)
+    }
+}
+
 #[cfg(windows)]
 fn interrupt_console(killer: &Killer, pid: Option<u32>) -> Option<bool> {
     use std::os::windows::process::CommandExt;
@@ -627,7 +690,7 @@ fn interrupt_console(killer: &Killer, pid: Option<u32>) -> Option<bool> {
     if shell.is_none() {
         return Some(false);
     }
-    let Ok(mut helper) = std::process::Command::new(exe)
+    let Ok(mut helper) = sb_core::quiet::command(exe)
         .arg("--interrupt-local-console")
         .stdin(std::process::Stdio::piped())
         .creation_flags(DETACHED_PROCESS)
@@ -636,7 +699,9 @@ fn interrupt_console(killer: &Killer, pid: Option<u32>) -> Option<bool> {
         return Some(false);
     };
     if !helper.stdin.take().is_some_and(|mut input| input.write_all(&pid.to_le_bytes()).is_ok()) {
-        let _ = helper.kill();
+        if helper.kill().is_ok() {
+            let _ = helper.wait();
+        }
         return Some(false);
     }
     let end = Instant::now() + Duration::from_millis(500);
@@ -651,7 +716,9 @@ fn interrupt_console(killer: &Killer, pid: Option<u32>) -> Option<bool> {
             }
             Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
             _ => {
-                let _ = helper.kill();
+                if helper.kill().is_ok() {
+                    let _ = helper.wait();
+                }
                 return None;
             }
         }
@@ -771,10 +838,12 @@ fn a_cancelled_windows_piece_is_not_retried_after_interrupted() {
 }
 
 #[test]
-fn full_output_queue_keeps_a_windows_interrupt_failure_without_blocking_close() {
+fn full_output_queue_keeps_an_interrupt_failure_without_blocking_close() {
     let keys = Keys::default();
     let (tx, rx) = smol::channel::bounded(1);
     assert!(tx.try_send(FromHub::Data(vec![1])).is_ok());
+    keys.report_interrupt(&tx, true);
+    assert!(matches!(keys.lock().interrupt_notice.take(), Some(FromHub::CutOff)));
     keys.report_interrupt(&tx, false);
     keys.report_interrupt(&tx, true);
     assert!(matches!(rx.try_recv(), Ok(FromHub::Data(_))));

@@ -4,7 +4,9 @@
 
 **Stop or undo** shows what has changed and which steps you can reverse. You can return to unfinished setup later. To discard unfinished choices, choose **Start over**, then **Clear choices**. Installed programs, saved changes and chats stay in place.
 
-Choose **Undo** for one change or **Undo listed changes** for the group. Review the description and choose **Confirm undo**. To disconnect just the devices you select, use **Include in undo** and **Unpair selected devices**. Earlier pairings stay. Undo keeps the home server, chats, folders, accounts and sign-ins. If a step can’t be confirmed, check what’s still listed before trying again.
+Choose **Undo** for one change or **Undo listed changes** for the group. Review the description and choose **Confirm undo**. To disconnect just the devices you select, use **Include in undo** and **Unpair selected devices**. Earlier pairings stay. Undo keeps chats, folders, accounts and sign-ins.
+
+If setup installed a new home server and could verify its files, undo the other listed changes first. Choose **Stop and back up server**, then **Confirm stop and back up**. Other devices will lose access. Switchboard renames the listed files and folders by adding `.setup-backup` to each name. It keeps their contents in the same place. Earlier installations stay in place. If a step can’t be confirmed, check what’s still listed before trying again.
 
 ## Get a computer ready
 
@@ -14,7 +16,8 @@ In **Settings > Computers**, choose the computer and **Preview shared setup**. [
 
 Open **Settings > Updates** and find **Remove Switchboard from this computer**. Review what stays before continuing.
 
-- On Mac and supported Linux installs, choose **Review app removal**, then **Move app to Trash and quit**. Wait for the move to finish. The helper, home server, paired devices, chats, settings and keys stay in place. For a packaged Linux app, use your package manager.
+- On Mac and supported Linux installs, choose **Review app removal**. To remove the app alone, choose **Move app to Trash and quit**. Wait for the move to finish. The helper, home server, paired devices, chats, settings and keys stay in place.
+- To remove helpers too, finish active chats, close terminals and check for waiting tasks on this computer first. Before moving the app, choose **Remove matching helpers**, then **Confirm helper removal**. This choice appears only for programs that match the app’s bundled copies. Check which programs are listed. Removing the link program takes out its login service and connection settings. Removing the chat helper takes out its hooks, tools and search index. Review the remaining files again before moving the app. For a packaged Linux app, use your package manager.
 - On Windows, choose **Review removal**. Open Windows **Settings > Apps > Installed apps** and uninstall Switchboard. Leave the settings option off to keep your settings and home connection. Chats and the server stay.
 
 ## Stay awake on power

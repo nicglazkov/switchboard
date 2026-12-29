@@ -69,6 +69,38 @@ class SearchBase(Chats):
 
 
 class HelperSearch(SearchBase):
+    def test_acp_messages_keep_positions_and_follow_agent_settings(self):
+        for i, agent in enumerate(('antigravity', 'opencode', 'copilot')):
+            with self.subTest(agent=agent), mock.patch.object(self.sb, 'AGENT_FEATURES', (*self.sb.AGENT_FEATURES, agent)):
+                key = self.sb.acp_who(agent).key
+                sb_options(self.sb, **{key: True})
+                sid = v.sid(40 + i)
+                folder = self.sb._acp_dir(agent)
+                folder.mkdir(parents=True, exist_ok=True)
+                record = folder / (sid + '.json')
+                record.write_text(json.dumps(dict(sid=sid, account=agent, cwd=str(self.cwd), name='Menu')))
+                path = record.with_suffix('.jsonl')
+                rows = [dict(k=k, text=t, ts=NOW - 10 + n) for n, (k, t) in enumerate([
+                    ('user', 'check petals'), ('think', 'silentword'), ('tool', 'outputword'), ('text', 'petals ready')])]
+                path.write_bytes(b''.join(json.dumps(row).encode() + b'\n' for row in rows))
+                chat, = self.find('petals', agent=agent)['chats']
+                self.assertEqual((chat['agent'], chat['sid'], chat['count']), (agent, sid, 2))
+                self.assertEqual(self.sids('silentword'), [])
+                self.assertEqual(self.sids('outputword'), [])
+                self.assertEqual(self.sids('petals', agent='codex'), [])
+                for hit in chat['hits']:
+                    items = self.rpc('transcript', sid, at=hit['o'])['items']
+                    self.assertTrue(any(x['o'] == hit['o'] and 'petals' in x.get('text', '') for x in items))
+                with path.open('ab') as f:
+                    f.write(b'{"k":"text","text":"petals again"}\n')
+                self.assertEqual(self.find('petals', agent=agent)['chats'][0]['count'], 3)
+                sb_options(self.sb, **{key: False})
+                self.assertEqual(self.sids('petals', agent=agent), [])
+                record.unlink()
+                sb_options(self.sb, **{key: True})
+                self.assertEqual(self.sids('petals', agent=agent), [])
+
+
     def test_old_index_backfills_reply_without_duplicating_text(self):
         import sqlite3
         p = self.chat(SID_1, [said('user', 'setup ' * 4000), said('assistant', 'Please run /login', 1)])
@@ -135,11 +167,47 @@ class HelperSearch(SearchBase):
         self.assertNotIn('working', r)
         seen = [x['text'] for x in r['items']]
         while r.get('newer'):  # on to the end, nothing twice and nothing missed
-            r = self.rpc('transcript', SID_1, **{'from': r['end']})
+            before = r['end']
+            r = self.rpc('transcript', SID_1, **{'from': before})
+            self.assertGreater(r['end'], before)
+            self.assertLessEqual(len(seen) + len(r['items']), len(rows))
             seen += [x['text'] for x in r['items']]
         first = rows.index(next(x for x in rows if x['type'] == 'assistant' and x['message']['content'][0].get('text', '').strip() == seen[0]))
         self.assertEqual(seen, [x['message']['content'][0]['text'].strip() for x in rows[first:]])
         self.assertIn('working', r)
+
+    @unittest.skipUnless(os.environ.get('SB_SEARCH_SCALE') == '1', 'opt-in full transcript search rehearsal')
+    def test_thousand_chats_open_every_hit(self):
+        expected = {}
+        for n in range(1000):
+            sid = f'{n:08x}-1111-4222-8333-444444444444'
+            expected[sid] = {f'needle question {n}', f'needle answer {n}'}
+            self.chat(sid, [said('user', 'First'), said('user', f'needle question {n}', 1),
+                            said('assistant', f'needle answer {n}', 2), said('assistant', 'Last', 3)])
+        self.assertEqual(self.find('needle')['total'], 1000)
+        cursor, seen, times = {}, set(), []
+        while True:
+            start = time.perf_counter()
+            page = self.find('needle', limit=100, **cursor)
+            times.append(time.perf_counter() - start)
+            self.assertTrue(page['chats'])
+            for c in page['chats']:
+                sid = c['sid']
+                self.assertNotIn(sid, seen)
+                seen.add(sid)
+                opened = set()
+                for hit in c['hits']:
+                    r = self.rpc('transcript', sid, at=hit['o'])
+                    text = next(x['text'] for x in r['items'] if x['o'] == hit['o'])
+                    self.assertEqual(''.join(t for t, _ in hit['parts']), text)
+                    opened.add(text)
+                self.assertEqual(opened, expected[sid])
+            if not page['more']:
+                break
+            last = page['chats'][-1]
+            cursor = dict(before=last['last'], after=last['sid'])
+        self.assertEqual(seen, set(expected))
+        print(f'1000 chats, 2000 hits opened, slowest indexed page {max(times)*1000:.1f} ms')
 
     def test_a_message_longer_than_a_window_still_opens(self):
         big = 'x' * 700_000 + ' zebra'
@@ -184,6 +252,10 @@ class HelperSearch(SearchBase):
         self.assertEqual(self.sids('"watered ferns"'), [])
         one = self.find('ferns', limit=1)
         self.assertEqual((one['total'], one['more'], one['chats'][0]['count']), (2, True, 2))
+        for h in one['chats'][0]['hits']:
+            r = self.rpc('transcript', SID_X, at=h['o'])
+            self.assertIn(''.join(t for t, _ in h['parts']),
+                          [x.get('text') for x in r['items'] if x.get('o') == h['o']])
         self.assertEqual(self.sids('ferns', before=one['chats'][0]['last']), [SID_1])
         for bad in ({'agent': 'x'}, {'limit': 'x'}, {'from': 'x'}, {'folder': 1}):
             self.find('ferns', ok=False, **bad)
@@ -579,7 +651,10 @@ sb.run_search_index(True)
                     kids.append(search_child(self.tmp, """
 Path(sys.argv[2]).touch()
 go = Path(sys.argv[3])
+deadline = time.monotonic() + 90
 while not go.exists():
+    if time.monotonic() >= deadline:
+        raise TimeoutError('start barrier')
     time.sleep(0.002)
 result = sb.rpc({'verb': 'search', 'q': 'marigold'}, float(sys.argv[4]), agents=[])
 if not result['ok']:
@@ -655,6 +730,16 @@ class ServerSearch(v.ServerBase):
     def get(self, **q):
         return self.app.get('/api/search', {k: [str(x)] for k, x in q.items()})
 
+    def test_each_acp_filter_reaches_the_computer(self):
+        for agent in ('antigravity', 'opencode', 'copilot'):
+            self.get(q='menu', machine='desk', agent=agent)
+            self.assertEqual(self.f.calls[-1][1]['agent'], agent)
+
+    def test_old_helper_rejecting_an_acp_filter_is_not_an_empty_result(self):
+        with mock.patch.object(self.app, '_call', side_effect=server.HttpError(400, 'agent is claude or codex')):
+            r = self.get(q='menu', machine='desk', agent='antigravity')
+        self.assertEqual(r['missing'][0]['why'], 'old')
+
     def test_every_computer_in_one_list_a_page_at_a_time(self):
         self.found = {'desk': [self.hit(1, 10), self.hit(3, 30)], 'tower': [self.hit(2, 20), self.hit(4, 40)]}
         r = self.get(q='x', limit=3)
@@ -685,6 +770,17 @@ class ServerSearch(v.ServerBase):
         for bad in ('x', '5,', '5,x,desk', 'nan,' + v.sid(1) + ',desk'):
             with self.subTest(bad), self.assertRaises(server.HttpError):
                 self.get(q='x', before=bad)
+
+    def test_search_dispatch_does_not_derive_chat_state_or_call_unknown_offline(self):
+        self.app.fleet.state['tower']['online'] = None
+        with mock.patch.object(self.app.fleet, 'snapshot', side_effect=AssertionError('extra board read')):
+            result = self.app.feat.search._ask(['tower'], lambda name: {})
+        self.assertEqual(result['tower'][0], 'error')
+
+    def test_unknown_search_support_is_not_an_old_helper(self):
+        for features in (None, 1, 'search'):
+            self.app.fleet.state['tower'].update(online=True, features=features)
+            self.assertEqual(self.app.feat.search._ask(['tower'], lambda name: {})['tower'][0], 'error')
 
     def test_a_computer_that_did_not_answer_is_named(self):
         self.found = {'desk': [self.hit(1, 10)], 'tower': None}

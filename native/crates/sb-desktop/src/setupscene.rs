@@ -56,7 +56,7 @@ pub fn option_pages(c: &Choices) -> Vec<(u8, Vec<usize>)> {
     let flag = |i: usize| FLAGS.iter().position(|f| f.0 == c.rows[i].key);
     let rows = |p| {
         let mut v: Vec<usize> = (0..c.rows.len()).filter(|&i| flag(i).map_or(2, |f| FLAGS[f].2) == p).collect();
-        // In the order of the flags, so each switch is under its own.
+        // Keep the switches in the same order as their flags.
         v.sort_by_key(|&i| flag(i).unwrap_or(FLAGS.len()));
         v
     };
@@ -363,9 +363,33 @@ fn around(from: &[u8], w: usize, h: usize) -> Option<image::RgbaImage> {
     }))
 }
 
+/// Match the two side edges to the water and sky behind the still. Do this once per
+/// still, in image coordinates, so resizing keeps the names and the tower in place.
+fn blend_sides(still: &mut image::RgbaImage, surround: &image::RgbaImage) {
+    let (w, h) = still.dimensions();
+    let [bx, by] = BESIDE.map(|v| v as u32);
+    let (cw, ch) = (w / COARSE as u32, h / COARSE as u32);
+    let strip = (w / 14).max(2);
+    for y in 0..h {
+        // Sample between coarse row centers, as the scaled background does.
+        let row = by as f32 + (y as f32 + 0.5) * ch as f32 / h as f32 - 0.5;
+        for (left, col) in [(true, bx), (false, bx + cw - 1)] {
+            let bg =
+                mix_px(surround.get_pixel(col, row as u32).0, surround.get_pixel(col, row as u32 + 1).0, row.fract());
+            for dx in 0..strip {
+                let t = dx as f32 / (strip - 1) as f32;
+                let pixel = still.get_pixel_mut(if left { dx } else { w - 1 - dx }, y);
+                pixel.0 = mix_px(bg, pixel.0, t * t * (3. - 2. * t));
+            }
+        }
+    }
+}
+
 /// Where `around` goes when its still is at `at`.
 fn outer((x, y, w, h): Place, (iw, ih): (f32, f32)) -> Place {
-    let (px, py) = (w * COARSE as f32 / iw, h * COARSE as f32 / ih);
+    // Match the whole cells used by around(), including stills with a partial last cell.
+    let px = w / (iw / COARSE as f32).floor().max(1.);
+    let py = h / (ih / COARSE as f32).floor().max(1.);
     let [bx, by] = BESIDE.map(|v| v as f32);
     (x - bx * px, y - by * py, w + 2. * bx * px, h + 2. * by * py)
 }
@@ -775,10 +799,16 @@ impl Picture {
     /// Shows another picture. Between a still and the scene the new one comes in over the one before.
     fn swap(&mut self, img: Arc<RenderImage>, still: Option<Still>, window: &mut Window) {
         let (at, o) = (self.place(), self.shows());
-        let around = still.as_ref().and_then(|_| {
+        let layers = still.as_ref().and_then(|_| {
             let size = img.size(0);
-            around(img.as_bytes(0)?, size.width.0 as usize, size.height.0 as usize)
+            let (w, h) = (size.width.0 as u32, size.height.0 as u32);
+            let bytes = img.as_bytes(0)?;
+            let surround = around(bytes, w as usize, h as usize)?;
+            let mut picture = image::RgbaImage::from_raw(w, h, bytes.to_vec())?;
+            blend_sides(&mut picture, &surround);
+            Some((Arc::new(RenderImage::new(vec![image::Frame::new(picture)])), Some(surround)))
         });
+        let (img, around) = layers.unwrap_or((img, None));
         let around = around.map(|i| Arc::new(RenderImage::new(vec![image::Frame::new(i)])));
         let around = std::mem::replace(&mut self.around, around);
         let mut old = self.img.replace(img).map(|img| Was { img, around, at, o });
@@ -1102,11 +1132,6 @@ pub fn side_btn(t: &Theme, id: &'static str, label: impl Into<SharedString>) -> 
     named(ui::line_btn(t, id, 36.).px(px(16.)).text_size(crate::ui::font(13.)), label)
 }
 
-/// The months with snow in the picture.
-fn winter(month: u32) -> bool {
-    matches!(month, 12 | 1 | 2)
-}
-
 /// How far an arrow key turns setup's picture and the harbor, around and up, as if they were dragged by that many pixels.
 /// With `NEARER`, the step of + and -, it's what the design's preview does: 0.16 and 0.096 radians.
 pub const STEER: [f32; 2] = [31., 23.];
@@ -1145,7 +1170,9 @@ impl BoardView {
             self.picture = None;
             return;
         };
-        setup.winter = winter(chrono::Datelike::month(&chrono::Local::now()));
+        setup.season = crate::theme::active_season(&self.app.read(cx).settings, crate::AppState::now())
+            .map(crate::theme::Season::to_scene)
+            .unwrap_or_default();
         if self.picture.is_none() && !cfg!(test) {
             crate::acct_ui::ask_desktop(cx);
         }
@@ -1449,6 +1476,22 @@ mod tests {
     }
 
     #[test]
+    fn both_edges_match_the_surround_without_moving_the_center() {
+        let water = image::Rgba([92, 124, 210, 255]);
+        let wall = image::Rgba([240, 240, 240, 255]);
+        let mut still = image::RgbaImage::from_pixel(140, 40, wall);
+        let [bx, by] = BESIDE.map(|v| v as u32);
+        let surround = image::RgbaImage::from_pixel(2 * bx + 17, 2 * by + 5, water);
+        blend_sides(&mut still, &surround);
+        for y in 0..40 {
+            assert_eq!(*still.get_pixel(0, y), water);
+            assert_eq!(*still.get_pixel(139, y), water);
+            assert_eq!(*still.get_pixel(70, y), wall);
+            assert!((93..240).contains(&still.get_pixel(5, y).0[0]));
+        }
+    }
+
+    #[test]
     fn a_stills_edges_go_on_around_it() {
         // Two blocks wide, one high: blue, then red.
         let px = |x: usize| if x < COARSE { [255, 0, 0, 255] } else { [0, 0, 255, 255] };
@@ -1463,6 +1506,7 @@ mod tests {
         assert!(around(&from[4..], 2 * COARSE, COARSE).is_none());
         // Its middle is exactly under the still.
         let (x, y, w, h) = outer((10., 20., 32., 16.), (16., 8.));
+        assert_eq!(outer((10., 20., 32., 16.), (19., 11.)), (x, y, w, h));
         let one = w / a.width() as f32;
         assert!((x + bx as f32 * one - 10.).abs() < 0.01 && (y + by as f32 * one - 20.).abs() < 0.01);
         assert!((h / a.height() as f32 - one).abs() < 0.01);

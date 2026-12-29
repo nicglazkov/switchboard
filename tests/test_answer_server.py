@@ -40,6 +40,31 @@ class AnswerServerTest(unittest.TestCase):
         self.assertEqual(e.exception.code, code)
         return str(e.exception)
 
+    def test_asks_and_model_validation_skip_other_chats(self):
+        from unittest import mock
+        app = self.chat(status='busy')
+        with mock.patch.object(app.fleet, '_live', wraps=app.fleet._live) as live:
+            app.fleet.state['desk']['sessions'].extend(sess(f'other{i}') for i in range(999))
+            self.assertTrue(app.get(f'/api/asks/desk/{SID}')['ok'])
+            self.assertTrue(app.model_ok(None))
+            app.reported()
+            self.assertEqual(live.call_count, 1)
+
+    def test_one_machine_keeps_offline_controls_and_leaves_unknown_to_the_helper(self):
+        app = self.chat(agent='codex')
+        state = app.fleet.state['desk']
+        state['online'] = False
+        body = dict(machine='desk', sid=SID)
+        with self.assertRaises(server.HttpError) as denied:
+            app._answerable(body)
+        self.assertEqual(denied.exception.code, 409)
+        state['replaced'], state['sessions'] = state['sessions'], []
+        self.assertEqual(app._answerable(body), ('desk', SID))
+        state['replaced'] = []
+        self.assertEqual(app._answerable(body), ('desk', SID))
+        self.assertEqual(app.reported(), (server.models_mod.reported_names(app.fleet.snapshot()['machines']),
+                                         server.models_mod.reported_efforts(app.fleet.snapshot()['machines'])))
+
     def test_an_answer_goes_on_with_its_id_and_who_sent_it(self):
         app = self.chat(status='waiting', asks=[{'id': QID}])
         row = next(s for m in app.sessions()['machines'] for s in m['sessions'] if s['sid'] == SID)

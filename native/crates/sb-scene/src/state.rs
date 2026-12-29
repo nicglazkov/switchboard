@@ -141,7 +141,7 @@ pub struct Setup {
     pub accounts: Vec<Account>,
     /// The first chat runs.
     pub chat: bool,
-    pub winter: bool,
+    pub season: crate::harbor::Season,
 }
 
 impl Setup {

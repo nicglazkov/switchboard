@@ -136,6 +136,7 @@ impl BoardView {
         let again = ui::line_btn(&t, "server-search", 30.)
             .px(px(12.))
             .child(ui::icon("search", 13., t.dim))
+            .aria_label("Search again")
             .child("Search again")
             .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.find_view = true;
@@ -446,6 +447,7 @@ impl BoardView {
                         ui::line_btn(&t, "join-search", 28.)
                             .px(px(12.))
                             .child(ui::icon("search", 13., t.dim))
+                            .aria_label("Search this network")
                             .child("Search this network")
                             .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.start_search(cx)))
                             .into_any_element()

@@ -20,16 +20,16 @@ os.execvp(sys.argv[1], sys.argv[1:])
 # HUP by the test, which closes the terminal when it sees the file. That goes on once more at step STOP_AT + STOP_MORE.
 STEP = """#!/bin/bash
 n=""
-case "$(basename "$0") $*" in
+case "${0##*/} $*" in
   "launchctl print"*|"systemctl --user show"*) n=none ;;
   "launchctl bootstrap"*) ! grep -q leaving "$FAKE_RUN/$(basename "$3" .plist)" || n=none ;;
   "python3 "*urllib*) ;;
   "python3 "*) n=none ;;
 esac
 if [ -z "$n" ] && [ -n "$STOP_AT" ]; then
-  n=$(($(cat "$FAKE_RUN/step" 2>/dev/null) + 1)); echo "$n" > "$FAKE_RUN/step"
+  read -r n 2>/dev/null < "$FAKE_RUN/step" || :; n=$((n + 1)); echo "$n" > "$FAKE_RUN/step"
   if [ "$n" = "$STOP_AT" ] || [ "$n" = "$((STOP_AT + STOP_MORE))" ]; then
-    echo "$(basename "$0") $*" >> "$FAKE_RUN/stopped"
+    echo "${0##*/} $*" >> "$FAKE_RUN/stopped"
     if [ "$STOP_BY" = ONE ]; then kill -TERM "$(cat "$FAKE_RUN/pid")"  # the installer alone, as the app's Stop does
     elif [ "$STOP_BY" != HUP ]; then kill -"$STOP_BY" 0; /bin/sleep 5
     elif [ "$n" = "$STOP_AT" ]; then : > "$FAKE_RUN/close"; /bin/sleep 5
@@ -56,12 +56,12 @@ class StoppedInstallTest(scripts.Installs):
         super().setUp()
         self.shim('uname', scripts.UNAME % '"$FAKE_OS"')
         for name in ('mv', 'rm', 'cp', 'install'):
-            self.shim(name, STEP + 'PATH=/usr/bin:/bin; exec "$(basename "$0")" "$@"\n')
+            self.shim(name, STEP + 'PATH=/usr/bin:/bin; exec "${0##*/}" "$@"\n')
         self.shim('python3', STEP + (scripts.PYTHON % sys.executable).split('\n', 1)[1].replace('while :;', SAY + 'while :;'))
         self.shim('systemctl', STEP + killed.STEP_SYSTEMCTL.split('VERSION" 2>/dev/null)"; }\n', 1)[1].replace(
             'cp "$HOME/.local/share/switchboard/update/state.json" "$FAKE_RUN/seen"', ':'))
         self.shim('launchctl', STEP + killed.STEP_LAUNCHCTL.split('VERSION" 2>/dev/null)"; }\n', 1)[1])
-        self.shim('sleep', '#!/bin/sh\nPATH=/usr/bin:/bin; exec sleep 0.02\n')
+        self.shim('sleep', killed.STEP_SLEEP)
         self.kits = {v: self.kit(v, killed.WAITING_SERVER.replace('while True:', IGNORES + 'while True:')).parents[2] for v in (OLD, NEW, HALF)}
         for v, kit in self.kits.items():
             self.shim(f'hub-{v}', (scripts.HUB % v).replace('while :;', SAY + 'while :;'))
@@ -70,14 +70,14 @@ class StoppedInstallTest(scripts.Installs):
 
     def ignored(self, home, within=10.0):
         """{command line: the signals it ignores} of the parts that run from this home folder, once each has said so."""
-        end = time.time() + within
+        end = time.monotonic() + within
         while True:
             parts = self.parts(home)
             files = {line: home / f'run/ignores-{pid}' for pid, (parent, line) in parts.items() if parent not in parts}
             said = {line: f.read_text() if f.exists() else '' for line, f in files.items()}
-            if (len(files) == len(self.WHAT) and all(said.values())) or time.time() > end:
+            if (len(files) == len(self.WHAT) and all(said.values())) or time.monotonic() > end:
                 return said
-            time.sleep(0.1)
+            time.sleep(0.025)
 
     def stopped(self, mode, by, at, *, answers=False, half=False, more=0, fancy=False, args=()):
         """One install of 2.0.0 over 1.0.0, stopped at step `at`. half: an install of 1.5.0 was killed before it.
@@ -118,7 +118,7 @@ class StoppedInstallTest(scripts.Installs):
                                  stdin=end, stdout=end, stderr=end, env=dict(env, STOP_AT=str(at)), cwd=str(self.tmp))
             os.close(end)
             os.set_blocking(master, False)
-            out, limit = b'', time.time() + 120
+            out, limit = b'', time.monotonic() + 120
             while True:
                 done = p.poll() is not None
                 if master is not None:
@@ -135,7 +135,7 @@ class StoppedInstallTest(scripts.Installs):
                         os.killpg(p.pid, signal.SIGHUP)
                 if done:
                     break
-                if time.time() > limit:
+                if time.monotonic() > limit:
                     return 0, ['it never ended'], []
                 time.sleep(0.01)
             out, steps, wrong = out.decode(errors='replace'), int((run / 'step').read_text()), []
@@ -207,7 +207,7 @@ class StoppedInstallTest(scripts.Installs):
         for n in names:
             (run / n).write_text('down\n')
         # (of its own: two installs that look at one port at the same moment take each other for a program that has it, on a Mac)
-        ports = {f'SWITCHBOARD_{p}': str(free_port()) for p in ('PORT', 'HUB_PORT', 'DOWNLOADS_PORT')}
+        ports = {f'SWITCHBOARD_{p}': str(free_port(lease=self.addCleanup)) for p in ('PORT', 'HUB_PORT', 'DOWNLOADS_PORT')}
         env = dict(self.env, HOME=str(home), FAKE_OS=system, FAKE_MODE=mode, FAKE_RUN=str(run), FAKE_UNITS=str(units),
                    STOP_BY='ONE', STOP_MORE=str(more or 100000), SWITCHBOARD_INSTALL_CHECK_URL=(self.tmp / 'answer').as_uri(),
                    SWITCHBOARD_INSTALL_WAIT='2', SWITCHBOARD_SETTLE='12', SWITCHBOARD_RETRY_SLEEP='0', **ports)
@@ -291,7 +291,7 @@ class StoppedInstallTest(scripts.Installs):
         foreign.chmod(0o755)
         for n in names:
             (run / n).write_text('down\n')
-        ports = {f'SWITCHBOARD_{p}': str(free_port()) for p in ('PORT', 'HUB_PORT', 'DOWNLOADS_PORT')}
+        ports = {f'SWITCHBOARD_{p}': str(free_port(lease=self.addCleanup)) for p in ('PORT', 'HUB_PORT', 'DOWNLOADS_PORT')}
         env = dict(self.env, HOME=str(home), FAKE_OS=system, FAKE_MODE='plain', FAKE_RUN=str(run), FAKE_UNITS=str(units),
                    STOP_BY='ONE', STOP_MORE='100000', SWITCHBOARD_INSTALL_CHECK_URL=(self.tmp / 'answer').as_uri(),
                    SWITCHBOARD_INSTALL_WAIT='2', SWITCHBOARD_SETTLE='12', SWITCHBOARD_RETRY_SLEEP='0', **ports)

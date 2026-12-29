@@ -549,7 +549,7 @@ impl Session {
         matches!(self.agent.as_deref(), None | Some("") | Some("claude"))
     }
 
-    /// A Codex chat: no fresh start, handoff, compact, summary or Continue on.
+    /// A Codex chat. Use the helper’s controls for available actions.
     pub fn is_codex(&self) -> bool {
         self.agent.as_deref() == Some("codex")
     }
@@ -2091,6 +2091,14 @@ impl Snapshot {
         Some(list.iter().any(|f| f == feature))
     }
 
+    pub fn can_start_fresh(&self, s: &Session) -> bool {
+        self.agent_has(s, "fresh").unwrap_or_else(|| {
+            s.is_claude()
+                || (s.is_codex()
+                    && self.machine(&s.machine).is_some_and(|m| m.features.iter().any(|f| f == "codex_fresh")))
+        })
+    }
+
     /// Whether "Next message only" model switching is supported for `s` (#176).
     /// Uses per-agent `agent_features` when the helper sends it; on older helpers without
     /// `agent_features`, only ACP chats with `model_once` advertise it.
@@ -3292,6 +3300,28 @@ mod tests {
         // New helper with agent_features: obeys each agent's own capability list
         assert!(snap.supports_model_once(snap.session("new:s4").unwrap()));
         assert!(!snap.supports_model_once(snap.session("new:s5").unwrap()));
+    }
+
+    #[test]
+    fn fresh_uses_the_chats_own_controls() {
+        let raw: ApiSessions = serde_json::from_str(
+            r#"{"machines":[
+            {"name":"new","online":true,"agent_features":{"codex":["fresh"],"claude":[]},
+             "sessions":[{"sid":"cx","agent":"codex","status":"idle"},{"sid":"cl","agent":"claude","status":"idle"}]},
+            {"name":"legacy","online":true,"features":["codex_fresh"],
+             "sessions":[{"sid":"cx","agent":"codex","status":"idle"}]},
+            {"name":"denied","online":true,"features":["codex_fresh"],"agent_features":{"codex":[]},
+             "sessions":[{"sid":"cx","agent":"codex","status":"idle"}]},
+            {"name":"old","online":true,
+             "sessions":[{"sid":"cx","agent":"codex","status":"idle"},{"sid":"cl","agent":"claude","status":"idle"}]}
+        ]}"#,
+        )
+        .unwrap();
+        let snap = normalize(&raw, NOW);
+        let fresh = |key| snap.can_start_fresh(snap.session(key).unwrap());
+        assert!(fresh("legacy:cx") && !fresh("denied:cx"));
+        assert!(fresh("new:cx") && !fresh("new:cl"));
+        assert!(!fresh("old:cx") && fresh("old:cl"));
     }
 
     #[test]

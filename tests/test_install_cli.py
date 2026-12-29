@@ -98,6 +98,31 @@ esac''')
                 (self.home / 'stopped').unlink(missing_ok=True)
             path.unlink()
 
+    def test_undo_checks_all_units_before_stopping_and_resumes_after_first_move(self):
+        units = self.home / '.config/systemd/user'
+        wants = units / 'default.target.wants'
+        wants.mkdir(parents=True)
+        server = units / 'switchboard.service'
+        other = units / 'switchboard-downloads.service'
+        server.touch()
+        other.touch()
+        link = wants / other.name
+        link.symlink_to(server)
+        self.shim('systemctl', """
+case "$*" in
+  *show-environment*) exit 0 ;;
+  *FragmentPath*) echo "$HOME/.config/systemd/user/$6" ;;
+  *stop*) echo "$3" >> "$HOME/stopped" ;;
+esac""")
+        result = self.invoke('switchboard', 'stop-setup', 'systemd')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.home / 'stopped').exists())
+        server.rename(units / 'switchboard.service.setup-backup')
+        link.unlink()
+        result = self.invoke('switchboard', 'stop-setup', 'systemd')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual((self.home / 'stopped').read_text().strip(), other.name)
+
     def test_undo_cannot_stop_a_reused_plain_pid(self):
         run = self.home / '.local/share/switchboard/run'
         run.mkdir(parents=True)

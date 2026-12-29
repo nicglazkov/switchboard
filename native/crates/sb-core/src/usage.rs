@@ -456,13 +456,13 @@ pub fn top_view(u: Option<&ApiUsage>, limit: usize) -> TopView {
         return if machines == 0 {
             TopView::Hidden
         } else if able == 0 {
-            TopView::Note("Shows once a computer runs the current Switchboard helper.".into())
+            TopView::Note("Update a computer's helper to see this information.".into())
         } else if top.since.is_none() {
-            TopView::Note("Shows once a chat has replied, so the week's reset is known.".into())
+            TopView::Note("Waiting for your weekly reset time.".into())
         } else if pending > 0 {
-            TopView::Note("Reading this week's chats. The list shows in a few minutes.".into())
+            TopView::Note("Loading this week's chats. This may take a few minutes.".into())
         } else {
-            TopView::Note("No chat has used your plan yet this week.".into())
+            TopView::Note("No usage recorded for these chats this week.".into())
         };
     }
     let rows: Vec<TopRow> = all
@@ -489,12 +489,14 @@ pub fn top_view(u: Option<&ApiUsage>, limit: usize) -> TopView {
     let left = (100.0 - rows.iter().map(|r| r.share).sum::<f64>()).max(0.0);
     let rest = (others > 0 && left > 0.0)
         .then(|| (if others == 1 { "1 other chat".into() } else { format!("{others} other chats") }, share_pct(left)));
-    let mut foot = "Estimated from each chat's tokens. Chats outside Switchboard aren't counted.".to_string();
+    let mut foot = "Estimated from chat tokens. Excludes chats outside Switchboard.".to_string();
     let behind = machines - able;
     if behind == 1 {
-        foot.push_str(" 1 computer isn't counted until it runs the current Switchboard helper.");
+        foot.push_str(" One computer is missing from this estimate. Update its helper to include it.");
     } else if behind > 1 {
-        foot.push_str(&format!(" {behind} computers aren't counted until they run the current Switchboard helper."));
+        foot.push_str(&format!(
+            " {behind} computers are missing from this estimate. Update their helpers to include them."
+        ));
     }
     TopView::Rows { rows, rest, foot }
 }
@@ -536,40 +538,36 @@ pub fn account_note(u: Option<&ApiUsage>, now: f64) -> Option<(String, Tone)> {
     let count = |x: Option<f64>| x.filter(|v| v.is_finite()).unwrap_or(0.0) as i64;
     let Some(a) = u.account.as_ref() else {
         return Some(if u.account_support.is_none() {
-            ("Per-model limits, extra usage and usage by product need a newer Switchboard server.".into(), Tone::Ok)
+            ("Update the server to see model limits, extra usage and usage by product.".into(), Tone::Ok)
         } else if count(sup.machines) == 0 {
-            ("Add a computer to see your plan's limits.".into(), Tone::Ok)
+            ("Add a computer with a signed-in account to check plan limits.".into(), Tone::Ok)
         } else if count(sup.able) == 0 {
-            ("Per-model limits, extra usage and usage by product show once one computer runs the current Switchboard helper.".into(), Tone::Ok)
+            ("Update a helper to see model limits, extra usage and usage by product.".into(), Tone::Ok)
         } else if count(sup.online) == 0 {
-            ("No computer that can ask Claude Code is online, so plan details will show when one is.".into(), Tone::Ok)
+            ("No computer can check Claude Code usage right now. Connect one and refresh.".into(), Tone::Ok)
         } else {
-            ("Asking Claude Code for your plan's details. This takes a few seconds.".into(), Tone::Ok)
+            ("Checking your Claude plan. This may take a few seconds.".into(), Tone::Ok)
         });
     };
     let who = a.machine.as_deref().map(str::trim).filter(|m| !m.is_empty()).unwrap_or("a computer");
     let why = a.error.as_deref().map(str::trim).filter(|e| !e.is_empty());
     match (a.at, why) {
         (None, Some(e)) => {
-            Some((format!("Claude Code on {who} didn't give its usage: {e}. Refresh to try again."), Tone::Warn))
+            Some((format!("Couldn't check Claude Code usage on {who} ({e}). Refresh to try again."), Tone::Warn))
         }
         (None, None) => None,
         (Some(at), Some(e)) => Some((
-            format!("The last refresh on {who} failed ({e}), so plan details are from {}.", age_words(now - at)),
+            format!("Couldn't refresh usage on {who} ({e}). Showing figures from {}.", age_words(now - at)),
             Tone::Warn,
         )),
-        (Some(_), None) if a.available == Some(false) => Some((
-            format!("Claude Code on {who} isn't signed in with a Claude plan, so it has no plan limits to report."),
-            Tone::Ok,
-        )),
+        (Some(_), None) if a.available == Some(false) => {
+            Some((format!("No Claude plan is signed in on {who}. Check the account in Accounts."), Tone::Ok))
+        }
         (Some(at), None) if now - at >= ACCOUNT_STALE => Some((
             if count(sup.online) == 0 {
-                format!(
-                    "Plan details are from {}: no computer that can ask Claude Code is online.",
-                    age_words(now - at)
-                )
+                format!("Showing figures from {}. Connect a computer with Claude Code to refresh.", age_words(now - at))
             } else {
-                format!("Plan details are from {}. Refresh to ask {who} again.", age_words(now - at))
+                format!("Showing figures from {}. Refresh to check {who} again.", age_words(now - at))
             },
             Tone::Ok,
         )),
@@ -1027,7 +1025,7 @@ mod tests {
         assert_eq!((rows[0].share, rows[1].share), (60.0, 10.0));
         // what is not listed is one line, so the shares on show add up to all of it
         assert_eq!(rest, Some(("6 other chats".into(), "30%".into())));
-        assert_eq!(foot, "Estimated from each chat's tokens. Chats outside Switchboard aren't counted.");
+        assert_eq!(foot, "Estimated from chat tokens. Excludes chats outside Switchboard.");
     }
 
     #[test]
@@ -1060,16 +1058,16 @@ mod tests {
                 other => format!("{other:?}"),
             }
         };
-        assert_eq!(note(&|_| {}), "No chat has used your plan yet this week.");
-        assert!(note(&|t| t.able = Some(0.0)).contains("current Switchboard helper"));
-        assert!(note(&|t| t.pending = Some(1.0)).starts_with("Reading this week's chats"));
-        assert!(note(&|t| t.since = None).contains("week's reset is known"));
+        assert_eq!(note(&|_| {}), "No usage recorded for these chats this week.");
+        assert!(note(&|t| t.able = Some(0.0)).contains("Update a computer"));
+        assert!(note(&|t| t.pending = Some(1.0)).starts_with("Loading this week's chats"));
+        assert!(note(&|t| t.since = None).contains("weekly reset time"));
         assert_eq!(note(&|t| t.machines = Some(0.0)), "Hidden");
         // rows that say nothing usable are no rows
         let mut bad = top_row("a", "x", f64::NAN);
         bad.share = Some(40.0);
         let u = top(vec![bad, top_row("", "no id", 5.0), top_row("z", "zero", 0.0)], 100.0, 3.0);
-        assert_eq!(top_view(Some(&u), 5), TopView::Note("No chat has used your plan yet this week.".into()));
+        assert_eq!(top_view(Some(&u), 5), TopView::Note("No usage recorded for these chats this week.".into()));
     }
 
     #[test]
@@ -1077,10 +1075,10 @@ mod tests {
         let mut u = top(vec![top_row("a", "One", 5.0)], 5.0, 1.0);
         u.top.as_mut().unwrap().machines = Some(3.0);
         let TopView::Rows { foot, .. } = top_view(Some(&u), 5) else { panic!("no rows") };
-        assert!(foot.ends_with("1 computer isn't counted until it runs the current Switchboard helper."));
+        assert!(foot.ends_with("One computer is missing from this estimate. Update its helper to include it."));
         u.top.as_mut().unwrap().machines = Some(4.0);
         let TopView::Rows { foot, .. } = top_view(Some(&u), 5) else { panic!("no rows") };
-        assert!(foot.ends_with("2 computers aren't counted until they run the current Switchboard helper."));
+        assert!(foot.ends_with("2 computers are missing from this estimate. Update their helpers to include them."));
     }
 
     #[test]
@@ -1128,13 +1126,13 @@ mod tests {
         let now = 100_000.0;
         let note = |u: &ApiUsage| account_note(Some(u), now);
         let mut u = ApiUsage::default();
-        assert!(note(&u).unwrap().0.contains("newer Switchboard server"));
+        assert!(note(&u).unwrap().0.contains("Update the server"));
         u.account_support = sup(0.0, 0.0, 3.0);
-        assert!(note(&u).unwrap().0.contains("current Switchboard helper"));
+        assert!(note(&u).unwrap().0.contains("Update a helper"));
         u.account_support = sup(1.0, 0.0, 3.0);
-        assert!(note(&u).unwrap().0.contains("is online"));
+        assert!(note(&u).unwrap().0.contains("No computer can check"));
         u.account_support = sup(1.0, 1.0, 3.0);
-        assert!(note(&u).unwrap().0.starts_with("Asking Claude Code"));
+        assert!(note(&u).unwrap().0.starts_with("Checking your Claude plan"));
         u.account = Some(ApiAccount { at: Some(now - 60.0), machine: Some("studio".into()), ..Default::default() });
         assert_eq!(note(&u), None);
         u.account.as_mut().unwrap().error = Some("Claude Code took too long to answer".into());
@@ -1142,7 +1140,7 @@ mod tests {
         assert_eq!(t, Tone::Warn);
         assert_eq!(
             s,
-            "The last refresh on studio failed (Claude Code took too long to answer), so plan details are from 1 min ago."
+            "Couldn't refresh usage on studio (Claude Code took too long to answer). Showing figures from 1 min ago."
         );
         u.account = Some(ApiAccount {
             at: None,
@@ -1152,16 +1150,16 @@ mod tests {
         });
         assert_eq!(
             note(&u).unwrap().0,
-            "Claude Code on studio didn't give its usage: not signed in. Refresh to try again."
+            "Couldn't check Claude Code usage on studio (not signed in). Refresh to try again."
         );
         u.account =
             Some(ApiAccount { at: Some(now - 4.0 * 3600.0), machine: Some("studio".into()), ..Default::default() });
         u.account_support = sup(1.0, 1.0, 3.0);
-        assert_eq!(note(&u).unwrap().0, "Plan details are from 4 hr ago. Refresh to ask studio again.");
+        assert_eq!(note(&u).unwrap().0, "Showing figures from 4 hr ago. Refresh to check studio again.");
         u.account_support = sup(1.0, 0.0, 3.0);
-        assert!(note(&u).unwrap().0.ends_with("no computer that can ask Claude Code is online."));
+        assert!(note(&u).unwrap().0.ends_with("Connect a computer with Claude Code to refresh."));
         u.account = Some(ApiAccount { at: Some(now), available: Some(false), ..Default::default() });
-        assert!(note(&u).unwrap().0.contains("isn't signed in with a Claude plan"));
+        assert!(note(&u).unwrap().0.contains("No Claude plan is signed in"));
         assert_eq!(account_note(None, now), None);
     }
 

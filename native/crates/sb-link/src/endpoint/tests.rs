@@ -646,10 +646,10 @@ async fn a_device_on_the_roster_gets_an_own_stream_and_no_address() {
     let mut inc = timeout(LONG, m.owns.recv()).await.unwrap().unwrap();
     assert_eq!(inc.caller, on.id(), "the stream comes with who opened it");
     let mut buf = [0u8; 4];
-    inc.stream.read_exact(&mut buf).await.unwrap();
+    timeout(LONG, inc.stream.read_exact(&mut buf)).await.expect("ping never arrived").unwrap();
     assert_eq!(&buf, b"ping", "and with nothing of the first line left in it");
     inc.stream.write_all(b"pong").await.unwrap();
-    s.read_exact(&mut buf).await.unwrap();
+    timeout(LONG, s.read_exact(&mut buf)).await.expect("pong never arrived").unwrap();
     assert_eq!(&buf, b"pong");
 
     // the targets that lead to an address are refused: a member names none, whatever listens on this computer

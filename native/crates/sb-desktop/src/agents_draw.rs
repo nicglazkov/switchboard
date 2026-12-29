@@ -253,12 +253,14 @@ impl AgentsView {
         for f in self.agents(cx) {
             let ring = gpui::BoxShadow { spread_radius: px(2.), ..Theme::ring(t.accent) };
             let b = ui::line_btn(t, f.agent.key(), 32.)
+                .aria_label(f.name)
+                .aria_selected(f.agent == self.far.agent)
                 .child(crate::acct_ui::mark(t, f.agent, Color::Named(5), 16.))
                 .child(f.name)
                 .when(f.agent == self.far.agent, |d| d.shadow(vec![ring]).font_weight(FontWeight::SEMIBOLD));
             seg = seg.child(b.on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.pick_agent(f, cx))));
         }
-        let about = "Installs an agent on your computers, and signs in to it on each one from here.";
+        let about = "Choose an agent and the computers where you want to install it or sign in.";
         let mut col = div().flex().flex_col().gap(px(14.)).child(say(t, about)).child(seg);
         let app = self.app.read(cx);
         if self.off(app) {
@@ -271,7 +273,12 @@ impl AgentsView {
                     let go = move |_: &ClickEvent, _: &mut Window, cx: &mut gpui::App| {
                         crate::settings::open_machine_at(m.clone(), None, cx)
                     };
-                    div().flex().child(ui::line_btn(t, "ag-settings", 30.).child("Open Settings").on_click(go))
+                    div().flex().child(
+                        ui::line_btn(t, "ag-settings", 30.)
+                            .aria_label("Open Settings")
+                            .child("Open Settings")
+                            .on_click(go),
+                    )
                 }))
                 .into_any_element();
         }
@@ -396,7 +403,14 @@ impl AgentsView {
             return col
                 .child(note(t, "warn", t.bad, ui::wrap(why.clone())))
                 .when(self.far.agent == Agent::Codex, |d| d.child(codes_note(t)))
-                .child(div().flex().child(ui::line_btn(t, "ag-sign-again", 30.).child("Retry sign-in").on_click(again)))
+                .child(
+                    div().flex().child(
+                        ui::line_btn(t, "ag-sign-again", 30.)
+                            .aria_label("Retry sign-in")
+                            .child("Retry sign-in")
+                            .on_click(again),
+                    ),
+                )
                 .into_any_element();
         }
         let ended =
@@ -497,7 +511,7 @@ impl AgentsView {
                         .items_center()
                         .gap(px(8.))
                         .child(field)
-                        .child(ui::line_btn(t, "ag-code", 32.).child("Send code").on_click(go)),
+                        .child(ui::line_btn(t, "ag-code", 32.).aria_label("Send code").child("Send code").on_click(go)),
                 )
                 .children(wrong.map(|w| small(t, w).text_color(t.bad))),
         )
@@ -550,7 +564,11 @@ impl AgentsView {
                 None if self.has(m, app).can() => {
                     let id = SharedString::from(format!("ag-up-{name}"));
                     let up = cx.listener(move |v, _: &ClickEvent, _, cx| v.set_up(&name, cx));
-                    let b = ui::line_btn(t, id, 28.).child("Set up this computer").on_click(up).into_any_element();
+                    let b = ui::line_btn(t, id, 28.)
+                        .aria_label("Set up this computer")
+                        .child("Set up this computer")
+                        .on_click(up)
+                        .into_any_element();
                     col = col.child(row(format!("{} is online again.", m.label), Some(b)));
                 }
                 None if self.has(m, app) == Has::Away => {
@@ -576,7 +594,11 @@ impl AgentsView {
                     TurnIs::Next | TurnIs::Skipped => format!("{who} isn't signed in."),
                 };
                 let go = cx.listener(move |v, _: &ClickEvent, window, cx| v.sign_again(i, window, cx));
-                let b = ui::line_btn(t, ("ag-in", i), 28.).child("Sign in").on_click(go).into_any_element();
+                let b = ui::line_btn(t, ("ag-in", i), 28.)
+                    .aria_label("Sign in")
+                    .child("Sign in")
+                    .on_click(go)
+                    .into_any_element();
                 col = col.child(row(line, Some(b)));
             }
         }
@@ -606,7 +628,9 @@ impl AgentsView {
     fn foot(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
         let bar = div()
             .flex_none()
-            .h(px(52.))
+            .min_h(ui::font(52.))
+            .py(px(6.))
+            .flex_wrap()
             .px(px(16.))
             .flex()
             .items_center()
@@ -631,20 +655,27 @@ impl AgentsView {
                     go.on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.go(cx)))
                 };
                 bar.child(ui::spacer())
-                    .child(ui::line_btn(t, "ag-cancel", 30.).child("Cancel").on_click(close))
+                    .child(ui::line_btn(t, "ag-cancel", 30.).aria_label("Cancel").child("Cancel").on_click(close))
                     .child(go)
             }
             Step::Install => {
                 let busy = self.installing();
                 let stop = cx.listener(|v, _: &ClickEvent, _, cx| v.stop_installs(cx));
-                let go = ui::primary_btn(t, "ag-sign", 30.).child("Start signing in");
+                let go = ui::primary_btn(t, "ag-sign", 30.).aria_label("Start signing in").child("Start signing in");
                 let go = if busy {
                     go.opacity(ui::OFF).cursor_default()
                 } else {
                     go.on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.start_signing(cx)))
                 };
                 bar.child(ui::spacer())
-                    .when(busy, |d| d.child(ui::line_btn(t, "ag-stop", 30.).child("Stop installations").on_click(stop)))
+                    .when(busy, |d| {
+                        d.child(
+                            ui::line_btn(t, "ag-stop", 30.)
+                                .aria_label("Stop installations")
+                                .child("Stop installations")
+                                .on_click(stop),
+                        )
+                    })
                     .child(go)
             }
             Step::Sign => {
@@ -661,13 +692,26 @@ impl AgentsView {
                 let again = cx.listener(move |v, _: &ClickEvent, window, cx| v.sign_again(i, window, cx));
                 bar.when(self.may_hide(), |d| d.child(ui::ghost(t, "ag-term", Some(word), Some("term")).on_click(term)))
                     .child(ui::spacer())
-                    .when(more, |d| d.child(ui::line_btn(t, "ag-skip", 30.).child("Skip this sign-in").on_click(skip)))
+                    .when(more, |d| {
+                        d.child(
+                            ui::line_btn(t, "ag-skip", 30.)
+                                .aria_label("Skip this sign-in")
+                                .child("Skip this sign-in")
+                                .on_click(skip),
+                        )
+                    })
                     // (the card has its own, but the terminal lies over it)
                     .when(failed && self.term && self.live.tab.is_some(), |d| {
-                        d.child(ui::line_btn(t, "ag-term-again", 30.).child("Retry sign-in").on_click(again))
+                        d.child(
+                            ui::line_btn(t, "ag-term-again", 30.)
+                                .aria_label("Retry sign-in")
+                                .child("Retry sign-in")
+                                .on_click(again),
+                        )
                     })
                     .child(
                         ui::line_btn(t, "ag-end", 30.)
+                            .aria_label(if failed { "Finish later" } else { "Cancel sign-in" })
                             .child(if failed { "Finish later" } else { "Cancel sign-in" })
                             .on_click(stop),
                     )
@@ -677,7 +721,8 @@ impl AgentsView {
                 let on = app.snap.machines.iter().filter(|m| self.ticks.contains(&m.name));
                 let all = on.into_iter().all(|m| self.ready(m, app));
                 let word = if all { "Close" } else { "Finish later" };
-                bar.child(ui::spacer()).child(ui::primary_btn(t, "ag-close", 30.).child(word).on_click(close))
+                bar.child(ui::spacer())
+                    .child(ui::primary_btn(t, "ag-close", 30.).aria_label(word).child(word).on_click(close))
             }
         }
     }
@@ -749,6 +794,7 @@ fn terminal(t: &Theme, tab: gpui::Entity<crate::term::TermTab>) -> Div {
 
 impl Render for AgentsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(px(16. * ui::text_scale(self.app.read(cx).settings.ui_text_scale)));
         let t = Theme::get(cx);
         // A terminal takes the height there is; everything else scrolls.
         let fills = match self.step {

@@ -280,7 +280,7 @@ class Gateway:
     - an alert's words are sealed for the one phone (pushcrypto.seal_push) when that phone gave its key, and
       left out when it did not: the phone then shows a fixed sentence;
     - a Live Activity's state goes as numbers and state words, with no chat title and no link;
-    - the value that lets a later alert replace an earlier one is a keyed hash, not the chat's id.
+    - the collapse value is a random alert ID or a keyed hash.
     gateway/README.md has the wire format.
 
     `recipient(token)` answers the phone's 32 byte X25519 public key (bytes, or base64url text), or None."""
@@ -410,6 +410,9 @@ class Gateway:
         return self._run(b)
 
     def _collapse(self, v):
+        # A fresh, random alert ID already names just this notification.
+        if isinstance(v, str) and re.fullmatch(r'chat3-[0-9a-f]{32}', v):
+            return v
         return _b64(hmac.new(self._collapse_key, str(v).encode(), hashlib.sha256).digest()[:16])
 
     def push_clear(self, token, collapse, before, sandbox=None):

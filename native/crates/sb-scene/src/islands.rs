@@ -14,6 +14,7 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::camera::Camera;
 use crate::flags::{self, BIG as CLOTH_BIG, HALF, POLE};
+use crate::harbor::Season;
 use crate::look;
 use crate::math::{M4, V3, hex, v3};
 use crate::model::{self, Drawn, Model, Node, Paint, stand};
@@ -469,6 +470,8 @@ pub struct Islands {
     beam_on: Spring,
     spin: Spring,
     hour: Spring,
+    spring: Spring,
+    autumn: Spring,
     winter: Spring,
     pan: Spring,
     laid: Vec<Laid>,
@@ -1051,6 +1054,8 @@ impl Islands {
             beam_on: one(16.),
             spin: one(4.5),
             hour: one(2.6),
+            spring: one(5.),
+            autumn: one(5.),
             winter: one(5.),
             pan: one(15.),
             laid: vec![],
@@ -1084,7 +1089,9 @@ impl Islands {
             Step::Chat | Step::Done => 1.,
         };
         g.to(&mut self.hour, hour, 0.);
-        g.to(&mut self.winter, yes(s.winter), 0.);
+        g.to(&mut self.spring, yes(s.season == Season::Spring), 0.);
+        g.to(&mut self.autumn, yes(s.season == Season::Autumn), 0.);
+        g.to(&mut self.winter, yes(s.season == Season::Winter), 0.);
         let copied = if s.copied.is_finite() { s.copied.clamp(0., 1.) } else { 0. };
         for (i, r) in self.rise.iter_mut().enumerate() {
             g.to(r, if install { (copied * 5. - i as f32).clamp(0., 1.) } else { 1. }, 0.);
@@ -1233,7 +1240,7 @@ impl Islands {
         if now {
             (self.time, self.end, self.rate) = (0., 0., 0.);
         } else if new {
-            let wind = WIND[usize::from(s.winter)];
+            let wind = WIND[usize::from(s.season == Season::Winter)];
             self.end = self.end.max(((self.time + wind) / LOOP).ceil() * LOOP);
         }
         if now {
@@ -1258,6 +1265,8 @@ impl Islands {
             &mut self.beam_on,
             &mut self.spin,
             &mut self.hour,
+            &mut self.spring,
+            &mut self.autumn,
             &mut self.winter,
             &mut self.pan,
             &mut self.mast.on,
@@ -1336,7 +1345,7 @@ impl Islands {
     }
 
     fn look(&self) -> Look {
-        Look::at(self.hour.v, self.winter.v)
+        Look::at_seasons(self.hour.v, self.spring.v, self.autumn.v, self.winter.v)
     }
 
     /// How far into the sway it is, as an angle.
@@ -1788,6 +1797,20 @@ pub fn line_up(s: &Setup, still: &Still, view: &View) -> [f32; 4] {
 mod tests {
     use super::*;
     use crate::state::Flag;
+
+    #[test]
+    fn setup_changes_season_without_motion_or_leftover_snow() {
+        let mut scene = Islands::default();
+        for (season, spring, autumn, winter) in [
+            (Season::Winter, 0., 0., 1.),
+            (Season::Spring, 1., 0., 0.),
+            (Season::Autumn, 0., 1., 0.),
+            (Season::Summer, 0., 0., 0.),
+        ] {
+            scene.apply(&Setup { step: Step::Open, season, ..Default::default() }, true);
+            assert_eq!(scene.look(), Look::at_seasons(0.08, spring, autumn, winter));
+        }
+    }
 
     #[test]
     fn a_hand_turns_and_nears_the_camera_and_the_steps_look_the_same_without_one() {

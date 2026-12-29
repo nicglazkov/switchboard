@@ -265,11 +265,18 @@ fn trees(
 const BY: [(&str, &str); 3] = [("", "All chats"), ("you", "Your chats"), ("claude", sb_core::model::SENT_BY)];
 const PAGE: usize = 200;
 /// Messages can be narrowed to one agent, and to what was said lately (days).
-const AGENTS: [(&str, &str); 3] = [("", "All agents"), ("claude", "Claude Code"), ("codex", "Codex")];
+const AGENTS: [(&str, &str); 6] = [
+    ("", "All agents"),
+    ("claude", "Claude Code"),
+    ("codex", "Codex"),
+    ("antigravity", "Antigravity"),
+    ("opencode", "OpenCode"),
+    ("copilot", "GitHub Copilot"),
+];
 const SINCE: [(&str, &str); 5] =
     [("", "Any time"), ("1", "Last 24 hours"), ("7", "Last 7 days"), ("30", "Last 30 days"), ("365", "Last year")];
 const NAMES_HINT: &str = "Search chat names, folders and prompts";
-const SAID_HINT: &str = "Search messages in Claude Code and Codex chats";
+const SAID_HINT: &str = "Search chat messages";
 
 /// Opens the browser, or brings it forward when it is open.
 pub fn open(cx: &mut App) {
@@ -1175,6 +1182,7 @@ impl BrowserView {
                     ui::line_btn(t, "br-compact-cost", 30.)
                         .px(px(12.))
                         .text_size(crate::ui::font(12.5))
+                        .aria_label("See what it costs")
                         .child("See what it costs")
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.compact_cost(&h2, cx))),
                 ),
@@ -1190,6 +1198,7 @@ impl BrowserView {
                     ui::line_btn(t, "br-compact-retry", 30.)
                         .px(px(12.))
                         .text_size(crate::ui::font(12.5))
+                        .aria_label("Try again")
                         .child("Try again")
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.compact_cost(&h2, cx))),
                 ),
@@ -1243,6 +1252,7 @@ impl BrowserView {
                             ui::line_btn(t, "br-compact-x", 32.)
                                 .px(px(12.))
                                 .text_size(crate::ui::font(12.5))
+                                .aria_label("Cancel")
                                 .child("Cancel")
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.compact = None;
@@ -1301,6 +1311,7 @@ impl BrowserView {
                     ui::primary_btn(t, "br-rn-save", 32.)
                         .px(px(12.))
                         .text_size(crate::ui::font(12.5))
+                        .aria_label("Save")
                         .child("Save")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_name(cx))),
                 )
@@ -1669,6 +1680,7 @@ fn history_detail_width(width: f32, embedded: bool) -> f32 {
 
 impl Render for BrowserView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(px(16. * ui::text_scale(self.app.read(cx).settings.ui_text_scale)));
         let body = self.body(window, cx);
         if self.embedded {
             // Inside the main window, which has its own frame and title bar.
@@ -1990,6 +2002,7 @@ impl BrowserView {
                             .px(px(12.))
                             .text_size(crate::ui::font(12.5))
                             .child(ui::icon("search", 13., t.dim))
+                            .aria_label("Search the messages too")
                             .child("Search the messages too")
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.show_said(true, window, cx))),
                     ),

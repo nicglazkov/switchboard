@@ -61,7 +61,7 @@ def _ghost_has_label(args):
 
 
 def _empty_name(value):
-    return not value or re.fullmatch(r'(?:"\s*"(?:\.into\(\)|\.to_string\(\))?|(?:String|SharedString)::new\(\))', value)
+    return not value or re.fullmatch(r'(?:"\s*"(?:\.into\(\)|\.to_string\(\)|\.to_owned\(\))?|(?:String|SharedString)::new\(\))', value)
 
 
 def _missing_names(source):
@@ -89,7 +89,7 @@ def _missing_names(source):
             # A text button has a native text child. Icon and keyboard hints alone are silent.
             if name == 'ui::ghost' and _ghost_has_label(args):
                 continue
-            if 'on_click' in fields and not any(
+            if ('on_click' in fields or 'on_mouse_up' in fields) and not any(
                     key == 'child' and value and not re.match(
                         r'(?:ui::(?:icon|kbd|kbd_in|spinner)|div|svg)\s*\(|"\s*"$', value)
                     for key, value in methods):
@@ -130,7 +130,7 @@ class DesktopA11yTest(unittest.TestCase):
         for file, ids in {
             "sheetquick.rs": ("attach-{name}", "cancel-files", "quick-other-account", "quick-target",
                               "hb-start", "hb-more"),
-            "voice/mod.rs": ("voice-choice", "voice-helper"),
+            "voice/mod.rs": ("call-count", "voice-helper"),
             "settings_projects.rs": ("project-{revision}-{index}",),
             "waiting.rs": ("wt-open",),
             "lanes.rs": ("fo-moved-{fid1}", "fo-orig-{fid2}", "fo-both-moved-{fid3}", "fo-both-orig-{fid4}"),
@@ -192,6 +192,7 @@ class DesktopA11yTest(unittest.TestCase):
             'ui::line_btn(t, id, 30.).child(ui::icon("x", 12., ink)).on_click(close)',
             'ui::primary_btn(t, id, 30.).aria_label(" ").on_click(send)',
             'ui::seg_btn(t, id, on, false).on_click(select)',
+            'ui::line_btn(t, id, 30.).child(ui::icon("x", 12., ink)).on_mouse_up(button, close)',
             'div().id("thing").on_click(handle) // .aria_label("Comment")',
             'ui::focusable(div().id(id), t).role(Role::Button)',
             'InputState::new(window, cx)',
@@ -199,6 +200,7 @@ class DesktopA11yTest(unittest.TestCase):
             'crate::ui::icon_btn(t, id, "plus", 24.)',
             'div().id("stop").tab_index(0).on_key_down(choose)',
             'div().id("stop").aria_label("".into()).on_click(choose)',
+            'ui::icon_btn(t, id, "close", 20.).aria_label(" ".to_owned())',
             'TextareaState::new(window, cx).placeholder(" ")',
             'ui::ghost(t, ("up", i), None, Some("back")).on_click(go)',
             'ui::ghost(t, id, Some(" "), Some("back")).on_click(go)',
@@ -211,6 +213,16 @@ class DesktopA11yTest(unittest.TestCase):
             'div().id(id).aria_label(format!("Open ({title})")).on_click(open)',
         ):
             self.assertEqual(list(_missing_names(source)), [], source)
+
+    def test_chat_modes_and_status_are_named_even_in_a_narrow_window(self):
+        term = (DESKTOP / 'term/mod.rs').read_text(encoding='utf-8')
+        modes = term.split('fn view_buttons(', 1)[1].split('fn chat_wait(', 1)[0]
+        for token in ('Role::TabList', 'Role::Tab)', '.aria_label(label)', '.aria_selected(selected)',
+                      'button("Chat", true)', 'button("Terminal", false)'):
+            self.assertIn(token, modes)
+        page = (DESKTOP / 'chatpage.rs').read_text(encoding='utf-8')
+        self.assertIn('ui::spoken("chat-status"', page)
+        self.assertIn('.aria_label("Review changes and compare pictures")', page)
 
     def test_keyboard_navigation_reaches_chat_and_new_chat_controls(self):
         view = (DESKTOP / 'view.rs').read_text(encoding='utf-8')

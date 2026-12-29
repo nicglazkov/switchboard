@@ -49,6 +49,17 @@ class Chats(CodexBase):
         os.utime(p, (at, at))
         return p
 
+    def test_retry_is_still_working_and_only_the_final_failure_is_shown(self):
+        lines = [ev('task_started'), ev('error', 1, message='Reconnecting', will_retry=True),
+                 ev('turn_failed', 2, codex_error_info='unauthorized')]
+        raw = [json.dumps(row).encode() for row in lines]
+        for style in ('items', 'events'):
+            self.assertTrue(self.sb.codex_working(raw[:2], style))
+            self.assertEqual(self.sb.codex_items(enumerate(raw[:2]), style), [])
+            self.assertFalse(self.sb.codex_working(raw, style))
+            items = self.sb.codex_items(enumerate(raw), style)
+            self.assertEqual([(i['what'], i['text']) for i in items], [('error', 'Sign in again.')])
+
     def rpc(self, verb, sid=SID_X, ok=True, **kw):
         r = self.sb.rpc(dict({'verb': verb, 'sid': sid}, **kw), NOW, agents=[])
         self.assertEqual(r['ok'], ok, r)
@@ -164,7 +175,9 @@ class ChatView(Chats):
         name = lambda r: [i['text'][:7].strip('z') or 'said' for i in r['items']]
         seen, end = name(r), r['end']
         while r['more']:
+            before = r['start']
             r = self.rpc('transcript', before=r['start'])
+            self.assertTrue(0 <= r['start'] < before)
             seen = name(r) + seen
         self.assertEqual(seen, [k for i in range(120) for k in (f'ask {i}', 'said')])
         cursor, replay = 0, []

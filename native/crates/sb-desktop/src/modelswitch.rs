@@ -580,13 +580,10 @@ impl ModelSwitch {
         }
     }
 
-    /// A sub-chat can start here. One can't have its own, and an older server or helper would start a plain chat.
+    /// An older server or helper would start a plain chat.
     fn takes_subs(&self, cx: &App) -> bool {
         let snap = &self.app.read(cx).snap;
-        self.session(cx)
-            .filter(|s| s.parent.is_none())
-            .and_then(|s| snap.machine(&s.machine))
-            .is_some_and(|m| handover::takes_subs(&snap.features, m))
+        self.session(cx).and_then(|s| snap.machine(&s.machine)).is_some_and(|m| handover::takes_subs(&snap.features, m))
     }
 
     /// A box to write in. It belongs to this window, so it is made when its step opens.
@@ -1416,6 +1413,7 @@ impl ModelSwitch {
                             ui::line_btn(t, "ms-finish-interrupted", 26.)
                                 .px(px(8.))
                                 .text_size(crate::ui::font(12.))
+                                .aria_label("Finish switch")
                                 .child("Finish switch")
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.recover(m1.clone(), sid1.clone(), "finish", cx);
@@ -1557,6 +1555,32 @@ impl ModelSwitch {
             // Every button shares one provider list, including the models hidden under More.
             let g = std::rc::Rc::new(g);
             let selected = g.next(s).filter(|_| g.same);
+            if g.same {
+                let note = match g.agent {
+                    Agent::OpenCode | Agent::Copilot => {
+                        Some("Switchboard can’t change effort or permission mode for this agent.")
+                    }
+                    Agent::Antigravity => Some("Switchboard can’t change permission mode for this agent."),
+                    Agent::Codex => Some("Use Terminal to answer Codex questions and permission requests."),
+                    _ => None,
+                };
+                if let Some(text) = note {
+                    rows.push(
+                        ui::wrap(text).pl(px(31.)).text_size(crate::ui::font(12.)).text_color(t.dim).into_any_element(),
+                    );
+                }
+                if !matches!(g.agent, Agent::OpenCode | Agent::Copilot)
+                    && selected.is_some_and(|m| !m.id.is_empty() && m.efforts.is_empty())
+                {
+                    rows.push(
+                        ui::wrap("No effort choices were reported for this model.")
+                            .pl(px(31.))
+                            .text_size(crate::ui::font(12.))
+                            .text_color(t.dim)
+                            .into_any_element(),
+                    );
+                }
+            }
             let next = selected.filter(|m| !m.efforts.is_empty()).map(|m| &m.id);
             let open = self.more.contains(&g.agent);
             for (i, m) in g.models.iter().enumerate().filter(|(_, m)| open || !m.more) {
@@ -1658,7 +1682,6 @@ impl ModelSwitch {
                     this.app.update(cx, |_, cx| cx.emit(AppEvent::Subs(key)));
                 }))
         });
-        // (a sub-chat can't have its own)
         let sub = self.takes_subs(cx).then(|| {
             let row = div()
                 .id("ms-sub")
@@ -1691,7 +1714,7 @@ impl ModelSwitch {
         });
         let line = || div().h(px(1.)).mx(px(8.)).bg(t.line);
         let head = div().p(px(8.)).pb_0().flex().flex_col().children(ties).child(current).child(line().mt(px(6.)));
-        let upgrade = (sub.is_none() && self.session(cx).is_some_and(|s| s.parent.is_none())).then(|| {
+        let upgrade = (sub.is_none() && self.session(cx).is_some()).then(|| {
             ui::wrap("Update Switchboard on this computer and at home to start sub-chats.")
                 .text_size(crate::ui::font(12.))
                 .text_color(t.dim)
@@ -3160,6 +3183,16 @@ mod tests {
         .unwrap();
         news(cx);
         w.update(cx, |s, _, cx| assert!(matches!(s.step, Step::Sub(_)) && s.said(cx) == "Write the tests")).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_child_can_have_a_child(cx: &mut gpui::TestAppContext) {
+        let w = open(serde_json::json!({"parent":{"machine":"studio","sid":"p1"}}), cx);
+        w.update(cx, |s, _, cx| {
+            assert!(s.session(cx).unwrap().parent.is_some());
+            assert!(s.takes_subs(cx));
+        })
+        .unwrap();
     }
 
     #[gpui::test]

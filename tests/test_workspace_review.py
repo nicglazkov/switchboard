@@ -28,6 +28,21 @@ class DesktopReview(unittest.TestCase):
         with self.assertRaises(ValueError):
             list(review['groups']('not a key', 'studio/x'))
 
+    def test_matched_text_sizes_do_not_overwrite_each_other(self):
+        review = runpy.run_path(str(SCRIPT))
+        args = (('desk/c', 'desk/x'), ['900x600'], ['harbor-dark'])
+        base = list(review['plan'](*args))
+        seen = set()
+        for scale in (100, 115, 130, 150):
+            rows = list(review['plan'](*args, text_size=scale))
+            self.assertEqual([r[4:] for r in rows], [r[4:] for r in base])
+            names = {r[3] for r in rows}
+            self.assertTrue(seen.isdisjoint(names))
+            seen.update(names)
+        self.assertEqual(len(seen), 240)
+        with self.assertRaises(ValueError):
+            list(review['plan'](*args, text_size=90))
+
     def test_full_size_links_and_missing_images(self):
         review = runpy.run_path(str(SCRIPT))
         frames = list(review['plan'](('studio/c', 'studio/x'), ['900x600'], ['graphite-light']))[:20]

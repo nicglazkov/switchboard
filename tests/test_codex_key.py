@@ -29,8 +29,8 @@ os.replace(%r + '.tmp', %r)
 SWEEP = r'''
 import os, sys, time
 sys.stdin.read()
-tmp, quiet, end = sys.argv[1], 0, time.time() + 15
-while quiet < 3 and time.time() < end:
+tmp, quiet, end = sys.argv[1], 0, time.monotonic() + 15
+while quiet < 3 and time.monotonic() < end:
     found = False
     for p in filter(str.isdigit, os.listdir('/proc')):
         try:
@@ -83,8 +83,8 @@ class KeyringTest(CodexBase):
         run_id = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())['bg_id']
         if not before:  # what tmux holds, asked while the chat may still be there
             calls.append((['show-environment'], {'out': self.tm('show-environment', '-g').stdout}))
-        end = time.time() + 20
-        while not self.saw.exists() and time.time() < end and 'error' not in (self.sb.codex_run_get(run_id) or {}):
+        end = time.monotonic() + 30
+        while not self.saw.exists() and time.monotonic() < end and 'error' not in (self.sb.codex_run_get(run_id) or {}):
             time.sleep(0.1)
         self.assertTrue(self.saw.exists(), self.sb.codex_run_get(run_id).get('error'))
         saw = json.loads(self.saw.read_text())

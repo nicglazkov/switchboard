@@ -182,6 +182,7 @@ pub struct ChatPage {
     page: Page,
     pub terminal: Option<gpui::WeakEntity<crate::term::TermTab>>,
     pub terminal_wait: Option<&'static str>,
+    pub terminal_epoch: Option<u64>,
     asks: Vec<ApiRequest>,
     /// Guards the Allow/Deny cards against a double click or a new card swapping in under the pointer (#674).
     quiet: ui::Quiet<Vec<String>>,
@@ -206,6 +207,7 @@ pub struct ChatPage {
     names: Option<(String, Vec<String>)>,
     listing: bool,
     reading: bool,
+    board_at_read: Option<(f64, Lamp, u32, bool)>,
     refresh_after_read: bool,
     reading_older: bool,
     transcript_generation: u64,
@@ -279,6 +281,7 @@ impl ChatPage {
             page: Page::default(),
             terminal: None,
             terminal_wait: None,
+            terminal_epoch: None,
             asks: Vec::new(),
             quiet: ui::Quiet::default(),
             request: None,
@@ -295,6 +298,7 @@ impl ChatPage {
             names: None,
             listing: false,
             reading: false,
+            board_at_read: None,
             refresh_after_read: false,
             reading_older: false,
             transcript_generation: 0,
@@ -548,6 +552,13 @@ impl ChatPage {
 
     // ---------- reading ----------
 
+    // A whole turn can start and finish between ticks. Compare with the board when the
+    // last read started, so even a change during that read gets picked up.
+    fn board_activity(&self, cx: &App) -> Option<(f64, Lamp, u32, bool)> {
+        let s = self.session(cx)?;
+        Some((s.active, s.lamp(AppState::now()), s.queued, self.app.read(cx).link_up() && !self.away(cx)))
+    }
+
     fn tick(&mut self, cx: &mut Context<Self>) {
         if !self.here(cx) {
             return;
@@ -570,7 +581,7 @@ impl ChatPage {
         self.looks = self.looks.saturating_add(1);
         let pending = self.page.out().iter().any(|s| s.state != SendState::Unsure || self.calm < CALM_LOOKS);
         let moving = working || self.asking(cx) || pending || !self.asks.is_empty();
-        if moving || self.looks >= SLOW_LOOKS {
+        if moving || self.looks >= SLOW_LOOKS || self.board_activity(cx) != self.board_at_read {
             self.read(cx);
         }
     }
@@ -675,6 +686,7 @@ impl ChatPage {
             return;
         }
         self.reading = true;
+        self.board_at_read = self.board_activity(cx);
         self.looks = 0;
         let core = self.core.clone();
         let after = self.page.after();
@@ -992,6 +1004,51 @@ impl ChatPage {
         self.send_now(cx);
     }
 
+    fn supports_wait(&self, cx: &App) -> bool {
+        let app = self.app.read(cx);
+        let Some(s) = self.session(cx) else { return false };
+        let Some(m) = app.snap.machine(&self.machine) else { return false };
+        self.terminal.is_none()
+            && app.live
+            && app.away().is_none()
+            && app.snap.features.iter().any(|f| f == "wait_awake")
+            && m.features.iter().any(|f| f == "wait_awake")
+            && m.features.iter().any(|f| f == "answer")
+            && (s.kind != sb_core::model::Kind::Terminal || matches!(s.status.as_deref(), None | Some("stopped")))
+            && (s.is_claude() || s.is_codex() || (s.is_acp() && m.features.iter().any(|f| f == "acp_wait_awake")))
+    }
+
+    fn can_wait(&self, cx: &App) -> bool {
+        self.can_send(cx)
+            && self.supports_wait(cx)
+            && !self.typed.trim().is_empty()
+            && self.typed.trim().chars().count() <= talk::SAY_MAX
+            && !self.rest.as_ref().is_some_and(|r| r.going || r.no_message.is_some())
+            && !needs_terminal(&self.typed)
+            && self.wake_draft.is_none()
+            && (self.away(cx)
+                || self.working(cx)
+                || self.asking(cx)
+                || !self.asks.is_empty()
+                || self.session(cx).is_some_and(|s| !s.alive))
+    }
+
+    fn send_when_ready(&mut self, cx: &mut Context<Self>) {
+        if !self.can_wait(cx) {
+            return;
+        }
+        if self.app.read(cx).typed(&self.chat()).map(str::trim) != Some(self.typed.trim()) {
+            self.error = Some("The draft changed. Check the chat.".into());
+            return cx.notify();
+        }
+        let Some(s) = self.page.wait_send(&self.typed) else { return };
+        self.typed.clear();
+        self.put = Some(String::new());
+        self.to_end = true;
+        self.post(s, cx);
+        self.keep(cx);
+    }
+
     /// Sends what is in the box; a sleeping chat wakes up with it.
     pub fn send_now(&mut self, cx: &mut Context<Self>) {
         if !self.can_send(cx) {
@@ -1047,6 +1104,11 @@ impl ChatPage {
             return;
         }
         let Some(s) = self.page.send_again() else { return };
+        if s.id.starts_with("wait-") && !self.supports_wait(cx) {
+            self.page.sent(&s.id, Outcome::Unsure);
+            self.error = Some("Reconnect and check the waiting message in the chat where you wrote it.".into());
+            return cx.notify();
+        }
         // (its computer may have forgotten the id by now, and would take it as a new message)
         let old = |u: &talk::Unsent| u.id == s.id && AppState::now() - u.at > talk::SAME_MESSAGE;
         if self.app.read(cx).unsent(&self.chat()).iter().any(old) {
@@ -1081,6 +1143,8 @@ impl ChatPage {
         });
         self.mine.insert(s.id.clone());
         if let Some(tab) = self.terminal.clone() {
+            // Bind the send to the displayed prompt before waiting for the draft to reach disk.
+            let owner = (cx.entity().entity_id(), self.terminal_epoch, self.agent);
             cx.spawn(async move |this, cx| {
                 let ready = cx.background_executor().spawn(async move { crate::save::before_send(saved) }).await;
                 let mut written = false;
@@ -1094,7 +1158,9 @@ impl ChatPage {
                     })
                     .await;
                     if says == Some(false) {
-                        written = tab.update(cx, |t, cx| t.chat_input(&chat, epoch, &s.text, cx)).unwrap_or(false);
+                        written = tab
+                            .update(cx, |t, cx| t.owns_input(owner, cx) && t.chat_input(&chat, epoch, &s.text, cx))
+                            .unwrap_or(false);
                     }
                 }
                 // A hub acknowledgment says only that bytes reached the hub. Wait for the transcript.
@@ -1126,7 +1192,7 @@ impl ChatPage {
                 Ok(()) => cx.background_executor().spawn(async move { c.message(&m, &sid, &s.text, &s.id) }).await,
             };
             let how = match res {
-                Ok(Some(job)) => Self::follow(core, job, &app, &home, cx).await,
+                Ok(Some(job)) => Self::follow(core, job, &app, &home, id.starts_with("wait-"), cx).await,
                 other => talk::outcome(&other),
             };
             // (the page may be closed by now: what became of it is kept for the next one)
@@ -1144,9 +1210,12 @@ impl ChatPage {
         job: String,
         app: &Entity<AppState>,
         home: &str,
+        waiting: bool,
         cx: &mut gpui::AsyncApp,
     ) -> Outcome {
-        for _ in 0..JOB_LOOKS {
+        // A guarded message can spend 15 minutes waiting for its chat.
+        let (looks, delay) = if waiting { (192, 5000) } else { (JOB_LOOKS, 800) };
+        for _ in 0..looks {
             if !app.update(cx, |a, _| a.chat_home() == home) {
                 return Outcome::Unsure;
             }
@@ -1156,7 +1225,8 @@ impl ChatPage {
                     if !app.update(cx, |a, _| a.chat_home() == home) {
                         return Outcome::Unsure;
                     }
-                    if let Some(how) = talk::job_outcome(&j) {
+                    let outcome = if waiting { talk::waiting_job_outcome(&j) } else { talk::job_outcome(&j) };
+                    if let Some(how) = outcome {
                         return how;
                     }
                 }
@@ -1164,7 +1234,7 @@ impl ChatPage {
                 Err(CoreError::Server { status: 404, .. }) => return Outcome::Unsure,
                 Err(_) => {}
             }
-            cx.background_executor().timer(Duration::from_millis(800)).await;
+            cx.background_executor().timer(Duration::from_millis(delay)).await;
         }
         Outcome::Unsure
     }
@@ -1340,6 +1410,7 @@ impl ChatPage {
             .gap(px(10.))
             .border_b_1()
             .border_color(t.line)
+            .child(ui::spoken("chat-status", self.terminal_wait.filter(|_| word == "Waiting").unwrap_or(word)))
             .child(crate::acct_ui::outline_mark(t, self.whose(cx), 18., t.dim))
             .child(
                 ui::line(format!("{} on {}", self.whose(cx).name(), self.label(cx)))
@@ -1349,6 +1420,7 @@ impl ChatPage {
             )
             .child(
                 ui::line_btn(t, "chat-evidence", 28.)
+                    .aria_label("Review changes and compare pictures")
                     .tooltip(ui::tip("Run checks, get a second opinion or compare pictures"))
                     .child(if tight { "Review" } else { "Review & pictures" })
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1592,9 +1664,13 @@ impl ChatPage {
             .when(signed_out && !can && !held, |d| d.child(small(t, talk::NO_SIGN_IN)))
             // (it only leads there: turning it on is a click on the switch itself)
             .when(answers, |d| {
-                d.child(ui::line_btn(t, "chat-answers", 30.).child("Open Settings").on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| crate::settings::open_answers(this.machine.clone(), who, cx),
-                )))
+                d.child(
+                    ui::line_btn(t, "chat-answers", 30.).aria_label("Open Settings").child("Open Settings").on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            crate::settings::open_answers(this.machine.clone(), who, cx)
+                        }),
+                    ),
+                )
             })
     }
 
@@ -1774,6 +1850,7 @@ impl ChatPage {
         let active = self.app.read(cx).delivering.contains(&s.id);
         let word = match s.state {
             SendState::Unsure if active => "Sending",
+            SendState::Going if s.id.starts_with("wait-") => "Waiting for the chat to be awake and idle",
             SendState::Going => "Sending",
             SendState::Taken if self.working(cx) => "Waits until this answer is done",
             SendState::Taken => "Sent",
@@ -1788,7 +1865,7 @@ impl ChatPage {
             .flex()
             .flex_col()
             .gap(px(4.))
-            .child(self.you(t, StyledText::new(s.text.clone())).opacity(0.7))
+            .when(!s.seen, |d| d.child(self.you(t, StyledText::new(s.text.clone())).opacity(0.7)))
             .child(
                 div()
                     .flex()
@@ -1931,7 +2008,7 @@ impl ChatPage {
         if self.asks.is_empty() && (self.asking(cx) || (self.terminal.is_some() && self.asks_why.is_some())) {
             col = col.child(small(t, self.asks_why.clone().unwrap_or_else(|| "Loading the chat's question".into())));
         }
-        for s in self.page.out().iter().filter(|s| !s.seen) {
+        for s in self.page.out().iter().filter(|s| !s.seen || s.state == SendState::Unsure) {
             col = col.child(self.on_its_way(t, s, cx));
         }
         if self.page.is_empty() {
@@ -2178,6 +2255,15 @@ impl ChatPage {
                 .gap(px(8.))
                 .children((self.typed.len() > crate::typed::MAX).then(|| small(t, TOO_LONG).text_color(t.bad)))
                 .children(line.map(|(l, c)| small(t, l).text_color(c)))
+                .when(self.can_wait(cx), |d| {
+                    d.child(
+                        ui::line_btn(t, "send-when-ready", 32.)
+                            .role(gpui::Role::Button)
+                            .aria_label("Send when awake and idle. Waits up to 15 minutes. It won’t wake the chat or answer a question.")
+                            .child("Send when awake and idle")
+                            .on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.send_when_ready(cx))),
+                    )
+                })
                 .when(self.wake_draft.is_some(), |d| {
                     d.child(ui::wrap("Start this chat and send your message?").text_color(t.ink)).child(
                         div()
@@ -2231,18 +2317,21 @@ impl ChatPage {
                                 .items_center()
                                 .gap(px(6.))
                                 .child(small(t, "The new chat couldn't sign in.").text_color(t.bad))
-                                .child(ui::line_btn(t, "recover-original", 30.).child("Open original chat").on_click(
-                                    cx.listener(move |p, _: &ClickEvent, _, cx| {
-                                        if p.here(cx)
-                                            && p.session(cx).and_then(|s| s.handover_login_failed.as_ref())
-                                                == Some(&key)
-                                        {
-                                            p.app.update(cx, |_, cx| {
-                                                cx.emit(AppEvent::OpenTerm { key: key.clone(), resume: false })
-                                            });
-                                        }
-                                    }),
-                                ))
+                                .child(
+                                    ui::line_btn(t, "recover-original", 30.)
+                                        .aria_label("Open original chat")
+                                        .child("Open original chat")
+                                        .on_click(cx.listener(move |p, _: &ClickEvent, _, cx| {
+                                            if p.here(cx)
+                                                && p.session(cx).and_then(|s| s.handover_login_failed.as_ref())
+                                                    == Some(&key)
+                                            {
+                                                p.app.update(cx, |_, cx| {
+                                                    cx.emit(AppEvent::OpenTerm { key: key.clone(), resume: false })
+                                                });
+                                            }
+                                        })),
+                                )
                         },
                     ),
                 )
@@ -2262,6 +2351,7 @@ impl ChatPage {
                                 .gap(px(4.))
                                 .child(
                                     ui::line_btn(t, "paste-file", 28.)
+                                        .aria_label("Paste file")
                                         .child("Paste file")
                                         .aria_label("Paste a file or image")
                                         .on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.paste_file(cx))),
@@ -2819,6 +2909,26 @@ mod tests {
     }
 
     #[gpui::test]
+    fn waiting_requires_both_sides_and_the_agent(cx: &mut TestAppContext) {
+        let p = page(false, "stopped", cx);
+        p.update(cx, |p, cx| {
+            p.typed = "Later".into();
+            p.app.update(cx, |a, _| {
+                a.live = true;
+                a.snap.features.push("wait_awake".into());
+                a.snap.machines[0].features.push("wait_awake".into());
+            });
+            assert!(!p.can_wait(cx));
+            p.app.update(cx, |a, _| a.snap.machines[0].features.push("acp_wait_awake".into()));
+            assert!(!p.can_wait(cx));
+            p.app.update(cx, |a, _| a.snap.machines[0].features.push("answer".into()));
+            assert!(p.can_wait(cx));
+            p.app.update(cx, |a, _| a.snap.features.clear());
+            assert!(!p.can_wait(cx));
+        });
+    }
+
+    #[gpui::test]
     fn sleeping_agent_needs_consent_for_this_draft_once(cx: &mut TestAppContext) {
         let p = page(true, "stopped", cx);
         p.update(cx, |p, cx| {
@@ -2851,6 +2961,37 @@ mod tests {
             assert!(p.page.out().is_empty());
             p.app.update(cx, |a, cx| a.unsent_drop(&[pending.id], cx));
             assert!(p.can_send(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn a_turn_finished_between_ticks_does_not_wait_for_the_quiet_poll(cx: &mut TestAppContext) {
+        let chat = page(true, "idle", cx);
+        cx.run_until_parked();
+        chat.update(cx, |p, cx| {
+            p.app.update(cx, |a, _| {
+                let sessions = &mut a.snap.machines[0].sessions;
+                let parent = sessions[0].clone();
+                for n in 0..100 {
+                    let mut child = parent.clone();
+                    child.parent = Some(parent.key.clone());
+                    child.sid = format!("child{n}");
+                    child.key = format!("studio:child{n}");
+                    child.active += 1.;
+                    sessions.push(child);
+                }
+            });
+            p.tick(cx);
+            assert!(!p.reading, "a hundred other chats do not trigger a read");
+            p.app.update(cx, |a, _| a.snap.machines[0].sessions[0].active += 1.);
+            p.tick(cx);
+            assert!(p.reading);
+            assert_eq!(p.looks, 0);
+        });
+        cx.run_until_parked();
+        chat.update(cx, |p, cx| {
+            p.tick(cx);
+            assert!(!p.reading, "one change should prompt just one read");
         });
     }
 

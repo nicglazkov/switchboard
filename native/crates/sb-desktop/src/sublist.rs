@@ -503,6 +503,24 @@ mod tests {
     const NEXT: [(&str, Option<&str>); 3] = [("next", None), ("a", Some("next")), ("b", Some("next"))];
 
     #[gpui::test]
+    fn a_hundred_children_are_counted_and_searchable(cx: &mut TestAppContext) {
+        let w = open(cx);
+        let names: Vec<_> = (0..100).map(|i| format!("child{i:03}")).collect();
+        let mut chats = vec![("boss", None)];
+        chats.extend(names.iter().map(|name| (name.as_str(), Some("boss"))));
+        say(w, &chats, &[], cx);
+        w.update(cx, |v, _, cx| {
+            let mut rows = v.sub_list_all(v.app.read(cx), AppState::now());
+            assert_eq!(rows.len(), 100);
+            assert!(sub_summary(&rows, AppState::now()).starts_with("100 sub-chats"));
+            v.sub_list_filter(&mut rows, "child099", AppState::now());
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].key, "studio:child099");
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
     fn unfiltered_summary_tracks_replacements_even_at_the_same_count(cx: &mut TestAppContext) {
         let w = open(cx);
         say(w, &[("boss", None), ("a", Some("boss")), ("c", Some("boss"))], &[], cx);

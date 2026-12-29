@@ -9,11 +9,12 @@ use gpui::{
     MouseButton, ParentElement, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
     Subscription, Window, div, prelude::*, px, relative,
 };
+use sb_core::accounts::Agent;
 use sb_core::handover::Preview;
 use sb_core::limit_switch::{self, Candidate, ConfirmRequest};
 use sb_core::talk;
 
-use crate::state::{AppEvent, AppState};
+use crate::state::AppState;
 use crate::theme::Theme;
 use crate::ui;
 
@@ -199,6 +200,17 @@ impl LimitSwitch {
         cx.notify();
     }
 
+    fn accepted(&mut self, job: String, agent: &str, label: String, title: String, cx: &mut Context<Self>) {
+        let Some(key) = self.key.clone() else { return };
+        let Some((machine, _)) = key.split_once(':') else { return };
+        let machine = machine.to_string();
+        let talks = Agent::known(Some(agent)).filter(|a| a.is_acp());
+        self.open = false;
+        self.app.update(cx, |s, cx| {
+            s.handed_over(job, key, machine, label, title, talks, true, cx);
+        });
+    }
+
     fn confirm(&mut self, cx: &mut Context<Self>) {
         if self.sending || !matches!(self.preview, Some(Ok(_))) {
             return;
@@ -236,7 +248,7 @@ impl LimitSwitch {
             .session(self.key.as_deref().unwrap_or(""))
             .map(|s| s.title.clone())
             .unwrap_or_else(|| "Chat".into());
-        let machine_s = machine.to_string();
+        let agent = c.agent;
         let seq = self.look_seq;
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.limit_switch_confirm(&req, &once) }).await;
@@ -247,13 +259,7 @@ impl LimitSwitch {
                 }
                 this.sending = false;
                 match res {
-                    Ok(Some(job)) => {
-                        this.open = false;
-                        this.app.update(cx, |s, cx| {
-                            cx.emit(AppEvent::OpenJobTerm { job, machine: machine_s, label, title });
-                            s.refresh(cx);
-                        });
-                    }
+                    Ok(Some(job)) => this.accepted(job, &agent, label, title, cx),
                     Ok(None) => {
                         this.open = false;
                         this.app.update(cx, |s, cx| s.refresh(cx));
@@ -619,6 +625,21 @@ mod tests {
             }]
         });
         sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), now)
+    }
+
+    #[gpui::test]
+    fn accepted_limit_switch_follows_the_job_and_remembers_the_agent(cx: &mut TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let (ls, vcx) = cx.add_window_view(|_, cx| LimitSwitch::new(app, cx));
+        ls.update(vcx, |w, cx| {
+            w.open = true;
+            w.key = Some("studio:chat".into());
+            w.accepted("switch".into(), "antigravity", "Studio".into(), "Chat".into(), cx);
+            assert!(!w.open);
+            let state = w.app.read(cx);
+            assert_eq!(state.job_for("studio:chat").unwrap().id, "switch");
+            assert_eq!(state.talk_job("switch"), Some(Agent::Antigravity));
+        });
     }
 
     #[gpui::test]

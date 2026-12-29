@@ -212,7 +212,10 @@ class Wire(live.ServerBase):
             return response
 
         def data(response):
-            while line := response.readline():
+            for _ in range(128):
+                line = response.readline()
+                if not line:
+                    break
                 if line.startswith(b'data:'):
                     return json.loads(line[5:])
             self.fail('missing stream event')

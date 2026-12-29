@@ -382,6 +382,8 @@ pub struct Kit {
     /// The computers of a test are all on one machine, and its list says where this one is there.
     #[cfg(test)]
     pub one_machine: bool,
+    #[cfg(test)]
+    pub short_probes: AtomicBool,
 }
 
 /// How long one process waits for another that changes the same files.
@@ -423,6 +425,14 @@ impl Job {
 }
 
 impl Kit {
+    fn probe_wait(&self, usual: Duration) -> Duration {
+        #[cfg(test)]
+        if self.short_probes.load(Ordering::SeqCst) {
+            return usual.min(Duration::from_millis(500));
+        }
+        usual
+    }
+
     /// From the environment: `SWITCHBOARD_HOMESTATE` names homestate.py and `SWITCHBOARD_HOME_PARTS` the program
     /// that stops and starts the server and the hub, for a setup beside the installed one. Without them, where
     /// the installer puts both.
@@ -526,6 +536,8 @@ impl Kit {
             full_at: Mutex::new(None),
             #[cfg(test)]
             one_machine: false,
+            #[cfg(test)]
+            short_probes: AtomicBool::new(false),
         }
     }
 
@@ -1009,7 +1021,7 @@ async fn wait_up(tunnel: &Tunnel, most: Duration) -> Result<(), bool> {
         if Instant::now() >= end {
             return Err(false);
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(if cfg!(test) { 10 } else { 50 })).await;
     }
 }
 
@@ -1996,7 +2008,7 @@ impl Shared {
         if self.kit.telling.swap(true, Ordering::SeqCst) {
             return;
         }
-        let mut wait = Duration::from_secs(5);
+        let mut wait = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(5) };
         while let Some(owed) = load::<Owed>(&self.kit.file(OWED)) {
             if self.over.load(Ordering::SeqCst) {
                 break;
@@ -2036,7 +2048,7 @@ impl Shared {
         if self.kit.stopping.swap(true, Ordering::SeqCst) {
             return;
         }
-        let mut wait = Duration::from_secs(5);
+        let mut wait = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(5) };
         while let Err(e) = self.kit.parts.run("stop").await {
             log(format!(
                 "keys: the server and the hub here could not be stopped ({e}). They do not answer as home while the note is there."
@@ -2086,7 +2098,8 @@ impl Shared {
         let Some(held) = home.held.get() else { return false };
         let others: Vec<_> = held.body.devices.iter().filter(|d| d.id != rt.id && d.kind == Kind::Computer).collect();
         // (opening it compares the two lists, which is the whole point; the stream itself is not used)
-        let asked = others.iter().map(|d| tokio::time::timeout(Duration::from_secs(8), home.witness.open(d)));
+        let wait = if cfg!(test) { Duration::from_millis(2500) } else { Duration::from_secs(8) };
+        let asked = others.iter().map(|d| tokio::time::timeout(wait, home.witness.open(d)));
         let heard = futures_util::future::join_all(asked).await.iter().any(|r| matches!(r, Ok(Ok(_))));
         home.witness.drop_all();
         heard || others.is_empty()
@@ -2123,7 +2136,8 @@ impl Shared {
                 let peer = Peer { id: rt.id, relay, addrs };
                 let at = peer.addrs.clone();
                 let line = Line::open(self, &DeviceKey::generate(), peer.clone()).await.ok()?;
-                let said = tokio::time::timeout(Duration::from_secs(5), line.ep.show(&peer, body)).await;
+                let wait = if cfg!(test) { Duration::from_millis(2500) } else { Duration::from_secs(5) };
+                let said = tokio::time::timeout(wait, line.ep.show(&peer, body)).await;
                 line.close().await;
                 let said = said.ok()?.ok()?;
                 let later = serde_json::from_slice::<Value>(&said).is_ok_and(|v| v["later"] == true);
@@ -2392,7 +2406,7 @@ impl Shared {
             if self.kit.recovering.swap(true, Ordering::SeqCst) {
                 return;
             }
-            let mut wait = Duration::from_secs(5);
+            let mut wait = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(5) };
             loop {
                 drop(self.busy.lock().await); // (the look at the files that started this ends first)
                 if !self.has_key() {
@@ -2907,7 +2921,7 @@ impl Shared {
         let most = if relay.is_some() { Duration::from_secs(6) } else { Duration::from_secs(3) };
         let peer = Peer { id: home, relay, addrs };
         let Ok(line) = Line::open(self, probe, peer).await else { return false };
-        let ans = !matches!(wait_up(&line.tunnel, most).await, Err(false));
+        let ans = !matches!(wait_up(&line.tunnel, self.kit.probe_wait(most)).await, Err(false));
         line.close().await;
         ans
     }
@@ -2995,7 +3009,7 @@ impl Shared {
                 if let Some(key) = read_key(&self.places.key).filter(|k| k.id() == j.home)
                     && let Ok(line) = Line::open(self, &key, j.target.peer()).await
                 {
-                    let up = wait_up(&line.tunnel, Duration::from_secs(8)).await;
+                    let up = wait_up(&line.tunnel, self.kit.probe_wait(Duration::from_secs(8))).await;
                     let st = match up {
                         Ok(()) => own_ask(&line.tunnel, "GET", "/own/v1/home/status", None, 15).await.ok(),
                         Err(_) => None,
@@ -3073,7 +3087,7 @@ impl Shared {
         loop {
             let peer = Peer { id: j.home, relay: j.target.relay.clone(), addrs: j.target.addrs.clone() };
             if let Ok(line) = Line::open(self, &key, peer).await {
-                let up = wait_up(&line.tunnel, Duration::from_secs(10)).await.is_ok();
+                let up = wait_up(&line.tunnel, self.kit.probe_wait(Duration::from_secs(10))).await.is_ok();
                 // (A move from an older version has no id. Then this has to do: whoever has the home's key let this
                 // computer in with the key it goes on with, which only the commit told anybody about.)
                 let yes = up && (j.move_id.is_empty() || says_it_holds(&line.tunnel, &j.home, &j.move_id).await);
@@ -3163,7 +3177,7 @@ impl Shared {
             let line = match (stepped, self.runtime().filter(|r| r.home.is_some())) {
                 (false, Some(rt)) => {
                     let b = Borrowed::open(&rt.ep, j.target.peer());
-                    if wait_up(&b.tunnel, Duration::from_secs(8)).await.is_ok() {
+                    if wait_up(&b.tunnel, self.kit.probe_wait(Duration::from_secs(8))).await.is_ok() {
                         discarded = matches!(
                             own_ask(&b.tunnel, "POST", "/own/v1/home/discard", Some(&throw_away), 20).await,
                             Ok((200, _))
@@ -3174,7 +3188,7 @@ impl Shared {
                 _ => Line::open(self, key, j.target.peer()).await.ok(),
             };
             if let Some(line) = line {
-                if wait_up(&line.tunnel, Duration::from_secs(8)).await.is_ok() {
+                if wait_up(&line.tunnel, self.kit.probe_wait(Duration::from_secs(8))).await.is_ok() {
                     discarded = matches!(
                         own_ask(&line.tunnel, "POST", "/own/v1/home/discard", Some(&throw_away), 20).await,
                         Ok((200, _))

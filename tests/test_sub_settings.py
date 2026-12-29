@@ -10,6 +10,7 @@ from tests.test_sent_limits import OTHER, THIRD, Base as LineBase
 from tests.test_sub_chats import APP, FEATURES, FROM, Base, chat  # (which puts server/ on the path)
 import later, server, subchats  # noqa: E402
 
+SHIPPED = subchats.limits(None)  # read before Base makes them small
 DEFAULTS = {'chat': 5, 'computer': 5, 'all': 12, 'line': 20, 'lines': 80}
 PHONES = ('SwitchboardApp/2', 'SwitchboardAndroid/2')
 
@@ -179,8 +180,9 @@ class Told(unittest.TestCase):
         return [t['description'] for t in tools if t['name'] in ('run_on', 'start_chat')]
 
     def test_the_real_numbers(self):
+        self.assertEqual(SHIPPED, {'chat': 100, 'computer': 100, 'all': 100, 'line': 100, 'lines': 300})
         for text in self.says():
-            self.assertTrue('At most 5 can work at a time' in text or '(5 at a time for this chat)' in text, 'an older server says nothing')
+            self.assertTrue('At most 100 can work at a time' in text or '(100 at a time for this chat)' in text, 'an older server says nothing')
         for text in self.says(chat=9, computer=0, all=30):
             self.assertIn('9 of this chat, 30 on all computers', text)
             self.assertNotIn('5', text.partition('at a time')[2][:60])

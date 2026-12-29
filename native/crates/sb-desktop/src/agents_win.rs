@@ -22,7 +22,7 @@ pub(crate) use draw::names;
 /// The window's name, and that of the buttons that open it.
 pub const TITLE: &str = "Install & sign in";
 /// What those buttons say it does.
-pub const ABOUT: &str = "Install Claude Code, Codex and other agents on your computers, and sign in to them from here.";
+pub const ABOUT: &str = "Install agents and sign in across your computers.";
 /// Earlier Windows helpers could install Codex but could not start its terminal.
 pub const CODEX_WINDOWS: &str = "Update Switchboard on that Windows computer to run Codex chats.";
 

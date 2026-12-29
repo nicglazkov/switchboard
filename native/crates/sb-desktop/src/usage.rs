@@ -15,6 +15,21 @@ use crate::view::{BoardView, Ctx};
 const W: f32 = 480.;
 const FRAME_H: f32 = 104.;
 
+fn panel_size(width: f32, height: f32, scale: f32) -> (f32, f32) {
+    let panel = (W * scale).min((width - 16.).max(0.));
+    let list = (height - ui::header() - 16. - FRAME_H * scale).max(0.);
+    (panel, list)
+}
+
+#[test]
+fn usage_reserves_both_scaled_controls_and_window_edges() {
+    for scale in [1., 1.15, 1.3, 1.5] {
+        let (panel, list) = panel_size(680., 440., scale);
+        assert!(panel <= 664.);
+        assert!(list > 0. && list + 96. * scale + ui::header() + 16. <= 440.);
+    }
+}
+
 impl BoardView {
     pub fn plan_popover(&self, c: &Ctx, right: f32, win_h: f32) -> impl IntoElement {
         use gpui::AnimationExt;
@@ -29,7 +44,7 @@ impl BoardView {
         // The "This chat" tag only when a chat is in focus and its account is listed; on the bare board (or for a
         // chat on an account not in the list) the default account stands in, untagged.
         let tagged = ac::focus_listed(&accts, focus.as_deref());
-        let room = (win_h - ui::header() - 4. - 12. - FRAME_H).max(48.);
+        let (width, room) = panel_size(self.win_w, win_h, ui::text_scale(c.app.settings.ui_text_scale));
         let epoch = self.plan_epoch;
         let mut list = div().flex().flex_col().p(px(8.));
         for (i, a) in rows.iter().enumerate() {
@@ -42,11 +57,16 @@ impl BoardView {
             else {
                 continue;
             };
-            list = list.child(self.usage_row(c, a, source, tagged && i == 0, multiple, i));
+            let ambiguous = groups
+                .iter()
+                .filter(|g| g.members.iter().any(|m| m.id == source.id && m.agent == source.agent))
+                .count()
+                > 1;
+            list = list.child(self.usage_row(c, a, source, tagged && i == 0, multiple, i, ambiguous));
         }
         let panel = div()
             .id("plan")
-            .w(px(W))
+            .w(px(width))
             .flex_shrink(1.)
             .min_w_0()
             .rounded(px(ui::R_POP))
@@ -76,20 +96,25 @@ impl BoardView {
                             .child("Usage"),
                     )
                     .child(ui::spacer())
-                    .when_some(c.app.accounts_err.as_ref().filter(|_| c.app.accounts_list.is_none()), |d, _| {
-                        d.child(div().text_size(crate::ui::font(12.)).text_color(t.cold).child("Accounts not read yet"))
+                    .when(c.app.usage_asking && c.now - c.app.usage_loaded < 30., |d| d.child("Checking…"))
+                    .child(if c.app.accounts_list.is_none() {
+                        let failed = c.app.accounts_err.is_some();
+                        let loading = c.app.accounts_loading;
+                        ui::wrap(crate::accounts::pending_count(loading, failed))
+                            .text_size(ui::font(12.))
+                            .text_color(if failed && !loading { t.bad } else { t.dim })
+                    } else {
+                        ui::wrap(ac::count_words(accts.len())).text_size(ui::font(12.)).text_color(t.dim)
                     })
-                    .child(div().text_size(crate::ui::font(12.)).text_color(t.dim).child(ac::count_words(accts.len())))
                     .child({
                         let asking = c.app.usage_asking;
                         ui::icon_btn(&t, "usage-refresh", "relaunch", 32.)
-                            .aria_label("Check usage again")
+                            .aria_label("Refresh usage and accounts")
                             .when(asking, |d| d.opacity(0.5))
-                            .tooltip(ui::tip("Check usage again"))
+                            .tooltip(ui::tip("Refresh usage and accounts"))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.app.update(cx, |s, cx| {
                                     s.refresh_usage(cx);
-                                    s.refresh_accounts(cx);
                                 });
                             }))
                     }),
@@ -174,7 +199,7 @@ impl BoardView {
             .justify_end()
             .items_start()
             .pt(px(ui::header() + 4.))
-            .pr(px(right.min((self.win_w - W - 8.).max(8.))))
+            .pr(px(right.min((self.win_w - width - 8.).max(8.))))
             .pl(px(8.))
             .on_mouse_down(
                 MouseButton::Left,
@@ -186,6 +211,7 @@ impl BoardView {
             .child(panel)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn usage_row(
         &self,
         c: &Ctx,
@@ -194,6 +220,7 @@ impl BoardView {
         this_chat: bool,
         multiple: bool,
         i: usize,
+        ambiguous: bool,
     ) -> AnyElement {
         let t = c.t;
         let now = c.now;
@@ -201,24 +228,6 @@ impl BoardView {
         let is_acp = a.agent.is_acp();
         let mut lines =
             div().flex_1().min_w_0().flex().flex_col().gap(px(4.)).text_size(crate::ui::font(12.)).text_color(t.ink2);
-        let ref_now = forecast_now(&c.app.snap, now);
-        for f in c.app.snap.forecasts.iter().filter(|f| f.applies(&source.id, source.agent.key(), false, ref_now)) {
-            let period = forecast_period(f);
-            let key = SharedString::from(format!("pace-{i}-{}-{}", f.window, f.group));
-            lines = lines.child(
-                div()
-                    .id(key)
-                    .role(Role::Button)
-                    .cursor_pointer()
-                    .aria_label(format!("{} {}. {}", source.name, forecast_line(f), period))
-                    .child(ui::wrap(format!("{}, {}", source.agent.name(), forecast_line(f))))
-                    .child(ui::wrap("How is this estimated?").text_color(t.accent))
-                    .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.app.update(cx, |app, cx| app.toast(period.clone(), None, false, cx));
-                    })),
-            );
-        }
         let mut heading = div()
             .flex()
             .flex_wrap()
@@ -236,7 +245,31 @@ impl BoardView {
             heading = heading.child(ui::spacer()).child(div().flex_none().text_color(t.dim).child(words));
         }
         lines = lines.child(heading);
-        if is_acp || a.agent == ac::Agent::Codex || a.machines.len() > 1 {
+        let ref_now = forecast_now(&c.app.snap, now);
+        for f in c
+            .app
+            .snap
+            .forecasts
+            .iter()
+            .filter(|f| !ambiguous && f.applies(&source.id, source.agent.key(), false, ref_now))
+        {
+            let period = forecast_period(f);
+            let key = SharedString::from(format!("pace-{i}-{}-{}", f.window, f.group));
+            lines = lines.child(
+                ui::focusable_flat(div().id(key), &t)
+                    .role(Role::Button)
+                    .cursor_pointer()
+                    .aria_label(format!("{} {}. {}", source.name, forecast_line(f), period))
+                    .child(ui::wrap(forecast_line(f)))
+                    .child(ui::wrap("How is this estimated?").text_color(t.accent))
+                    .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.app.update(cx, |app, cx| app.toast(period.clone(), None, false, cx));
+                    })),
+            );
+        }
+
+        if multiple || is_acp || a.agent == ac::Agent::Codex || a.machines.len() > 1 {
             let places = a.machines.iter().map(|m| m.label.as_str()).collect::<Vec<_>>().join(", ");
             lines = lines.child(ui::wrap(places).text_color(t.dim));
         }
@@ -245,8 +278,12 @@ impl BoardView {
         } else if a.reports_nothing() {
             lines = lines.child(div().text_color(t.dim).child("No usage reported"));
         } else if a.checking() {
+            let failed = a.usage_error.is_some() || a.refresh_error.is_some();
             lines = lines
-                .child(ui::wrap(a.usage_error.clone().unwrap_or_else(|| "Checking limits".into())).text_color(t.dim));
+                .child(ui::wrap(if failed { "Couldn't check." } else { "Not available right now" }).text_color(t.dim));
+            if let Some(age) = a.usage_age(now) {
+                lines = lines.child(div().text_color(t.dim).child(age));
+            }
         } else {
             let mut group = None;
             for (k, w) in a.usage_windows().enumerate() {
@@ -262,6 +299,15 @@ impl BoardView {
                         );
                     }
                 }
+                if w.kind == WinKind::Plan
+                    && let Some(sub) = &w.sub
+                {
+                    lines = lines.child(ui::wrap(sub.clone()));
+                    if let Some(at) = w.reset {
+                        lines = lines.child(ui::wrap(format!("Renews {}", sb_core::fmt::md(at))).text_color(t.dim));
+                    }
+                    continue;
+                }
                 let reset = w.short_reset(now);
                 let mut line = div()
                     .min_h(px(20.))
@@ -273,7 +319,7 @@ impl BoardView {
                     let key = format!("pop-{}-{k}", a.id);
                     let words = w.spoken(now);
                     let tip = if w.pace.is_some() {
-                        format!("{words}. The tick marks an even pace for the week.")
+                        format!("{words}. The tick shows an even weekly pace.")
                     } else {
                         words.clone()
                     };
@@ -300,6 +346,11 @@ impl BoardView {
                         .child(div().flex_1().flex().justify_end().child(ui::wrap(sub.replace(" of the plan", ""))));
                 }
                 lines = lines.child(line.child(ui::wrap(reset).flex_none().w(px(120.)).text_color(t.dim)));
+                if w.pct.is_some()
+                    && let Some(note) = &w.sub
+                {
+                    lines = lines.child(ui::wrap(note.clone()).text_color(t.dim));
+                }
             }
             if let Some(b) = &a.balance {
                 lines = lines.child(
@@ -313,11 +364,11 @@ impl BoardView {
                         .child(au::value(&t, b.trim_end_matches(" credits").to_owned(), sb_core::Tone::Ok, 12.)),
                 );
             }
+            if a.refresh_error.is_some() {
+                lines = lines.child(ui::wrap("Couldn't check.".to_string()).text_color(t.cold));
+            }
             if let Some(age) = a.usage_age(now) {
                 lines = lines.child(div().text_color(t.dim).child(age));
-            }
-            if let Some(err) = &a.refresh_error {
-                lines = lines.child(ui::wrap(format!("Couldn't refresh: {err}")).text_color(t.cold));
             }
         }
         if a.agent == ac::Agent::Claude && !a.metered {
@@ -332,7 +383,7 @@ impl BoardView {
             }
             lines = lines.child(
                 div().flex().child(
-                    ui::link(&t, SharedString::from(format!("usage-manage-{id}")), "Manage on claude.ai")
+                    ui::link(&t, SharedString::from(format!("usage-manage-{id}")), "Manage Claude usage")
                         .aria_label("Manage usage on claude.ai")
                         .flex()
                         .items_center()
@@ -426,7 +477,15 @@ pub(crate) fn forecast_now(snap: &sb_core::model::Snapshot, now: f64) -> f64 {
 
 pub(crate) fn local_date(at: f64) -> String {
     chrono::DateTime::from_timestamp(at as i64, 0)
-        .map(|v| v.with_timezone(&chrono::Local).format("%a %b %d %Y %H:%M:%S %:z").to_string())
+        .map(|v| {
+            let local = v.with_timezone(&chrono::Local);
+            let day = if local.date_naive() == chrono::Local::now().date_naive() {
+                "today".to_string()
+            } else {
+                local.format("%A").to_string()
+            };
+            format!("{day} {}", local.format("%-I:%M %p")).replace(":00 ", " ")
+        })
         .unwrap_or_default()
 }
 
@@ -450,13 +509,10 @@ pub(crate) fn reset_start(account: &Account, kind: &str, now: f64) -> Option<f64
 pub(crate) fn forecast_line(f: &sb_core::api::Forecast) -> String {
     let date = local_date;
     let window = if f.window == "five" { "5-hour" } else { "Weekly" };
-    let pace = if f.reached {
-        "Limit reached".into()
-    } else {
-        format!("At this pace, about {} (last {:.0} min)", date(f.at), (f.last - f.first) / 60.)
-    };
+    let pace =
+        if f.reached { "Limit reached".into() } else { format!("At this pace it runs out about {}", date(f.at)) };
     let prefix = if f.group.is_empty() { String::new() } else { format!("{}, ", f.group) };
-    format!("{prefix}{window}, {pace}, resets {}", date(f.reset))
+    format!("{prefix}{window}. {pace}. Resets {}.", date(f.reset))
 }
 
 #[test]
@@ -475,6 +531,12 @@ fn forecast_uses_the_server_instants_for_the_window_and_explanation() {
     for at in [f.at, f.reset] {
         assert!(forecast_line(&f).contains(&local_date(at)));
     }
+    assert!(forecast_line(&f).contains("At this pace it runs out"));
+    assert!(!forecast_line(&f).contains("2027"));
+    f.provider = "codex".into();
+    f.account = "codex-default".into();
+    f.at = f.reset;
+    assert!(!f.applies("codex-default", "codex", false, f.last));
     f.reached = true;
     assert!(forecast_line(&f).contains("Limit reached"));
 }

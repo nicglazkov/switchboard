@@ -118,6 +118,17 @@ class AnswerTest(AnswerBase):
         self.assertTrue(self.answer(qid, 'deny', message='Use the other folder.')['ok'])
         self.assertEqual(self.decision(box), {'behavior': 'deny', 'message': 'Use the other folder.'})
 
+    def test_past_opens_only_the_newest_question_bodies(self):
+        sb = self.sb
+        for i in range(60):
+            qid = f'q-{i:032x}'
+            sb._jput(sb._gate_file(qid, '.taken'), dict(id=qid, sid=SID_A, at=i))
+            sb._jput(sb._gate_file(qid), dict(title=str(i)))
+        with mock.patch.object(sb, '_gate_file', wraps=sb._gate_file) as body:
+            rows = sb.gate_past(SID_A)
+            self.assertEqual(body.call_count, sb.GATE_PAST)
+            self.assertEqual([r['title'] for r in rows], [str(59-i) for i in range(sb.GATE_PAST)])
+
     def test_an_answer_goes_in_once_and_is_kept_with_who_gave_it(self):
         box, qid = self.ask()
         self.assertNotIn('already', self.answer(qid, 'allow'))

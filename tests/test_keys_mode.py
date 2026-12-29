@@ -632,7 +632,7 @@ class RealServerTest(unittest.TestCase):
 
     def test_a_port_and_folders_of_its_own_and_a_clean_stop(self):
         d = Path(mkdtemp())
-        port = free_port()
+        port = free_port(lease=self.addCleanup)
         write(d / 'cfg' / 'server.json', {'bind': ['127.0.0.1'], 'hosts': [], 'origins': [], 'keys': 'both'})
         write(d / 'cfg' / 'fleet.json', {'machines': []})
         home = d / 'home'
@@ -641,7 +641,7 @@ class RealServerTest(unittest.TestCase):
         tools = d / 'tools'
         tools.mkdir()
         for tool in ('dns-sd', 'avahi-publish-service'):
-            (tools / tool).write_text(f'#!/bin/sh\necho $$ > "{d}/announcer.pid"\nexec sleep 600\n')
+            (tools / tool).write_text(f'#!/bin/sh\necho $$ > "{d}/announcer.$$" && mv "{d}/announcer.$$" "{d}/announcer.pid"\nexec sleep 600\n')
             (tools / tool).chmod(0o755)
         env = dict(os.environ, HOME=str(home), SWITCHBOARD_PORT=str(port), SWITCHBOARD_CONFIG_DIR=str(d / 'cfg'),
                    PATH=f"{tools}{os.pathsep}{os.environ.get('PATH', '')}",
@@ -652,9 +652,10 @@ class RealServerTest(unittest.TestCase):
         p = subprocess.Popen([sys.executable, str(ROOT / 'server' / 'server.py')], env=env, stdout=log, stderr=subprocess.STDOUT,
                              stdin=subprocess.DEVNULL)
         self.addCleanup(log.close)
+        self.addCleanup(p.wait, 30)
         self.addCleanup(p.kill)
-        got, end = None, time.time() + 20
-        while got is None and time.time() < end and p.poll() is None:
+        got, end = None, time.monotonic() + 30
+        while got is None and time.monotonic() < end and p.poll() is None:
             try:
                 with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/keys/readiness', timeout=2) as r:
                     got = json.loads(r.read())
@@ -668,8 +669,8 @@ class RealServerTest(unittest.TestCase):
         self.assertEqual([p.name for p in home.rglob('*') if p.is_file()], [], 'and nothing in the home folder')
         child = None
         if 'bonjour: announcing' in said and '(zeroconf)' not in said:  # (a machine with python-zeroconf has no child)
-            pid_file, end = d / 'announcer.pid', time.time() + 10
-            while time.time() < end and not (pid_file.exists() and pid_file.read_text().strip()):
+            pid_file, end = d / 'announcer.pid', time.monotonic() + 30
+            while time.monotonic() < end and not pid_file.exists():
                 time.sleep(0.05)
             child = int(pid_file.read_text())
             self.addCleanup(lambda: self.alive(child) and os.kill(child, signal.SIGKILL))

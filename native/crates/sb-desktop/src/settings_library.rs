@@ -307,6 +307,7 @@ impl SettingsView {
                             ui::line_btn(t, "lib-again", 30.)
                                 .px(px(12.))
                                 .text_size(crate::ui::font(13.))
+                                .aria_label("Try again")
                                 .child("Try again")
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.app.update(cx, |s, cx| s.load_library(cx))
@@ -564,6 +565,7 @@ impl SettingsView {
                         ui::line_btn(t, SharedString::from(format!("lib-when-edit-{name}")), 30.)
                             .px(px(12.))
                             .text_size(crate::ui::font(13.))
+                            .aria_label("Edit")
                             .child("Edit")
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.start_edit(Edit::When(n3.clone()), when.clone(), window, cx)
@@ -837,6 +839,7 @@ impl SettingsView {
                             .child(
                                 ui::line_btn(t, SharedString::from(format!("lib-copy-{name}-{}", m.name)), 30.)
                                     .child(ui::icon("copy", 13., t.dim))
+                                    .aria_label("Copy command")
                                     .child("Copy command")
                                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                                         crate::state::copy_text(cx, c2.clone());

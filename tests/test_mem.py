@@ -294,11 +294,20 @@ class RealProcessTest(unittest.TestCase):
         except OSError:  # (also when it ends between the two)
             return False
 
+    def after_fork(self, pidf):
+        # Start the real one-second timeout once the shell has actually forked.
+        original = self.sb.time_limit
+
+        def ready(pid, timeout):
+            until(lambda: pidf.exists() and pidf.read_text().strip(), 'grandchild pid')
+            return original(pid, timeout)
+        return mock.patch.object(self.sb, 'time_limit', ready)
+
     def test_timeout_ends_grandchildren(self):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
         pidf = tmp / 'grandchild'
-        with self.assertRaises(subprocess.TimeoutExpired):
+        with self.after_fork(pidf), self.assertRaises(subprocess.TimeoutExpired):
             self.sb.run_tree(['sh', '-c', 'sleep 60 & echo $! > "$1"; wait', 'test', str(pidf)], '', 1)
         gpid = int(pidf.read_text())
         until(lambda: not self._alive(gpid), 'a claude -p timeout ends its children too')
@@ -307,7 +316,7 @@ class RealProcessTest(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
         pidf = tmp / 'grandchild'
-        with self.assertRaises(RuntimeError):
+        with self.after_fork(pidf), self.assertRaises(RuntimeError):
             self.sb._run_to_file(['sh', '-c', 'sleep 60 & echo $! > "$1"; wait', 'test', str(pidf)], 1)
         until(lambda: not self._alive(int(pidf.read_text())), 'its children end too')
 
@@ -318,12 +327,13 @@ class RealProcessTest(unittest.TestCase):
         (tmp / 'state').mkdir()
         code = (f'import sys, pathlib; sys.path.insert(0, {str(Path(self.sb.__file__).parent)!r}); import sb; '
                 f'sb.paths = lambda: {{"state": pathlib.Path({str(tmp / "state")!r})}}; '
-                f'sb._run_to_file(["sh", "-c", "echo $$ > {tmp}/hangs; setsid sleep 60 & echo $! > {tmp}/service; sleep 60"], 5)')
+                f'sb._run_to_file(["sh", "-c", "echo $$ > {tmp}/hangs; setsid sleep 120 & echo $! > {tmp}/service; sleep 120"], 60)')
         p = subprocess.Popen([sys.executable, '-c', code])
-        for _ in range(100):
-            if (tmp / 'service').exists() and (tmp / 'service').read_text().strip() and list((tmp / 'state/timed').glob('*')):
-                break
-            time.sleep(0.1)
+        self.addCleanup(p.wait, 10)
+        self.addCleanup(p.kill)
+        until(lambda: (tmp / 'service').exists() and (tmp / 'service').read_text().strip()
+              and any(self.sb._jdict(f).get('until') for f in (tmp / 'state/timed').glob('*.json')),
+              'service and complete time limit')
         hangs, service = (int((tmp / n).read_text()) for n in ('hangs', 'service'))
         self.addCleanup(lambda: subprocess.run(['kill', str(service)]))
         until(lambda: os.getsid(service) == service, 'it has its own session')
@@ -334,8 +344,8 @@ class RealProcessTest(unittest.TestCase):
             self.assertEqual(self.sb.end_overdue(), 0, 'it still has time')
             with mock.patch.object(self.sb.time, 'time', lambda: time.monotonic() + 1e10):
                 self.assertEqual(self.sb.end_overdue(), 0, 'the clock was changed, no time went by')
-            later = time.monotonic() + 40
-            entry = next((tmp / 'state/timed').iterdir())
+            later = time.monotonic() + 100
+            entry = next((tmp / 'state/timed').glob('*.json'))
             d = json.loads(entry.read_text())
             entry.write_text(json.dumps({**d, 'boot': 'another'}))
             with mock.patch.object(self.sb.time, 'monotonic', lambda: later):

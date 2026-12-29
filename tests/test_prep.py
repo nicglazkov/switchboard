@@ -421,6 +421,14 @@ class ProjectPrepTests(unittest.TestCase):
             (d / '.env').write_text('SB_HINT_KEY=local')
             self.assertEqual(service.post(body)['hint'], '')
 
+    def test_unreadable_accounts_do_not_count_as_missing_or_ready(self):
+        self._proj('auth')
+        with mock.patch.object(sb, 'accounts_load', return_value=dict(unread=True, accounts=[])):
+            with self.assertRaisesRegex(sb.RpcError, 'check the required accounts'):
+                sb.project_prep_names(dict(keys=[], need_accounts=['work']))
+            with self.assertRaisesRegex(sb.RpcError, 'check the required accounts'):
+                sb.project_prep_plan(dict(folder='auth', need_accounts=['work']))
+
     def test_empty_key_and_unknown_sign_in(self):
         d = self._proj('keys')
         (d / '.env.example').write_text('SB_EMPTY_KEY=example')
@@ -463,6 +471,24 @@ class ProjectPrepTests(unittest.TestCase):
                                            approved_commands=[s['command'] for s in retry['steps']]))
         self.assertTrue(out['ready'])
         self.assertTrue(sb.project_prep_plan(req)['ready'])
+
+    def test_uv_stays_in_project_and_rechecks_removed_environment(self):
+        root = self._proj('uv-local')
+        (root / 'uv.lock').touch()
+        req = dict(folder='uv-local')
+        result = SimpleNamespace(returncode=0, stdout='', stderr='')
+        with mock.patch.dict(os.environ, UV_PROJECT_ENVIRONMENT='elsewhere', PIP_TARGET='global'), \
+                mock.patch.object(sb.shutil, 'which', return_value='uv'), \
+                mock.patch.object(sb.subprocess, 'run', return_value=result) as run:
+            plan = sb.project_prep_plan(req)
+            sb.project_prep_run(dict(req, plan_hash=plan['plan_hash'], approved_commands=[s['command'] for s in plan['steps']]))
+            env = run.call_args.kwargs['env']
+            self.assertEqual(Path(env['UV_PROJECT_ENVIRONMENT']), root / '.venv')
+            self.assertNotIn('PIP_TARGET', env)
+            (root / '.venv').mkdir()
+            self.assertTrue(sb.project_prep_plan(req)['ready'])
+            (root / '.venv').rmdir()
+            self.assertFalse(sb.project_prep_plan(req)['ready'])
 
     def test_created_venv_does_not_trigger_another_install(self):
         d = self._proj('python')

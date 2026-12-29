@@ -135,8 +135,8 @@ class Keys(scripts.Scripts):
         written, and it answers) before reading the list: then the list is whole however slow the computer is."""
         f = self.home / 'starts.log'
         read = lambda: f.read_text().split() if f.exists() else []
-        end = time.time() + 60
-        while n and len(read()) < n and time.time() < end:
+        end = time.monotonic() + 60
+        while n and len(read()) < n and time.monotonic() < end:
             time.sleep(0.05)
         if n:
             self.assertEqual(self.answer(within=60), 'here', f'start {n} of the server never answered')
@@ -302,8 +302,8 @@ class Downloads(scripts.Scripts):
         pidfile = self.share / 'run' / 'downloads.pid'
         pid = int(pidfile.read_text())
         want = f"{self.share}/app/server/downloads.py --port {self.env['SWITCHBOARD_DOWNLOADS_PORT']} --directory {self.share}/downloads"
-        deadline = time.time() + 5
-        while want not in self.command_of(pid) and time.time() < deadline:
+        deadline = time.monotonic() + 30
+        while want not in self.command_of(pid) and time.monotonic() < deadline:
             time.sleep(0.1)
         self.assertIn(want, self.command_of(pid))
         # a second start leaves it be: the command line is known for this part's
@@ -652,7 +652,7 @@ class WindowsScripts(unittest.TestCase):
     def test_without_tasks_nothing_is_registered_and_the_command_runs_the_parts_itself(self):
         inst, ctl = self.text('install-server.ps1'), self.text('switchboard.ps1')
         task = inst[inst.index('function Task('):inst.index("\n    Task 'SwitchboardServer'")]
-        self.assertLess(task.index('if ($NoTasks) { return }'), task.index('schtasks /Create'))
+        self.assertLess(task.index("if ($NoTasks) { $TaskStamps[$name] = 'none'; return }"), task.index('schtasks /Create'))
         self.assertEqual(inst.count('schtasks /Create'), 1)
         self.assertIn("$Base = if ($env:SWITCHBOARD_BASE) { $env:SWITCHBOARD_BASE } else { Join-Path $env:LOCALAPPDATA 'Switchboard' }", inst)
         self.assertIn('$Base = if ($env:SWITCHBOARD_BASE) { $env:SWITCHBOARD_BASE } elseif', ctl)

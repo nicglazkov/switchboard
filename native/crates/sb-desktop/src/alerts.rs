@@ -58,6 +58,11 @@ impl Alerts {
             if known {
                 self.shown.insert(key.clone(), a.id.clone());
             }
+            // The list and board can change on different polls. An answered chat
+            // stays quiet. If the list arrived first, its ID is still new next poll.
+            if ask && asks && !first && !known && !waits.contains(&key) {
+                continue;
+            }
             if ask {
                 self.heard.insert(key);
             }
@@ -379,6 +384,16 @@ mod tests {
         let late = al.step(&list, true, None, &chats(&["x"]));
         al.defer_alert(&late.new[0]);
         assert!(al.heard().is_empty());
+        assert_eq!(step(&mut al, &list, None, &["x"]), is(&["1"], &[]));
+        assert_eq!(step(&mut al, &list, None, &["x"]), is(&[], &[]));
+    }
+
+    #[test]
+    fn a_question_needs_both_the_alert_and_a_waiting_chat() {
+        let mut al = Alerts::default();
+        step(&mut al, &[], None, &[]);
+        let list = [a("1", "x")];
+        assert_eq!(step(&mut al, &list, None, &[]), is(&[], &[]));
         assert_eq!(step(&mut al, &list, None, &["x"]), is(&["1"], &[]));
         assert_eq!(step(&mut al, &list, None, &["x"]), is(&[], &[]));
     }

@@ -503,15 +503,16 @@ impl BoardView {
         let cx = c.cx;
         let items = self.pal_items(cx);
         let q = self.pal.read(cx).value().trim().to_string();
-        let pw = 600f32.min(w - 32.);
-        // Only the rows on screen are drawn: a uniform list (heads and rows are both 34 px), sized to its rows up to
+        let scale = ui::text_scale(c.app.settings.ui_text_scale);
+        let pw = (600. * scale).min((w - 32.).max(0.));
+        // Only the rows on screen are drawn: a uniform list (heads and rows are both 34 scaled pixels), sized to its rows up to
         // the cap, so a long chat list opens and scrolls as fast as a short one.
         let rows = items.iter().filter(|i| matches!(i, PalItem::Row(_))).count();
         let any = rows > 0;
-        let max_h = 374f32.min(h - 220.).max(120.);
+        let max_h = palette_room(h, scale);
         let list = if any {
             let n = items.len();
-            let list_h = (n as f32 * PAL_ROW + 12.).min(max_h);
+            let list_h = (n as f32 * PAL_ROW * scale + 12.).min(max_h);
             let items = std::rc::Rc::new(items);
             let list = gpui::uniform_list(
                 "pal-list",
@@ -524,7 +525,7 @@ impl BoardView {
                         out.push(match it {
                             PalItem::Head(name) => div()
                                 .w_full()
-                                .h(px(PAL_ROW))
+                                .h(ui::font(PAL_ROW))
                                 .flex()
                                 .items_end()
                                 .px(px(10.))
@@ -622,7 +623,13 @@ impl BoardView {
                             .child(foot(vec!["↵"], if self.pal_chats { "open" } else { "run" }))
                             .child(foot(vec!["esc"], "close"))
                             .child(ui::spacer())
-                            .child(if self.pal_chats { "Chats open in a terminal tab" } else { "Chats and commands" }),
+                            .when(pw >= 500. * scale, |d| {
+                                d.child(if self.pal_chats {
+                                    "Chats open in a terminal tab"
+                                } else {
+                                    "Chats and commands"
+                                })
+                            }),
                     ),
             )
             .into_any_element()
@@ -650,6 +657,20 @@ fn pal_empty(q: &str, chats: bool) -> String {
 /// Each palette line (a section head or a row) is this tall, so the list can draw only what is on screen.
 const PAL_ROW: f32 = 34.;
 
+fn palette_room(height: f32, scale: f32) -> f32 {
+    // Top inset, bottom clearance, borders, search field and shortcut bar.
+    (height - 88. - 16. - 2. - 78. * scale).clamp(0., 374. * scale)
+}
+
+#[test]
+fn enlarged_palette_keeps_the_footer_inside_a_short_window() {
+    for scale in [1., 1.15, 1.3, 1.5] {
+        let room = palette_room(440., scale);
+        assert!(room >= 4. * PAL_ROW * scale);
+        assert!(90. + 78. * scale + room <= 424.01);
+    }
+}
+
 /// One palette row: its mark, its name (and the status after it), and its shortcut.
 fn pal_row(t: &Theme, r: &PalRow, i: usize, on: bool, cx: &mut gpui::Context<BoardView>) -> AnyElement {
     let icon: AnyElement = match &r.icon {
@@ -670,7 +691,7 @@ fn pal_row(t: &Theme, r: &PalRow, i: usize, on: bool, cx: &mut gpui::Context<Boa
         .aria_selected(on)
         .aria_label(r.sub.as_ref().map_or_else(|| r.title.clone(), |sub| format!("{}, {sub}", r.title)))
         .w_full()
-        .h(px(PAL_ROW))
+        .h(ui::font(PAL_ROW))
         .px(px(10.))
         .flex()
         .items_center()

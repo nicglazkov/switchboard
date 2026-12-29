@@ -45,12 +45,19 @@ class ChatBase(RpcBase):
                 self.sb._acp_post(sid, 'stop')
         for sid in self.sids:
             until(lambda: not self.sb.acp_running(sid), 'its keeper is gone', 30)
+        for keeper in self.keepers:
+            keeper.join(30)
+            self.assertFalse(keeper.is_alive(), 'keeper thread did not finish')
 
     def here(self):
         """From now on keepers run on a thread of this process."""
+        self.sb.ACP_TICK_S = 0.02
+
         def spawn(sid):
             t = threading.Thread(target=self.sb.acp_run_main, args=(sid,), daemon=True)
             self.keepers.append(t)
+            if sid not in self.sids:  # (one the test didn't start by name must end too)
+                self.sids.append(sid)
             t.start()
         self.sb.acp_spawn = spawn
 
@@ -236,7 +243,7 @@ class RunTest(ChatBase):
         time.sleep(0.2)
         self.assertIsNone(other.poll())
         self.hang(pid)
-        self.sb.ACP_STOP_S, self.sb.ACP_CLOSE_S = 0, -6  # the first wait
+        self.sb.ACP_STOP_S, self.sb.ACP_CLOSE_S, self.sb.ACP_TERM_S = 0, -6, 0.25  # suspended, cannot exit by itself
         self.ok('stop', sid=sid)
         self.assertFalse(self.sb.acp_running(sid))
 
@@ -352,7 +359,7 @@ class RunTest(ChatBase):
         sid = self.start('hello')
         self.quiet(sid)
         rec = self.sb.acp_get(sid)
-        self.sb.ACP_STOP_S, self.sb.ACP_CLOSE_S = 0, -6
+        self.sb.ACP_STOP_S, self.sb.ACP_CLOSE_S, self.sb.ACP_TERM_S = 0, -6, 0.25
         with mock.patch.object(self.sb, 'claude_procs', side_effect=OSError('no ps')):
             self.sb._acp_end([[rec['keeper'][0], rec['keeper'][1] - 1000, 'x']])  # its number went to another program
             time.sleep(0.2)

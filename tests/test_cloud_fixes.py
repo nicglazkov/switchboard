@@ -111,8 +111,8 @@ class AutoFirstStartTest(unittest.TestCase):
         with app.feat.auto.lock:
             app.feat.auto.data.clear()
         n = len(self.f.verbs('caps'))
-        with self.assertRaises(ta.server.HttpError):
-            app.post('/api/route', {'prompt': 'Fix the iOS widget', 'rules': True})
+        pick = app.post('/api/route', {'prompt': 'Fix the iOS widget', 'rules': True})
+        self.assertTrue(pick['machine'], 'a computer that has not said what it can do yet still counts')
         self.assertEqual(len(self.f.verbs('caps')), n)
 
 

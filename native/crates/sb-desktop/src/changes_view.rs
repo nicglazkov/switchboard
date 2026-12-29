@@ -478,11 +478,13 @@ impl View {
             }
             let mut events =
                 div().id("watch-events").flex().flex_col().gap(px(6.)).w_full().max_h(px(140.)).overflow_y_scroll();
-            for event in &p.watch_events {
-                events = events.child(ui::wrap(format!("{} · {} {}", event.label, event.result, event.preview)));
+            for (index, event) in p.watch_events.iter().enumerate() {
+                let number = index + 1;
+                events = events.child(ui::wrap(format!("{}: {} {}", event.label, event.result, event.preview)));
                 if let Some(url) = event.source.as_deref().and_then(changes::github).map(str::to_string) {
                     events = events.child(
                         ui::line_btn(t, SharedString::from(format!("source-{}", event.id)), 32.)
+                            .aria_label(format!("View event {number}, {} on GitHub", event.label))
                             .child("View on GitHub")
                             .on_click(move |_: &ClickEvent, _, cx| open_link(cx, &url)),
                     );
@@ -493,6 +495,7 @@ impl View {
                     req["event"] = event.id.clone().into();
                     events = events.child(
                         ui::line_btn(t, SharedString::from(format!("fix-{}", event.id)), 32.)
+                            .aria_label(format!("Start fix for event {number}, {}, {}", event.label, event.preview))
                             .child("Start fix")
                             .when(self.watch_busy, |b| b.opacity(ui::OFF))
                             .when(!self.watch_busy, |b| {
@@ -647,12 +650,15 @@ impl View {
                     .gap(px(10.))
                     .text_size(crate::ui::font(13.))
                     .child(ui::wrap(e.clone()).text_color(t.dim))
-                    .child(ui::line_btn(t, "changes-retry", 26.).child("Reload changes").on_click(cx.listener(
-                        move |v, _: &ClickEvent, _, cx| {
-                            v.read.remove(&path);
-                            v.pick(path.clone(), cx)
-                        },
-                    )))
+                    .child(
+                        ui::line_btn(t, "changes-retry", 26.)
+                            .aria_label("Reload changes")
+                            .child("Reload changes")
+                            .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                                v.read.remove(&path);
+                                v.pick(path.clone(), cx)
+                            })),
+                    )
             }
             Some(Read::Done(l)) if l.rows.is_empty() => say(l.diff.instead().unwrap_or_default().into()),
             Some(Read::Done(l)) => self.code(t, l.clone()),

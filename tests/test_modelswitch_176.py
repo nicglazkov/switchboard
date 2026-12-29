@@ -139,8 +139,28 @@ class ModelSwitch176Tests(unittest.TestCase):
             ms2.post({'op': 'finish', 'machine': 'studio', 'sid': SID1}, origin='mcp')
         self.assertEqual(ctx.exception.code, 403)
 
+        for op in ('finish', 'dismiss'):
+            with self.assertRaises(FakeHttpError) as changed:
+                ms2.post(dict(op=op, machine='studio', sid=SID1, revision='older'), origin='desktop')
+            self.assertEqual(changed.exception.code, 409)
+        self.assertFalse(app2.other_calls)
+
+        original = app2._other_model
+        def waiting(*args, **kwargs):
+            raise FakeHttpError(409, 'Answer the question first.')
+        app2._other_model = waiting
+        before = app2.bumped
+        with self.assertRaises(FakeHttpError):
+            ms2.post(dict(op='finish', machine='studio', sid=SID1, revision=info['revision']), origin='desktop')
+        app2._other_model = original
+        self.assertGreater(app2.bumped, before)
+        previous = info['revision']
+        ms2.decorate(snap)
+        info = snap['machines'][0]['sessions'][0]['model_switch']
+        self.assertNotEqual(info['revision'], previous)
+
         # Person clicks Finish switch -> submits switch to gpt-5.3 (high)
-        r = ms2.post({'op': 'finish', 'machine': 'studio', 'sid': SID1}, origin='desktop')
+        r = ms2.post({'op': 'finish', 'machine': 'studio', 'sid': SID1, 'revision': info['revision']}, origin='desktop')
         self.assertTrue(r['ok'])
         self.assertEqual(app2.other_calls, [('studio', SID1, 'codex', 'gpt-5.3', 'high', 'idle')])
 
@@ -148,7 +168,10 @@ class ModelSwitch176Tests(unittest.TestCase):
             ms2.post({'op': 'finish', 'machine': 'studio', 'sid': SID1}, origin='desktop')
         self.assertEqual(busy.exception.code, 409)
 
-        # Person can dismiss an interrupted notice
+        with self.assertRaises(FakeHttpError) as changed:
+            ms2.post(dict(op='dismiss', machine='studio', sid=SID1, revision=info['revision']), origin='desktop')
+        self.assertEqual(changed.exception.code, 409)
+        # Legacy clients omit the revision.
         ms2.post({'op': 'dismiss', 'machine': 'studio', 'sid': SID1}, origin='desktop')
         snap2 = {'machines': [{'name': 'studio', 'sessions': [dict(state['studio']['sessions'][0])]}]}
         ms2.decorate(snap2)

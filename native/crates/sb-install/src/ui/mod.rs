@@ -23,7 +23,7 @@ use crate::record::Choices;
 use crate::uninstall;
 use theme::Theme;
 
-actions!(installer, [Quit]);
+actions!(installer, [Quit, FocusNext, FocusPrev]);
 
 pub const MAC: bool = cfg!(target_os = "macos");
 
@@ -162,7 +162,11 @@ pub fn run(args: Args) {
             async {}
         })
         .detach();
-        cx.bind_keys([KeyBinding::new(if MAC { "cmd-q" } else { "ctrl-q" }, Quit, None)]);
+        cx.bind_keys([
+            KeyBinding::new(if MAC { "cmd-q" } else { "ctrl-q" }, Quit, None),
+            KeyBinding::new("tab", FocusNext, None),
+            KeyBinding::new("shift-tab", FocusPrev, None),
+        ]);
         let name = crate::brand::NAME;
         cx.set_menus(vec![Menu::new(format!("Install {name}")).items([MenuItem::action("Quit", Quit)])]);
 

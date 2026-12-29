@@ -348,22 +348,22 @@ class GuardEventTest(unittest.TestCase):
 
         def let_go():  # the sends that still hang end before the stand-in goes, so none reaches a real address
             hang.set()
-            end = time.time() + 30
-            while threading.active_count() > before and time.time() < end:
+            end = time.monotonic() + 30
+            while threading.active_count() > before and time.monotonic() < end:
                 time.sleep(0.01)
             patch.stop()
         patch = mock.patch.object(self.sb, '_urlopen', never)
         patch.start()
         self.addCleanup(let_go)
-        t0 = time.time()
+        t0 = time.monotonic()
         self.assertFalse(self.sb.notify_server({'event': 'guard'}))
         self.assertFalse(self.sb.notify_server({'event': 'guard_answer'}))
         self.sb.hook_ping({'hook_event_name': 'UserPromptSubmit', 'session_id': 'S1'}, None, self.now)
-        took = time.time() - t0
+        took = time.monotonic() - t0
         # A send is made on a thread of its own, which may not have got to it yet on a busy computer.
         first = lambda: [(e, t) for e, u, t in list(tried) if '10.0.0.5' in u]
-        end = time.time() + 30
-        while len(first()) < 3 and time.time() < end:
+        end = time.monotonic() + 30
+        while len(first()) < 3 and time.monotonic() < end:
             time.sleep(0.01)
         self.assertEqual([e for e, _ in first()], ['guard', 'guard_answer', 'ping'], 'every send is still tried, once')
         # How long each send let itself wait is what the prompt pays, and it is the same on a slow computer: the

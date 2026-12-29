@@ -1083,7 +1083,7 @@ impl BoardView {
         let n = s.phones.len();
         let title = match &s.phones[..] {
             [] => "Connect a phone or tablet".into(),
-            [p] => format!("{} is connected", p.name),
+            [p] => paired_phone(&p.name),
             _ => format!("{n} phones and tablets"),
         };
         let sub = match n {
@@ -1197,14 +1197,11 @@ impl BoardView {
             _ => "Give each computer a name you'll recognize on the board.",
         };
         let body = if n == 0 {
-            ui::wrap(
-                "Get a connection command here. Run it in a terminal on the other computer to install the Switchboard \
-                 helper and connect it.",
-            )
-            .text_size(crate::ui::font(13.))
-            .line_height(relative(1.5))
-            .text_color(t.ink2)
-            .into_any_element()
+            ui::wrap(computer_tip())
+                .text_size(crate::ui::font(13.))
+                .line_height(relative(1.5))
+                .text_color(t.ink2)
+                .into_any_element()
         } else {
             let rows = others.iter().map(|(name, label, on)| {
                 let of = Of::Computer(name.clone());
@@ -1249,7 +1246,7 @@ impl BoardView {
         for p in s.phones.iter().rev().filter(|p| s.old_phones.as_ref().is_some_and(|o| !o.contains(&setup_tag(&p.id))))
         {
             v.push((
-                format!("{} is connected", p.name),
+                paired_phone(&p.name),
                 "Removing this device blocks its access to your chats. Nothing on the device is deleted.".into(),
                 Some(self.drop_btn(c, s, p)),
             ));
@@ -1347,7 +1344,7 @@ impl BoardView {
             ));
         }
         let undo_install = s.undo.iter().any(|step| matches!(step, undo::Change::Install(_)));
-        if !s.again && !s.before {
+        if !s.again && !s.before && !undo_install {
             for step in s.install.steps.iter().rev().filter(|step| step.state == StepState::Done) {
                 v.push((
                     format!("Completed setup step: {}", step.title),
@@ -1424,9 +1421,25 @@ impl BoardView {
     }
 }
 
+fn paired_phone(name: &str) -> String {
+    format!("{name} is paired")
+}
+
+fn computer_tip() -> &'static str {
+    "To run chats on another computer, choose Add a computer and run the command there. To open the app there, \
+     get an invitation from Settings > Devices > Add a device."
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_is_separate_from_installing_the_helper() {
+        assert_eq!(paired_phone("Personal"), "Personal is paired");
+        assert!(computer_tip().contains("Add a computer and run the command"));
+        assert!(computer_tip().contains("Settings > Devices > Add a device"));
+    }
 
     #[test]
     fn a_new_account_gets_a_name_that_is_free() {

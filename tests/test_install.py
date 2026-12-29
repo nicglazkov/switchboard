@@ -16,6 +16,98 @@ class InstallTest(unittest.TestCase):
             'hooks': {'SessionStart': [{'hooks': [{'type': 'command', 'command': 'other-tool start'}]}]}}))
         (self.home / '.claude' / 'CLAUDE.md').write_text('# Global\n')
 
+    @unittest.skipIf(os.name == 'nt', 'desktop removal uses the Windows uninstaller there')
+    def test_reviewed_removal_needs_an_idle_computer(self):
+        run = mock.Mock(return_value=mock.Mock(stdout=f'{os.getpid()} check'))
+        self.assertTrue(self.sb.removal_idle(self.home, run))
+        for cmd in ('claude', 'codex', 'agy', 'opencode', 'copilot', 'python3 sb.py acp-run'):
+            run.return_value.stdout = f'{os.getpid()} check\n999999 /bin/{cmd} start'
+            self.assertFalse(self.sb.removal_idle(self.home, run))
+        run.return_value.stdout = ''
+        self.assertFalse(self.sb.removal_idle(self.home, run))
+        run.return_value.stdout = f'{os.getpid()} check'
+        queue = self.sb.paths_q()['queue'] / 'one.json'
+        queue.write_text('{}')
+        self.assertFalse(self.sb.removal_idle(self.home, run))
+        queue.unlink()
+        later = self.home / '.local/share/switchboard/later.json'
+        later.parent.mkdir(parents=True, exist_ok=True)
+        later.write_text('{"items":[{"state":"waiting"}]}')
+        self.assertFalse(self.sb.removal_idle(self.home, run))
+
+        later.unlink()
+        jobs = later.with_name('jobs.json')
+        for state in ({'state': 'started'}, {'state': 'error', 'unclear': True}, {'state': 'error', 'maybe_sent': True}):
+            jobs.write_text(json.dumps({'job': state}))
+            self.assertFalse(self.sb.removal_idle(self.home, run))
+        jobs.write_text('{"job":{"state":"done"}}')
+        self.assertTrue(self.sb.removal_idle(self.home, run))
+
+    def test_reviewed_removal_requires_every_account_and_no_remaining_hooks(self):
+        sb = self.sb
+        path = sb.accounts_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(sb, 'user_home', return_value=self.home):
+            for doc in ({}, {'accounts': [None]}, {'accounts': [{'id': 'work'}]}):
+                path.write_text(json.dumps(doc))
+                self.assertFalse(sb.removal_files_ok(self.home, {}))
+            path.write_text('{"accounts":[]}')
+            self.assertTrue(sb.removal_detached(self.home))
+            hooks = sb.merge_settings({}, sb.installed_sb_path(), sb.hook_python(self.home))
+            self.settings.write_text(json.dumps(hooks))
+            self.assertFalse(sb.removal_detached(self.home))
+
+    def test_reviewed_removal_rechecks_work_and_all_files_before_writing(self):
+        sb = self.sb
+        mock_home = mock.patch.object(sb, 'user_home', return_value=self.home)
+        mock_home.start()
+        self.addCleanup(mock_home.stop)
+        mcp = self.home / '.claude.json'
+        doc = {'mcpServers': {'switchboard': sb.mcp_entry(sb.hook_python(self.home), sb.installed_sb_path())}}
+        mcp.write_text(json.dumps(doc))
+        before = self.settings.read_bytes()
+        reviewed = {}
+        self.assertTrue(sb.removal_files_ok(self.home, reviewed))
+        digest = sb.removal_digest(reviewed)
+        with mock.patch.object(sb, 'removal_idle', return_value=False):
+            self.assertEqual(sb.remove_reviewed(self.home, digest), 2)
+        self.assertEqual(json.loads(mcp.read_text()), doc)
+        def edit_during_check(_home):
+            mcp.write_text('{}')
+            return True
+        with mock.patch.object(sb, 'removal_idle', side_effect=edit_during_check):
+            self.assertEqual(sb.remove_reviewed(self.home, digest), 2)
+        with mock.patch.object(sb, 'removal_idle', return_value=True):
+            self.assertEqual(sb.remove_reviewed(self.home, digest), 2)
+        self.assertEqual(self.settings.read_bytes(), before)
+        self.assertEqual(mcp.read_text(), '{}')
+
+    def test_reviewed_writers_leave_a_replacement_alone(self):
+        sb = self.sb
+        expected = json.loads(self.settings.read_text())
+        self.settings.write_text('{"statusLine":{"command":"my tool"}}')
+        with self.assertRaises(ValueError):
+            sb.uninstall_folder(self.settings.parent, expected)
+        mcp = self.home / '.claude.json'
+        mcp.write_text('{"mcpServers":{"switchboard":{"command":"my tool"}}}')
+        with self.assertRaises(ValueError):
+            sb.uninstall_mcp_at(mcp, {})
+        self.assertIn('my tool', mcp.read_text())
+        hooks = self.home / 'hooks.json'
+        hooks.write_text('{"hooks":{"event":[{"hooks":[{"command":"my tool"}]}]}}')
+        with self.assertRaises(ValueError):
+            sb.remove_reviewed_codex(hooks, {})
+        self.assertIn('my tool', hooks.read_text())
+        self.assertIn('my tool', self.settings.read_text())
+
+    def test_reviewed_removal_preserves_custom_hooks(self):
+        sb = self.sb
+        doc = sb.merge_settings({}, sb.installed_sb_path(), sb.hook_python(sb.user_home()))
+        self.assertTrue(sb.removal_settings_ok(doc))
+        hook = doc['hooks']['SessionStart'][0]['hooks'][0]
+        hook['command'] = 'my-tool && ' + hook['command']
+        self.assertFalse(sb.removal_settings_ok(doc))
+
     def test_merge_adds_everything(self):
         s = self.sb.merge_settings(json.loads(self.settings.read_text()), '/h/.claude/switchboard/sb.py', 'python3')
         self.assertNotIn('CLAUDE_CODE_AUTO_COMPACT_WINDOW', s['env'])  # opt-in: apply_setup adds it, never the merge

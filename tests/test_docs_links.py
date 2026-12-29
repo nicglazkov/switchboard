@@ -18,6 +18,16 @@ def anchors(text):
 
 
 class DocsLinksTest(unittest.TestCase):
+    def test_first_run_guides_name_the_setup_actions_and_manual_start(self):
+        apps = (DOCS / 'apps.md').read_text(encoding='utf-8')
+        install = (DOCS / 'install.md').read_text(encoding='utf-8')
+        for page in (apps, install):
+            self.assertIn('Set up this home computer', page)
+        self.assertIn('Settings > Devices > Add a device', apps)
+        self.assertIn('Stop or undo', apps)
+        self.assertIn('off by default on a new install', install)
+        self.assertIn('~/.local/bin/switchboard start', install)
+
     def test_every_link_to_a_heading_leads_to_one(self):
         pages = [*DOCS.glob('*.md'), *(DOCS / 'features').glob('*.md')]
         self.assertTrue(pages)

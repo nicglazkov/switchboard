@@ -18,6 +18,17 @@ ON_DESK = 'Waiting for a place on Desk: 5 chats that other chats started work th
 OF_ALL = 'Waiting for a place: 12 chats that other chats started work on your computers, the most at a time.'
 
 
+class SmallLimits(unittest.TestCase):
+    """The rules are the same at any number: these tests use small ones instead of the shipped 100."""
+
+    def setUp(self):
+        super().setUp()
+        for name, n in dict(WORK_MAX=5, COMPUTER_MAX=5, ALL_MAX=12, LINE_MAX=20, LINES_MAX=80).items():
+            p = mock.patch.object(subchats, name, n)
+            p.start()
+            self.addCleanup(p.stop)
+
+
 class Many(Three):
     """Three computers. Every start makes a chat of its own, and what it was asked is known by its id."""
     def __init__(self):
@@ -55,8 +66,9 @@ class Many(Three):
         return [r['prompt'].split('\n')[0] for _, r in list(self.started.values())]
 
 
-class Base(unittest.TestCase):
+class Base(SmallLimits):
     def setUp(self):
+        super().setUp()
         self.now, self.f, self.state = [T0], Many(), Path(mkdtemp())
         self.app = self.boot()
 

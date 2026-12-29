@@ -12,6 +12,7 @@ use uninstall::{Layout, Plan, What};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Review {
     pub files: Plan,
+    pub helpers: Option<Helpers>,
     pub inventory: crate::removal_inventory::Inventory,
     identity: (u64, u64),
     executable: (u64, u64),
@@ -27,6 +28,15 @@ pub struct Removal {
     pub plan: Option<Review>,
     pub note: String,
     pub busy: bool,
+    pub confirmation: Option<HelperCheck>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct HelperCheck {
+    pub home: String,
+    pub local: Option<String>,
+    pub settings: String,
+    pub unchecked: bool,
 }
 
 fn layout(exe: &Path, home: &Path) -> io::Result<Layout> {
@@ -112,7 +122,27 @@ pub fn review() -> Result<Review, String> {
     }
     let mut inventory = crate::removal_inventory::Inventory::local(&home);
     inventory.desktop();
-    Ok(Review { inventory, files: plan, identity: identity(&l.app).map_err(|_| changed)?, executable })
+    Ok(Review {
+        inventory,
+        helpers: helpers(&home),
+        files: plan,
+        identity: identity(&l.app).map_err(|_| changed)?,
+        executable,
+    })
+}
+
+pub fn kept_folders(plan: &Review) -> Vec<PathBuf> {
+    let mut folders: Vec<_> = plan
+        .files
+        .keep
+        .iter()
+        .filter_map(|item| item.path.parent())
+        .filter(|folder| folder.is_absolute() && folder.parent().is_some())
+        .map(Path::to_path_buf)
+        .collect();
+    folders.sort();
+    folders.dedup();
+    folders
 }
 
 fn same_removal(before: &Review, current: &Review) -> bool {
@@ -238,8 +268,14 @@ fn only_the_reviewed_app_moves_even_with_matching_markers() {
     };
     let owner = dir.metadata().unwrap().uid();
     let id = identity(&app).unwrap();
-    let review =
-        Review { inventory: Default::default(), files: selected(&layout, Path::exists), identity: id, executable: id };
+    let review = Review {
+        inventory: Default::default(),
+        helpers: None,
+        files: selected(&layout, Path::exists),
+        identity: id,
+        executable: id,
+    };
+    assert_eq!(kept_folders(&review), vec![dir.clone()]);
     let mut updated = review.clone();
     updated.inventory.lines.push("another log".into());
     updated.files.keep.clear();
@@ -278,6 +314,7 @@ fn mac_trash_keeps_the_bundle_intact_and_leaves_neighboring_files() {
     let layout = Layout { app: app.clone(), login_item: Some(login.clone()), ..Default::default() };
     let plan = Review {
         inventory: Default::default(),
+        helpers: None,
         files: selected(&layout, Path::exists),
         identity: identity(&app).unwrap(),
         executable: identity(&exe).unwrap(),
@@ -332,4 +369,266 @@ fn app_target_must_match_platform_kind_and_never_be_a_symlink() {
         assert!(!verify_app_target(&fs::symlink_metadata(&sym).unwrap(), false));
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Helpers {
+    kit: PathBuf,
+    agent: Option<(u64, u64)>,
+    node: Option<(u64, u64)>,
+}
+
+fn matching(path: &Path, original: &Path) -> Option<(u64, u64)> {
+    use std::io::Read;
+    let regular = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_file());
+    if !regular(path) || !regular(original) {
+        return None;
+    }
+    let id = identity(path).ok()?;
+    let mut a = fs::File::open(path).ok()?;
+    let mut b = fs::File::open(original).ok()?;
+    let len = a.metadata().ok()?.len();
+    if len == 0 || len != b.metadata().ok()?.len() {
+        return None;
+    }
+    let (mut x, mut y) = ([0; 16384], [0; 16384]);
+    let mut remaining = len;
+    loop {
+        let n = a.read(&mut x).ok()?;
+        if n == 0 {
+            return (remaining == 0 && b.read(&mut y).ok()? == 0 && identity(path).ok()? == id).then_some(id);
+        }
+        remaining = remaining.checked_sub(n as u64)?;
+        b.read_exact(&mut y[..n]).ok()?;
+        if x[..n] != y[..n] {
+            return None;
+        }
+    }
+}
+
+fn node_name() -> &'static str {
+    if cfg!(target_os = "macos") { "native/dist/switchboard-node-mac" } else { "native/dist/switchboard-node-linux" }
+}
+
+fn helpers(home: &Path) -> Option<Helpers> {
+    if [
+        "SB_SERVER_KIT",
+        "SWITCHBOARD_NODE_CONFIG",
+        "SWITCHBOARD_BASE",
+        "SWITCHBOARD_CONFIG_DIR",
+        "SWITCHBOARD_STATE_DIR",
+        "SB_HOME",
+        "SB_USER_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some())
+    {
+        return None;
+    }
+    let kit = sb_core::hostsetup::Kit::find()?.root;
+    let root = home.canonicalize().ok()?;
+    let reviewed = |name: &str, source: &str| {
+        let file = home.join(name);
+        if file.canonicalize().ok()? != root.join(name) {
+            return None;
+        }
+        matching(&file, &kit.join(source))
+    };
+    let agent = reviewed(".claude/switchboard/sb.py", "agent/sb.py");
+    let node = reviewed(".local/bin/switchboard-node", node_name());
+    (agent.is_some() || node.is_some()).then_some(Helpers { kit, agent, node })
+}
+
+impl Helpers {
+    pub fn description(&self) -> String {
+        let mut lines = vec![];
+        if self.agent.is_some() {
+            lines.push("Remove the matching chat helper, its hooks, tools and search index.");
+        }
+        if self.node.is_some() {
+            lines.push("Remove the matching link program, its login service and connection settings. Other devices may lose access to this computer.");
+        }
+        lines.push("Finish work here first. New work can arrive during removal. Keep the server, chats, accounts, keys and logs. Review again afterward to see what remains.");
+        lines.join(" ")
+    }
+}
+
+fn remove_link(home: &Path, source: &Path, id: (u64, u64), run: impl FnOnce() -> bool) -> bool {
+    let installed = home.join(".local/bin/switchboard-node");
+    let service = home.join(if cfg!(target_os = "macos") {
+        "Library/LaunchAgents/com.switchboard.node.plist"
+    } else {
+        ".config/systemd/user/switchboard-node.service"
+    });
+    matching(&installed, source) == Some(id)
+        && run()
+        && [installed, service].iter().all(|p| p.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
+}
+
+pub fn needs_helpers(board: &sb_core::Snapshot, local: Option<&str>) -> bool {
+    board.later.iter().any(|task| {
+        (task.live() || task.unsure()) && local.is_none_or(|name| task.machine.is_empty() || task.machine == name)
+    }) || local.and_then(|name| board.machine(name)).is_some_and(|m| m.sessions.iter().any(|s| s.alive))
+}
+
+#[test]
+fn a_waiting_start_on_this_computer_needs_the_helper() {
+    let mut board = sb_core::Snapshot::empty();
+    board.later.push(sb_core::later::Item { state: "waiting".into(), machine: "one".into(), ..Default::default() });
+    assert!(needs_helpers(&board, Some("one")));
+    assert!(needs_helpers(&board, None));
+    assert!(!needs_helpers(&board, Some("two")));
+    board.later[0].state = "unclear".into();
+    assert!(needs_helpers(&board, Some("one")));
+}
+
+fn quiet(cmd: &mut std::process::Command) -> bool {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+pub fn check_helpers(plan: &Review) -> Result<(PathBuf, String), String> {
+    use sb_core::hostsetup::{Os, Python, find_python};
+    use std::process::Stdio;
+    let changed = "The installation changed. Review removal again.";
+    let parts = plan.helpers.as_ref().ok_or(changed)?;
+    if cfg!(test) || review()? != *plan {
+        return Err(changed.into());
+    }
+    let failed = "Check running chats and waiting work before reviewing removal again.";
+    let Python::Found { path, .. } = find_python(Os::this()) else {
+        return Err("Couldn’t find Python to check for active chats. The helpers stay here.".into());
+    };
+    let check = sb_core::quiet::command(&path)
+        .args(["-I", "-B"])
+        .arg(parts.kit.join("server/leftovers.py"))
+        .args(["chats", "--os", if cfg!(target_os = "macos") { "mac" } else { "linux" }])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|_| failed)?;
+    if !check.status.success() || check.stdout.as_slice() != b"0\n" {
+        return Err("Check running chats, terminals and waiting tasks before removing helpers.".into());
+    }
+    let mut cmd = sb_core::quiet::command(&path);
+    cmd.args(["-I", "-B"]).arg(parts.kit.join("agent/sb.py")).arg("check-removal");
+    if parts.agent.is_some() {
+        cmd.arg("--settings");
+    }
+    let result = cmd.stdin(Stdio::null()).output().map_err(|_| failed)?;
+    if !result.status.success() {
+        return Err("Check local work and helper settings before reviewing removal again.".into());
+    }
+    Ok((path, String::from_utf8_lossy(&result.stdout).trim().to_string()))
+}
+
+pub fn remove_helpers(plan: &Review, (path, digest): (PathBuf, String)) -> Result<(), String> {
+    if cfg!(test) {
+        return Err("Unavailable".into());
+    }
+    let changed = "Work or settings changed, so review removal again.";
+    let parts = plan.helpers.as_ref().ok_or(changed)?;
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or(changed)?);
+    let failed = "Removal may be incomplete. Review the files again before retrying.";
+    let idle = || {
+        quiet(sb_core::quiet::command(&path).args(["-I", "-B"]).arg(parts.kit.join("agent/sb.py")).arg("check-removal"))
+    };
+    if let Some(id) = parts.node {
+        let source = parts.kit.join(node_name());
+        if matching(&home.join(".local/bin/switchboard-node"), &source) != Some(id)
+            || !quiet(sb_core::quiet::command(&source).args(["uninstall", "--check-reviewed"]))
+        {
+            return Err("Couldn’t verify the link service, so review removal again.".into());
+        }
+    }
+    if let Some(id) = parts.agent {
+        let source = parts.kit.join("agent/sb.py");
+        let installed = home.join(".claude/switchboard/sb.py");
+        if matching(&installed, &source) != Some(id) {
+            return Err(changed.into());
+        }
+        use std::process::Stdio;
+        let status = sb_core::quiet::command(&path)
+            .args(["-I", "-B"])
+            .arg(&source)
+            .arg("remove-reviewed")
+            .arg(digest)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|_| failed)?;
+        if status.code() == Some(2) {
+            return Err(changed.into());
+        }
+        if !status.success() {
+            return Err(failed.into());
+        }
+    }
+    if let Some(id) = parts.node {
+        let source = parts.kit.join(node_name());
+        if !idle()
+            || !remove_link(&home, &source, id, || {
+                quiet(sb_core::quiet::command(&source).args(["uninstall", "--reviewed"]))
+            })
+        {
+            return Err(failed.into());
+        }
+    }
+    if let Some(id) = parts.agent {
+        let source = parts.kit.join("agent/sb.py");
+        let installed = home.join(".claude/switchboard/sb.py");
+        let mut check = sb_core::quiet::command(&path);
+        check.args(["-I", "-B"]).arg(&source).args(["check-removal", "--detached"]);
+        if !quiet(&mut check) || matching(&installed, &source) != Some(id) {
+            return Err(failed.into());
+        }
+        fs::remove_file(installed).map_err(|_| failed)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn only_matching_regular_helpers_are_offered() {
+    let dir = crate::testdir::path("sb-reviewed-helper");
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("source");
+    let installed = dir.join("installed");
+    fs::write(&source, "bundle").unwrap();
+    fs::write(&installed, "edited").unwrap();
+    assert_eq!(matching(&installed, &source), None);
+    fs::write(&installed, "bundle").unwrap();
+    assert_eq!(matching(&installed, &source), identity(&installed).ok());
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&installed, &link).unwrap();
+    assert_eq!(matching(&link, &source), None);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn link_removal_checks_login_service_and_program_after_the_uninstaller() {
+    let home = crate::testdir::path("link-removal");
+    let kit = home.join("kit");
+    let program = home.join(".local/bin/switchboard-node");
+    let service = home.join(if cfg!(target_os = "macos") {
+        "Library/LaunchAgents/com.switchboard.node.plist"
+    } else {
+        ".config/systemd/user/switchboard-node.service"
+    });
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    fs::create_dir_all(service.parent().unwrap()).unwrap();
+    fs::write(&kit, "bundle").unwrap();
+    fs::write(&program, "bundle").unwrap();
+    fs::write(&service, "login").unwrap();
+    let id = identity(&program).unwrap();
+    assert!(!remove_link(&home, &kit, id, || true));
+    assert!(!remove_link(&home, &kit, id, || fs::remove_file(&program).is_ok()));
+    assert!(service.exists());
+    fs::write(&program, "bundle").unwrap();
+    assert!(remove_link(&home, &kit, identity(&program).unwrap(), || {
+        fs::remove_file(&program).is_ok() && fs::remove_file(&service).is_ok()
+    }));
+    assert!(kit.exists());
+    fs::remove_dir_all(home).unwrap();
 }

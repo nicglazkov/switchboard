@@ -129,6 +129,23 @@ pub struct Hit {
     pub parts: Vec<(String, bool)>,
 }
 
+// The index folds runs of whitespace. Keep offsets in the original UTF-8 text.
+fn occurrences<'a>(text: &'a str, phrase: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
+    let mut words = phrase.split_whitespace();
+    let first = words.next().unwrap_or_default();
+    text.match_indices(first).filter_map(move |(start, found)| {
+        let mut tail = &text[start + found.len()..];
+        for word in words.clone() {
+            let trimmed = tail.trim_start();
+            if trimmed.len() == tail.len() {
+                return None;
+            }
+            tail = trimmed.strip_prefix(word)?;
+        }
+        Some(start..text.len() - tail.len())
+    })
+}
+
 impl Hit {
     pub fn yours(&self) -> bool {
         self.who == "you"
@@ -156,7 +173,7 @@ impl Hit {
             if !*on || word.trim().is_empty() || !seen.insert(word) {
                 continue;
             }
-            out.extend(text.match_indices(word.as_str()).map(|(at, w)| at..at + w.len()));
+            out.extend(occurrences(text, word));
         }
         out.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
         let mut end = 0;
@@ -342,7 +359,7 @@ pub enum Line {
 }
 
 impl Line {
-    fn text(&self) -> &str {
+    pub fn text(&self) -> &str {
         match self {
             Line::You(t) | Line::Agent(t) | Line::Note(t) | Line::Steps(t) | Line::Pasted { text: t, .. } => t,
         }
@@ -351,7 +368,32 @@ impl Line {
 
 /// The first of the message's lines (`at`) that has a found word, else its first one.
 pub fn line_of(hit: &Hit, lines: &[Line], at: Range<usize>) -> Option<usize> {
-    at.clone().find(|n| !hit.marks(lines[*n].text()).is_empty()).or(at.clone().next())
+    let mut candidates =
+        (at.start..at.end.min(lines.len())).filter(|&n| !matches!(lines[n], Line::Steps(_) | Line::Note(_)));
+    let first = candidates.next()?;
+    if candidates.next().is_none() {
+        return Some(first);
+    }
+    let excerpt = hit.parts.iter().map(|(part, _)| part.as_str()).collect::<String>();
+    let excerpt = excerpt.trim_matches('…').trim();
+    let mut fallback = None;
+    for (n, line) in lines.iter().enumerate().take(at.end).skip(first) {
+        if matches!(line, Line::Steps(_) | Line::Note(_)) {
+            continue;
+        }
+        if !excerpt.is_empty() && occurrences(line.text(), excerpt).next().is_some() {
+            return Some(n);
+        }
+        if fallback.is_none()
+            && hit
+                .parts
+                .iter()
+                .any(|(part, on)| *on && !part.trim().is_empty() && occurrences(line.text(), part).next().is_some())
+        {
+            fallback = Some(n);
+        }
+    }
+    fallback.or(Some(first))
 }
 
 /// How much of a pasted text shows until it is opened.
@@ -393,7 +435,6 @@ pub fn short(text: &str, marks: &[Range<usize>]) -> Option<(String, Vec<Range<us
 
 /// The lines of what was read, and which of them are the message at `o`.
 pub fn lines(page: &Page, o: u64) -> (Vec<Line>, Range<usize>) {
-    let hit = page.said_at(o).map(str::as_ptr);
     let (mut out, mut at) = (Vec::new(), 0..0);
     let mut steps: Option<(String, usize)> = None;
     let close = |steps: &mut Option<(String, usize)>, out: &mut Vec<Line>| {
@@ -405,7 +446,8 @@ pub fn lines(page: &Page, o: u64) -> (Vec<Line>, Range<usize>) {
             }));
         }
     };
-    for row in page.rows() {
+    for n in 0..page.row_count() {
+        let Some(row) = page.row(n) else { continue };
         let line = match row {
             Row::Tool { verb, what, .. } => {
                 match &mut steps {
@@ -417,8 +459,8 @@ pub fn lines(page: &Page, o: u64) -> (Vec<Line>, Range<usize>) {
             Row::Thought(_) => continue,
             Row::You(t) | Row::Said(t) => {
                 close(&mut steps, &mut out);
-                if at.is_empty() && hit == Some(t.as_ptr()) {
-                    at = out.len()..out.len() + 1;
+                if page.row_offset(n) == Some(o) {
+                    at = if at.is_empty() { out.len() } else { at.start }..out.len() + 1;
                 }
                 if matches!(row, Row::You(_)) { Line::You(t.into()) } else { Line::Agent(t.into()) }
             }
@@ -544,6 +586,28 @@ mod tests {
 
     fn hit(word: &str) -> Hit {
         Hit { o: 10, parts: vec![(word.into(), true)], ..Default::default() }
+    }
+
+    #[test]
+    fn two_blocks_can_match_in_one_record() {
+        let mut page = Page::default();
+        let reply = serde_json::json!({"start":0,"end":90,"items":[
+            {"k":"text","o":10,"text":"First fern"}, {"k":"text","o":10,"text":"Second\nfern"}]});
+        page.take(None, serde_json::from_value(reply).unwrap());
+        let (rows, at) = lines(&page, 10);
+        let mut second = hit("fern");
+        second.parts.insert(0, ("Second ".into(), false));
+        assert_eq!(line_of(&second, &rows, at), Some(1));
+    }
+
+    #[test]
+    fn phrase_skips_steps_and_keeps_original_offsets() {
+        let text = "🌱 green\n  fern";
+        let rows = [Line::Agent("fern".into()), Line::Steps("green fern".into()), Line::Agent(text.into())];
+        let h = hit("green fern");
+        assert_eq!(line_of(&h, &rows, 0..4), Some(2));
+        assert_eq!(&text[h.marks(text)[0].clone()], "green\n  fern");
+        assert_eq!(line_of(&h, &rows, 4..6), None);
     }
 
     #[test]

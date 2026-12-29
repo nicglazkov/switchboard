@@ -93,16 +93,15 @@ computer's own chats show on the board. `--no-link` skips this, and `switchboard
 
 You can also install from two other places:
 
-- From the desktop app. On a Mac, or on Linux with the app from the `.tar.gz`, open the app. When it finds no
-  home computer on the network, choose **Run the server on this computer**. The app installs from the copy it
-  carries, as you, and then connects to `http://localhost:8130`. Then it shows the optional settings, all off. It
-  skips the rest of first-run setup, so add your other computers afterwards.
+- From the desktop app, choose **Set up this home computer**. If the app includes the server, it installs
+  it under your account and connects to it. Otherwise it opens the setup guide. Review the optional settings,
+  sign in to your agents, pair your phone and add other computers. You can skip these steps.
 - From a copy of the repository. Clone it and run `scripts/install/install-server.sh`. Without a ready-made
   hub, the installer builds one with [Rust](https://rustup.rs), or installs without it when Rust is missing.
 
 ### Answer setup's questions
 
-First-run setup starts when the installer is done. It asks four things:
+When you install from a terminal, first-run setup asks four things:
 
 1. The home computer's address, which the app and your other computers use to reach it. Setup lists the
    addresses it found: the computer's address on your network, its Tailscale name when Tailscale is running, and
@@ -151,9 +150,12 @@ The installer changes nothing outside your own account. It sets up:
 | The hub | `~/.local/bin/switchboard-hub`, port 8132 | Carries chat terminals and the links from your computers |
 | The `switchboard` command | `~/.local/bin` | See [Commands](commands.md) |
 
-The server, the downloads and the hub each run as a service that starts when you log in: a LaunchAgent on a Mac,
-a systemd user service on Linux. Your other computers and phones need the server, so setup doesn't ask about this. It
-says so before it does it. To turn it off, install again with `--no-service`.
+Starting the server at login is off by default on a new install. This is separate from opening the desktop
+app at login. After a restart, run `~/.local/bin/switchboard start` in a terminal on the home computer.
+
+To start the server, downloads and hub when you sign in, turn on **Start at login** during server setup or
+use `--service` with the terminal installer. This uses LaunchAgents on a Mac and systemd user services on Linux.
+To turn it off, install again with `--no-service`.
 
 The figure doesn't draw a second use of the hub: the app also connects to port 8132 when you open a chat's
 terminal.

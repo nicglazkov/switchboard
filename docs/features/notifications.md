@@ -13,6 +13,12 @@ description: The notifications Switchboard sends, on the desktop and on the iPho
 Notifications tell you that a chat needs you when you aren't looking at the board, the app's main view of every
 chat. This page lists each notification, when it fires, and how to turn it off.
 
+## Clear an alert everywhere
+
+On desktop, open **Notices** and choose **Dismiss on all devices** for the alert. On iPhone, swipe to dismiss the chat notification. Once your home computer receives the dismissal, other devices can clear the same alert. A device that’s offline may still show it until it reconnects.
+
+Dismissing an alert leaves the question open. Open the chat to answer it. A new question in the same chat gets its own alert.
+
 ## How it works
 
 A message from Switchboard can show in three places.
@@ -49,9 +55,7 @@ Click a notification to open the board at that chat. When the chat asks for a pe
 
 ### Inside the app
 
-Short messages appear in the bottom right corner of the window. When one leaves the corner, it waits behind
-**Notices** at the right of the status bar until you act on it or select **Ignore**. **Ignore** and **Clear all**
-each ask you to confirm.
+Short messages appear in the bottom right corner of the window. Open **Notices** to see them again. Choose **Dismiss** for one local notice or **Clear all** for the list, then confirm. To clear a chat alert everywhere, use **Dismiss on all devices**.
 
 ### On your iPhone
 

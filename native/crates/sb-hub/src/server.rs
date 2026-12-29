@@ -873,13 +873,13 @@ async fn relay(hub: &Hub, ws: &mut WebSocket, shared: &Arc<Shared>, seat: Seat) 
 }
 
 pub async fn serve(hub: Arc<Hub>, listener: tokio::net::TcpListener) -> std::io::Result<()> {
-    axum::serve(listener, router(hub).into_make_service_with_connect_info::<SocketAddr>()).await
+    crate::progress::serve(listener, router(hub)).await
 }
 
 /// Serves `public_router` on the tunnel listener. The same hub as `serve`: one list of terminals, links and
 /// pairing codes, reached two ways.
 pub async fn serve_public(hub: Arc<Hub>, listener: tokio::net::TcpListener) -> std::io::Result<()> {
-    axum::serve(listener, public_router(hub).into_make_service_with_connect_info::<SocketAddr>()).await
+    crate::progress::serve(listener, public_router(hub)).await
 }
 
 #[cfg(test)]

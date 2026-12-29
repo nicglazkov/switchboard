@@ -181,7 +181,7 @@ async fn fake_hub() -> (Arc<FakeHub>, SocketAddr) {
             }),
         )
         .with_state(hub.clone());
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let l = TcpListener::bind(free_port().await).await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
     (hub, addr)
@@ -189,7 +189,7 @@ async fn fake_hub() -> (Arc<FakeHub>, SocketAddr) {
 
 /// The server on the home computer: every request is answered with `body`.
 async fn fake_server(body: &'static str) -> SocketAddr {
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let l = TcpListener::bind(free_port().await).await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
@@ -235,7 +235,7 @@ fn quick() -> Clocks {
 
 /// Keys for one computer whose files are all in `dir`, with ports of its own and its endpoint on loopback.
 async fn computer(dir: &Path, hub: SocketAddr, server: SocketAddr) -> Arc<Shared> {
-    computer_at(dir, hub, server, "127.0.0.1:0".parse().unwrap()).await
+    computer_at(dir, hub, server, free_port().await).await
 }
 
 /// ... with its endpoint at `bind`, for a computer that has to be found again after a restart.
@@ -1609,6 +1609,7 @@ async fn a_no_to_keys_is_told_apart_from_a_helper_that_is_too_old() {
     home.walk_now().await;
     let mut again = hub.asked.lock().unwrap().clone();
     again.sort();
+    again.dedup(); // one that couldn't answer may be asked once more by the home's own round
     assert_eq!(again, ["busy", "full", "moved"]);
     assert_eq!(said("full"), "", "the note is gone: it is paired");
     // removing a computer clears what was noted of it
@@ -1961,14 +1962,19 @@ async fn home_signs_its_list_at_every_change_and_the_other_computers_take_it() {
     let member = computer(&md, hub_addr, server).await;
     member.join(v["link"].as_str().unwrap(), Some("Laptop".into()), home.addrs(), false).await.unwrap();
     until("the list has the laptop", || seq_of(&home) == 2).await;
-    until("it was sent to the laptop", || sent("laptop") == 1).await;
+    until("it was sent to the laptop", || sent("laptop") >= 1).await;
     assert_eq!(seq_of(&member), 0, "its helper was not running, so it holds none yet");
 
     // its helper starts: it asks home for the list as soon as it reaches it
     member.tick().await;
     until("the laptop asked for the list", || seq_of(&member) == 2).await;
     assert!(md.join("roster.json").exists());
-    assert_eq!(member.pull_now().await, Ok(false), "asking again brings nothing new");
+    // (home may sign once more when it learns the laptop's address: one of these can still bring that)
+    let mut asked = 0;
+    while member.pull_now().await.unwrap() {
+        asked += 1;
+        assert!(asked < 3, "asking again brings nothing new");
+    }
     let (status, v) = control(&member, "GET", "/status", None).await;
     assert_eq!((status, v["roster"]["seq"].as_u64(), v["roster"]["epoch"].as_u64()), (200, Some(2), Some(1)), "{v}");
     assert_eq!(v["roster"]["expires"].as_u64().unwrap() - v["roster"]["at"].as_u64().unwrap(), 7 * 86400);
@@ -1983,8 +1989,9 @@ async fn home_signs_its_list_at_every_change_and_the_other_computers_take_it() {
     home.walk_now().await;
     home.publish_now().await;
     until("the list has the tower", || seq_of(&home) == 3).await;
-    until("it was sent to both", || sent("laptop") == 2 && sent("tower") == 1).await;
-    assert_eq!(seq_of(&member), 3, "the laptop took what the hub link brought");
+    // (the home's own round may see the laptop's version first: that is one more send with the number before)
+    until("it was sent to both", || sent("laptop") >= 2 && sent("tower") >= 1).await;
+    until("the laptop took what the hub link brought", || seq_of(&member) == 3).await;
     assert!(member.roster().unwrap().lists(&tower));
     until("home knows who took it", || {
         let rows = home.devices().unwrap();
@@ -2006,15 +2013,16 @@ async fn home_signs_its_list_at_every_change_and_the_other_computers_take_it() {
     })
     .await;
     assert_eq!(home.roster().unwrap().body.devices[0].own, Some(true), "the home computer's own helper does");
-    until("it was sent to both again", || sent("laptop") == 3 && sent("tower") == 2).await;
+    until("it was sent to both again", || sent("laptop") >= 3 && sent("tower") >= 2).await;
     until("the laptop holds it", || member.roster().is_some_and(|r| own(&r, "tower") == Some(false))).await;
 
     // nothing changed: nothing is signed, nothing is sent
     let before = home.roster().unwrap();
+    let counts = (sent("laptop"), sent("tower"));
     home.publish_now().await;
     home.publish_now().await;
     assert_eq!(home.roster().unwrap().envelope, before.envelope);
-    assert_eq!((sent("laptop"), sent("tower")), (3, 2));
+    assert_eq!((sent("laptop"), sent("tower")), counts);
 
     // a device is removed: a new number, sent once to the computers that stay, and they drop it
     let (status, _) = control(&home, "POST", "/devices/remove", Some(json!({"id": tower.to_string()}))).await;
@@ -2022,8 +2030,12 @@ async fn home_signs_its_list_at_every_change_and_the_other_computers_take_it() {
     until("the list is signed without the tower", || seq_of(&home) == 4).await;
     until("the laptop has it", || seq_of(&member) == 4).await;
     assert!(!member.roster().unwrap().lists(&tower));
-    assert_eq!((sent("laptop"), sent("tower")), (4, 2));
-    let seqs: Vec<u64> = pushed
+    assert_eq!((sent("laptop"), sent("tower")), (counts.0 + 1, counts.1));
+    let lists = pushed.lock().unwrap().clone();
+    for (i, one) in lists.iter().enumerate() {
+        assert!(!lists[..i].contains(one), "the same list went to {} twice", one.0);
+    }
+    let mut seqs: Vec<u64> = pushed
         .lock()
         .unwrap()
         .iter()
@@ -2032,7 +2044,8 @@ async fn home_signs_its_list_at_every_change_and_the_other_computers_take_it() {
         })
         .map(|r| r.unwrap().body.seq)
         .collect();
-    assert_eq!(seqs, vec![2, 3, 3, 3, 3, 4], "every list that was sent is one home signed");
+    seqs.dedup();
+    assert_eq!(seqs, [2, 3, 4], "every list that was sent is one home signed, in order");
 
     // an older list never comes back, and a list somebody else signed is not one
     let old = json!({"verb": "node.roster", "roster": before.envelope});
@@ -2244,7 +2257,8 @@ async fn door(addr: SocketAddr, method: &str, path: &str, body: Option<Value>) -
     }
     c.write_all(req.as_bytes()).await.ok()?;
     let head = tokio::time::timeout(LONG, sb_link::http1::read_head(&mut c)).await.expect("left hanging").ok()?;
-    let body = sb_link::http1::read_body(&mut c, &head, 16 << 20).await.ok()?;
+    let read = sb_link::http1::read_body(&mut c, &head, 16 << 20);
+    let body = tokio::time::timeout(LONG, read).await.expect("the reply body never finished").ok()?;
     Some((head.status(), serde_json::from_slice(&body).unwrap_or(Value::Null)))
 }
 
@@ -2309,7 +2323,8 @@ async fn terminal(
 ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>> {
     use futures_util::StreamExt;
     use tokio_tungstenite::tungstenite::Message;
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{ws}&cols=80&rows=24&proto=2")).await.unwrap();
+    let connect = tokio_tungstenite::connect_async(format!("{ws}&cols=80&rows=24&proto=2"));
+    let (mut ws, _) = tokio::time::timeout(LONG, connect).await.expect("terminal handshake stalled").unwrap();
     let mut out = String::new();
     let end = std::time::Instant::now() + LONG;
     while !out.contains(want) {

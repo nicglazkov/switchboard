@@ -206,6 +206,50 @@ class Evidence(ChangesBase):
             self.assertEqual(self.op('status')['reviews'][0]['state'], 'clean')
             self.launch.assert_called_once()
 
+    def test_repeated_start_keeps_uncertain_receipt_and_never_relaunches(self):
+        with mock.patch.object(self.sb, 'codex_find', return_value={'cwd': str(self.top)}):
+            rid = self.op('preview', summary='Check layout')['ticket']
+            row = self.op('start', summary='Check layout', ticket=rid)['review']
+            file = self.sb.SB_HOME / 'chat-evidence' / SID / (rid + '.json')
+            self.sb.cfg_write(file, dict(row, at=1))
+            self.assertEqual(self.op('start', ticket=rid)['review']['state'], 'uncertain')
+            self.assertEqual(self.op('status')['reviews'][0]['state'], 'uncertain')
+            self.sb.cfg_write(file, dict(row, ticket='0' * 32))
+            self.op('start', ticket=rid, ok=False)
+            self.sb._idea_worker(SID, rid)
+            self.run_review.assert_not_called()
+            file.unlink()
+            self.op('start', ticket=rid, summary='Check layout', ok=False)
+            self.launch.assert_called_once()
+
+    def test_saved_review_and_picture_open_without_preview_files(self):
+        root = self.sb.SB_HOME / 'chat-evidence' / SID
+        root.mkdir(parents=True, exist_ok=True)
+        ticket = 'ab' * 16
+        review = dict(ticket=ticket, at=1, state='clean', reviewer='Claude Code', prompt='Review', answer='CLEAN')
+        before = dict(png=base64.b64encode(control(3, False)).decode(), size='3 × 1', at=1, description='View')
+        self.sb.cfg_write(root / (ticket + '.json'), review)
+        self.sb.cfg_write(root / 'pictures.json', dict(before=before, version='cd' * 16))
+        status = self.op('status')
+        self.assertEqual(status['reviews'], [review])
+        self.assertEqual(status['before'], before)
+        self.assertEqual(self.op('start', ticket=ticket)['review'], review)
+        self.launch.assert_not_called()
+
+    def test_bad_draft_cannot_replace_a_saved_picture(self):
+        source = self.top / 'preview.png'
+        source.write_bytes(control(3, False))
+        args = dict(source=source.name, description='Button')
+        pair = self.op('save', ticket=self.op('before', **args)['ticket'])
+        draft = self.op('after', **args)
+        rid = draft['ticket']
+        file = self.sb.SB_HOME / 'chat-evidence' / SID / (rid + '.pngdraft')
+        for bad in (dict(at=1), dict(at=None), dict(at=10**11), dict(side='before2'),
+                    dict(png=''), dict(png='AAAA'), dict(png='not base64'), dict(size='wrong')):
+            self.sb.cfg_write(file, dict(draft['draft'], **bad))
+            self.op('save', ticket=rid, version=pair['version'], ok=False)
+            self.assertEqual(self.op('status')['version'], pair['version'])
+
     def test_pair_discard_wrong_chat_reconnect_and_delete(self):
         source = self.top / 'preview.png'
         args = dict(source=source.name, description='Button in dark mode')

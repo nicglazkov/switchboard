@@ -623,7 +623,10 @@ uninstall_node() {  # (it prints each thing as it goes, and stops its service la
 case "${1:-status}" in
   start) start "${2:-}"; rc=$?; sleep 2; status; exit "$rc" ;;
   stop-setup)
-    case "$(mode)" in
+    # The first unit may already be beside its original name on a retry.
+    setup_mode=${2:-$(mode)}
+    for phase in check stop; do
+    case "$setup_mode" in
       systemd)
         for p in $PARTS; do
           [ -f "$HOME/.config/systemd/user/$(unit "$p").service" ] || continue
@@ -632,6 +635,12 @@ case "${1:-status}" in
           link="$HOME/.config/systemd/user/default.target.wants/$name"
           fragment=$(systemctl --user show -p FragmentPath --value "$name") || exit 1
           [ "$fragment" = "$file" ] || exit 1
+          if [ -L "$link" ]; then
+            [ "$link" -ef "$file" ] || exit 1
+          elif [ -e "$link" ]; then
+            exit 1
+          fi
+          [ "$phase" = stop ] || continue
           systemctl --user stop "$name" || exit 1
           if [ -L "$link" ]; then
             [ "$link" -ef "$file" ] && rm "$link" || exit 1
@@ -646,6 +655,7 @@ case "${1:-status}" in
           [ "$rc" = 0 ] || exit 1
           path=$(printf '%s\n' "$info" | sed -n 's/^[[:space:]]*path = //p' | head -1)
           [ "$path" = "$HOME/Library/LaunchAgents/$(label "$p").plist" ] || exit 1
+          [ "$phase" = stop ] || continue
           launchctl bootout "$target" || exit 1
         done ;;
       plain)
@@ -660,11 +670,14 @@ case "${1:-status}" in
             server:*" -u $APP/server/server.py"|hub:"$BIN/switchboard-hub"|downloads:*" $APP/server/downloads.py --port "*" --directory $SHARE/downloads") ;;
             *) exit 1 ;;
           esac
+          [ "$phase" = stop ] || continue
           kill "$pid" || exit 1
           for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
           if kill -0 "$pid" 2>/dev/null; then exit 1; fi
         done ;;
-    esac ;;
+      *) exit 1 ;;
+    esac
+    done ;;
   stop) stop; echo "Stopped." ;;
   restart) stop; start; rc=$?; sleep 2; status; exit "$rc" ;;
   status) status ;;

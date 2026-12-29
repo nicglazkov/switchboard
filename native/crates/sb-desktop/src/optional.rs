@@ -320,6 +320,7 @@ impl BoardView {
                 .child(
                     ui::line_btn(&t, "tray-optional", 26.)
                         .text_size(crate::ui::font(12.5))
+                        .aria_label("Review settings")
                         .child("Review settings")
                         .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.notices_open = false;

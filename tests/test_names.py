@@ -226,6 +226,7 @@ class OlderHelperNameTest(unittest.TestCase):
 
         class FakeFleet:
             machines = {'studio': {'name': 'studio', 'label': 'Studio'}}
+            order = ['studio']
             state = {'studio': {'name': 'studio', 'label': 'Studio', 'online': True, 'features': [], 'sessions': [{'sid': SID_A}]}}
             lock = __import__('threading').Lock()
 

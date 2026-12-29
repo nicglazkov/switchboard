@@ -211,13 +211,22 @@ class PipeTest(Folder):
                              env=dict(os.environ, **(env or {})))
         w.stdin.close()
         try:
-            end = time.time() + 20
-            while not (self.log.exists() and 'one' in self.log.read_text()) and time.time() < end:
+            end = time.monotonic() + 30
+            while time.monotonic() < end:
+                try:
+                    if 'one' in self.log.read_text():
+                        break
+                except FileNotFoundError:
+                    pass
                 time.sleep(0.02)
+            else:
+                self.fail('The writer never logged the first line')
             w.kill()
             w.wait(10)
             p.communicate(b'go\n', timeout=20)
         finally:
+            w.kill()
+            w.wait(10)
             p.kill()
             p.wait(10)
         self.assertEqual((self.d / 'end').read_text() if (self.d / 'end').exists() else 'stopped', 'went on')

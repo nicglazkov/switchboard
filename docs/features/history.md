@@ -1,5 +1,5 @@
 ---
-description: Find a chat by name or folder. Search messages in Claude Code and Codex chats.
+description: Find a chat by name or folder. Search chat messages across agents.
 ---
 
 # History
@@ -13,7 +13,21 @@ History groups chats by day, newest first. It includes chats that have left the 
 
 ## Shortcuts in iPhone Search
 
+Choose **Actions** in Search to browse commands and settings without typing. From an open chat, tap **Actions** to see what you can do there. Use **Find** to look for words in that chat. Choose **Messages** in Search to look across chats.
+
 Search for **Usage**, **Projects** or **Computers** to open that page. When the current chat has a known folder, search for **current folder** to open it in Files.
+
+## Tabs and saved screens on iPhone
+
+Choose **Open tabs** from a chat to switch chats. Use the tab menu to move a tab up or down or close other tabs. **Close group** closes its tabs on this iPhone. The chats keep running.
+
+In **Settings**, find **Saved terminal screens**. **Clear saved screens** removes the screens of closed tabs saved on this iPhone for the current home computer. Open tabs, chats and drafts stay.
+
+## Release notes and server details on iPhone
+
+For offline release notes, open **Settings > About Switchboard > What’s new**. **Releases on GitHub** needs a connection.
+
+Open **Chats and home computer** in Settings to check the server’s system, Python version and disk space when available. If space is low, free up room on the home computer for history and logs.
 
 ## Page timings on iPhone
 
@@ -72,19 +86,19 @@ The list loads a page at a time. **Show more** loads the next page, and **Refres
 
 ### Search everything that was said
 
-1. Select **Messages** next to the search field (which searches Claude Code and Codex chats), or press ++cmd+k++
+1. Select **Messages** next to the search field, or press ++cmd+k++
    (++ctrl+k++), type what you remember and select **Search messages for ...** at the end of the list.
 2. Type a word or two. Every word has to be in the same message. Words in quotes have to stand together.
-3. Select a match. The chat opens beside the list at that message, with what came before and after it.
+3. Select any of the matches shown for a chat. On desktop, the chat opens beside the list. On iPhone, tap a match to see the conversation around it. The highlight can span line breaks.
 
 A long text that was pasted into a message is cut to the part with the match. Choose **Show full message** to expand it. For pastes over 6,000 characters the helper keeps the start and end for display. **Show start and end** opens those two pieces with `[...]` between them. Find warns when it can only search part of a message.
 
 Search names each computer where the oldest chats no longer fit and gives the cutoff date. If the disk is nearly full, it also tells you which computer needs space before it can add newer chats.
 
 **Load earlier messages** and **Load later messages** read on in the chat. **Open terminal** goes back to the chat
-itself. Reading a chat here never starts it.
+itself. For an agent without a terminal, choose **Open chat**. Reading a match never starts work.
 
-You can narrow the matches by computer, folder, agent (**Claude** or **Codex**) and time.
+You can narrow the matches by computer, folder, agent and time.
 
 Above the matches, History names every computer they may lack something of: one that is off, one that needs an update,
 one where search is turned off, and one that is still reading its older chats. The list fills up by itself while a
@@ -132,7 +146,7 @@ the Default Codex account are always listed.
 - Codex does not report a price per chat. Your plan or account can still incur charges.
 - You can read a chat's messages and summary only while its computer is online. The list still shows the chat, and
   Switchboard says when the computer can't be reached.
-- **Messages** covers what you and the agent wrote, not what tools printed. It covers Claude Code and Codex chats.
+- **Messages** covers what you and the agent wrote, not what tools printed. Current helpers also index Antigravity, OpenCode and GitHub Copilot messages while those agents are enabled. Older helpers search only Claude Code and Codex.
 - Each chat shows its three newest matches, and how many older ones it has.
 - **Compact into one chat** reads the 40 newest chats of a thread.
 - History can't delete a chat.

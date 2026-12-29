@@ -1,7 +1,7 @@
 import json, os, sys, threading, time, unittest, unittest.mock, urllib.request, urllib.error
 from pathlib import Path
 from tempfile import mkdtemp
-from tests.helpers import curl_sent
+from tests.helpers import curl_sent, until
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import fleet, guard, apns, server  # noqa: E402
 
@@ -252,6 +252,8 @@ class ApnsTest(unittest.TestCase):
         self.assertEqual(status, 200)
         args, stdin = self.ran[0]
         self.assertIn('--http2', args)
+        for private in ('ab' * 32, 'Cold session held', '/s/desk/S1'):
+            self.assertNotIn(private, ' '.join(args))
         _, payload, to = curl_sent(stdin)
         self.assertTrue(to.endswith('/3/device/' + 'ab' * 32))
         self.assertEqual(payload['url'], '/s/desk/S1')
@@ -622,9 +624,7 @@ class ContinueTest(HttpTest):
             t.calls.clear()
             st, b = self.req('/api/continue', {'machine': 'desk', 'sid': 'S1', 'to': 'tower', 'folder': 'moved', 'create': True})
             self.assertEqual(st, 200, b)
-            for _ in range(50):
-                if any(c[1]['verb'] == 'start' for c in t.calls): break
-                time.sleep(0.05)
+            until(lambda: any(c[1]['verb'] == 'start' for c in t.calls), 'move step')
             start = [c for c in t.calls if c[1]['verb'] == 'start'][0]
             self.assertEqual(start[0], 'tower')
             self.assertEqual(start[1]['handoff_text'], 'NOTES')
@@ -632,9 +632,7 @@ class ContinueTest(HttpTest):
             self.assertEqual(start[1]['from'], 'Desk')
             self.assertEqual((start[1]['chrome'], start[1]['effort']), (True, 'ultracode'))  # what the old chat could do
             self.assertNotIn('topic', start[1])  # S1 is not on the list, so the new session is named from its own folder
-            for _ in range(50):
-                if any(c[1]['verb'] == 'supersede' for c in t.calls): break
-                time.sleep(0.05)
+            until(lambda: any(c[1]['verb'] == 'supersede' for c in t.calls), 'move step')
             sup = [c for c in t.calls if c[1]['verb'] == 'supersede']
             self.assertEqual([(c[0], c[1]['sid'], c[1]['by']['machine']) for c in sup], [('desk', 'S1', 'tower')])
         finally:
@@ -757,12 +755,17 @@ class WireTest(unittest.TestCase):
         c.request('GET', '/api/stream')
         r = c.getresponse()
         seen, v = [], self.app.version
-        while seen.count('change') < 2:
-            line = r.fp.readline().decode().strip()
+        for _ in range(500):
+            if seen.count('change') >= 2:
+                break
+            raw = r.fp.readline()
+            self.assertTrue(raw, 'stream closed before the second change')
+            line = raw.decode().strip()
             if line.startswith('event: '):
                 seen.append(line[7:])
             elif line == ': beat':
                 seen.append('beat')
+        self.assertEqual(seen.count('change'), 2)
         self.assertEqual(seen[0], 'hello')
         self.assertIn('beat', seen[1:seen.index('change')], 'beats first, then the nudge')
         self.assertEqual(self.app.version, v, 'nothing changed')

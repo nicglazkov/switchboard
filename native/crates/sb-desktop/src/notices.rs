@@ -48,7 +48,8 @@ impl BoardView {
         }
         let has_local =
             !c.app.settings.notices.is_empty() || !c.app.setup_parked().is_empty() || c.app.optional_waits();
-        let label = if has_local { "Notices" } else { "Activity" };
+        let label =
+            if has_local || c.app.snap.alerts.as_ref().is_some_and(|a| !a.is_empty()) { "Notices" } else { "Activity" };
         Some(
             ui::ghost(&t, "sb-notices", None, None)
                 .aria_label(format!("{label}, {n} total, {new} new"))
@@ -130,10 +131,14 @@ impl BoardView {
         let optional = self.optional_row(c);
         let rows = self.tray_rows(c);
         let activity = &c.app.snap.activity;
-        let n = rows.len() + usize::from(optional.is_some()) + activity.items.len();
+        let alerts = c.app.snap.alerts.as_deref().unwrap_or_default();
+        let n = rows.len() + usize::from(optional.is_some()) + activity.items.len() + alerts.len();
         let clear_armed = self.ignore_armed.as_deref() == Some("all");
-        let heading =
-            if rows.is_empty() && optional.is_none() && !activity.items.is_empty() { "Activity" } else { "Notices" };
+        let heading = if alerts.is_empty() && rows.is_empty() && optional.is_none() && !activity.items.is_empty() {
+            "Activity"
+        } else {
+            "Notices"
+        };
         let head = div()
             .pl(px(16.))
             .pr(px(8.))
@@ -167,6 +172,7 @@ impl BoardView {
                         .px(px(10.))
                         .text_size(crate::ui::font(12.5))
                         .text_color(t.bad)
+                        .aria_label("Clear all notices")
                         .child("Clear all notices")
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                             if this.ignore_armed.as_deref() == Some("all") {
@@ -216,6 +222,28 @@ impl BoardView {
                     .text_size(crate::ui::font(12.5))
                     .text_color(t.faint)
                     .child("No notices. Closed alerts appear here until you act on them or dismiss them."),
+            );
+        }
+        for (i, alert) in alerts.iter().enumerate() {
+            let home = c.app.chat_home();
+            let shown = alert.clone();
+            let title = format!("{}: {} ({})", alert.title, alert.text, alert.on);
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .px(px(16.))
+                    .py(px(8.))
+                    .gap(px(6.))
+                    .child(ui::wrap(title.clone()).text_size(ui::font(13.)))
+                    .child(
+                        ui::line_btn(&t, SharedString::from(format!("dismiss-alert-{}", alert.id)), 30.)
+                            .aria_label(format!("Dismiss alert {} on all devices: {title}", i + 1))
+                            .child("Dismiss on all devices")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.app.update(cx, |s, cx| s.dismiss_alert(home.clone(), shown.clone(), cx));
+                            })),
+                    ),
             );
         }
         list = list.children(optional);
@@ -359,6 +387,7 @@ impl BoardView {
                                     .px(px(10.))
                                     .text_size(crate::ui::font(12.5))
                                     .text_color(t.bad)
+                                    .aria_label("Dismiss notice")
                                     .child("Dismiss notice")
                                     .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
                                         if this.ignore_armed.as_deref() == Some(key.as_str()) {
@@ -482,6 +511,7 @@ impl BoardView {
                                     ui::line_btn(&t, SharedString::from(format!("act-open-{}", item.id)), 26.)
                                         .px(px(10.))
                                         .text_size(crate::ui::font(12.5))
+                                        .aria_label("Open chat")
                                         .child("Open chat")
                                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                             if !read {

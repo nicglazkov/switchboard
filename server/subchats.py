@@ -27,6 +27,7 @@ By default, Switchboard puts no extra permission limits on sub-chats:
   and guarded against ping-pong loops."""
 import hashlib, json, os, re, threading, time
 from collections import Counter
+from concurrent.futures import Future
 
 import chatnames
 import durable
@@ -44,11 +45,11 @@ FEATURE = 'sub_chats'  # the server says it in GET /api/sessions, and each compu
 # How much of what chats start works at a time: tasks they sent (run_on) and their sub-chats, counted together (Places). Those a person
 # started don't count. Over a limit a sub-chat is refused, and a task waits in line (later.py). These are the defaults: the person
 # sets their own in Settings (`sub_limits` in prefs.json, and `sub_max` of one computer in fleet.json), 0 for no limit.
-WORK_MAX = 5            # of one chat, with those that wait for the person's yes
-COMPUTER_MAX = 5        # on one computer: all of one chat's can be there, and two chats can't pile up ten on it
-ALL_MAX = 12            # on all computers together: they share the plan
-LINE_MAX = 20           # tasks of one chat that wait in line
-LINES_MAX = 80          # and of all chats: the line has 100 places (later.MAX_WAITING), and the person's own plans need some
+WORK_MAX = 100          # of one chat, with those that wait for the person's yes
+COMPUTER_MAX = 100      # on one computer
+ALL_MAX = 100           # on all computers together
+LINE_MAX = 100          # tasks of one chat that wait in line
+LINES_MAX = 300         # and of all chats
 LIMIT_MAX = 1000        # the highest number that can be set
 NO_PLACE = 'Waiting for a place'  # how the reason of a task in line for a limit begins
 LINKS_KEEP = 3000
@@ -296,6 +297,7 @@ class Places:
 class SubChats:
     def __init__(self, app, dispatch, http_error, log):
         self.app, self.dispatch, self.HttpError, self.log = app, dispatch, http_error, log
+        self.folder_reads = {}
         self.going = threading.Lock()  # serialize admission against starts
         self.telling = {}  # one preflight and delivery at a time per task
         self.lock = threading.Lock()   # the links. Nothing else is locked while it is held
@@ -1529,6 +1531,12 @@ class SubChats:
             return hashlib.sha256(json.dumps(values).encode()).hexdigest()[:24]
         key = retry_key(parts[:3] + [effort] + parts[3:]) if effort else retry_key(parts)
         alternate = retry_key(parts[:3] + [body.get('effort') or None] + parts[3:])
+        # A lost response can be recovered even if the chosen computer has since gone away.
+        if not had:
+            with self.going:
+                existing = self._again(home, up['sid'], (key, alternate), did)
+            if existing:
+                return existing
         raw_machine = (body.get('machine') or '').strip()
         prior = (had or {}).get('routed') or {}
         acct = prior.get('account') or body.get('account') or None
@@ -1604,13 +1612,22 @@ class SubChats:
             raise self.HttpError(409, f"{label} is off or can't be reached, so nothing was started.")
         self._opens(target, agent)
         folder, shares, note = self._folder(home, up, target, want_folder)
-        self._check_folder_exists(target, folder)
         note = auto_note + note
         same_agent = (up.get('agent') or CLAUDE) == agent
         if agent not in ACP and not acct and same_agent and (up.get('account') or fleet_mod.ACCOUNT_DEFAULT) in app.fleet.accounts_of(target):
             acct = up.get('account') or fleet_mod.ACCOUNT_DEFAULT  # its own account, as run_on has it. Never one picked by usage
         provider = self.provider_of(target, agent, acct)
         ask_first = self.ask_first(provider)
+        # Each provider resolves the folder again in the start itself. For the parent's own
+        # inherited folder that is enough. Keep early errors for explicit choices and approvals.
+        checks_at_start = not ask_first and SUB_FREE in (there.get('features') or [])
+        if not (checks_at_start and shares and not want_folder):
+            try:
+                self._check_folder_exists(target, folder)
+            except self.HttpError as e:
+                if not (checks_at_start and e.code == 502 and e.maybe_delivered):
+                    raise
+                # No answer to the existence probe. The launch must still resolve this exact folder.
         if ask_first and up.get('agent') in ACP:
             raise self.HttpError(409, f"An {AGENT_WORD[up['agent']]} chat can't start a {PROVIDER_WORD[provider]} chat while asking is on for {PROVIDER_WORD[provider]}.")
         rights = self._rights(home, up, agent, target, provider)
@@ -1755,8 +1772,27 @@ class SubChats:
         there = self.app.fleet.state.get(target) or {}
         if 'places' not in (there.get('features') or []):
             return
+        # Share only overlapping existence probes. The actual launch still checks the folder.
+        key = (target, folder)
+        with self.lock:
+            pending = self.folder_reads.get(key)
+            if pending is None:
+                self.folder_reads[key] = read = Future()
+        if pending is not None:
+            return pending.result()
         try:
-            self.app._call(target, {'verb': 'folder_check', 'folder': folder}, timeout=20)
+            read.set_result(self._probe_folder(target, folder, there))
+        except BaseException as exc:
+            read.set_exception(exc)
+            raise
+        finally:
+            with self.lock:
+                del self.folder_reads[key]
+
+    def _probe_folder(self, target, folder, there):
+        req = {'verb': 'folder_check', 'folder': folder}
+        try:
+            self.app._call(target, req, timeout=20)
         except self.HttpError as e:
             if e.code != 400:
                 raise
@@ -2001,8 +2037,11 @@ class SubChats:
                                   switched=told.get('note'))
         st = self.app.fleet.state.get(rec['machine']) or {}
         row = next((s for s in st.get('sessions') or () if s.get('sid') == rec['sid']), None)
-        if not row or row.get('status') in (None, 'stopped') or st.get('agents_ok') is False:
-            self._opens(rec['machine'], rec.get('agent') or CLAUDE, verb='sent')
+        agent = rec.get('agent') or CLAUDE
+        # Even an idle Claude or Codex chat relaunches for a follow-up.
+        if (agent in (CLAUDE, CODEX) or not row or row.get('status') in (None, 'stopped')
+                or st.get('slow') or st.get('agents_ok') is False):
+            self._opens(rec['machine'], agent, verb='sent')
         try:  # what it said last, so that this isn't taken for its answer
             r = self.app._call(rec['machine'], {'verb': 'report', 'sid': rec['sid']}, timeout=20)
             old = {'text': r.get('text') or '', 'at': r.get('at')}

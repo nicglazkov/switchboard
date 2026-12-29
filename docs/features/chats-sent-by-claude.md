@@ -94,7 +94,7 @@ kept if the Switchboard server restarts.
 chat that asked something in its report doesn't count while it's quiet, but one that is paused at a prompt does. If a
 computer goes offline, its chats count as they were last seen, since nobody knows whether they finished.
 
-One chat can have 20 tasks in line, and all chats together 80. You can change these numbers in the same place. Over that,
+One chat can have 100 tasks in line, and all chats together 300. You can change these numbers in the same place. Over that,
 nothing is sent and the chat is told why. The chats you plan yourself have places of their own.
 
 Switchboard keeps every task until it's over, and its report for a week after that. If you remove a computer from
@@ -201,7 +201,7 @@ It isn't hidden like a sent task, and the apps can show it under its parent. Old
   its own parent. The number limits in Settings count the whole tree so it can't grow without end.
 - **Folder**: it works in its parent's folder unless asked for another shared folder. In the same folder both chats can
   change the same files, so the parent is told about it.
-- **Limits**: 5 chats in a tree can work at a time unless you [set another number](#how-many-work-at-a-time), with tasks
+- **Limits**: 100 chats in a tree can work at a time unless you [set another number](#how-many-work-at-a-time), with tasks
   sent via `run_on` counted in. Quiet ones don't count. Usage counts as for any chat.
 - **Notifications**: sub-chats send no phone alerts, desktop notifications or badges by default, including on existing
   installs after an update. They report to their parent. A question only you can answer (such as a permission prompt)

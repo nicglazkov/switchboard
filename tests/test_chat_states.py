@@ -42,6 +42,18 @@ class SharedStates(unittest.TestCase):
             self.assertTrue(any(f"case .{case}: word = {value}" in live
                                 for value in (f'"{row[0]}"', f"ChatStateTokens.{key}")), key)
 
+    def test_phone_terminal_and_title_share_state_colors(self):
+        app = ROOT / "ios/App"
+        if not app.is_dir():
+            self.skipTest("No phone app in this checkout")
+        terminal = (app / "Terminal/TerminalScreen.swift").read_text(encoding="utf-8")
+        title = (app / "Views/ChatParts.swift").read_text(encoding="utf-8")
+        self.assertIn("ChatStatus.color(for: chip.word)", terminal)
+        self.assertIn("color = Self.color(for: word)", title)
+        for key in ("failed", "stall", "held", "parked", "run", "need", "warm", "cold"):
+            self.assertIn(f"case ChatStateTokens.{key}: V4.{key}", title)
+        self.assertIn("default: V4.idle", title)
+
     def test_kotlin_uses_opaque_argb_and_the_same_words_and_sizes(self):
         source = outputs()[ROOT / "scripts/ChatStateTokens.kt"]
         for key, row in STATES.items():

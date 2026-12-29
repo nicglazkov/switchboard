@@ -88,7 +88,10 @@ def turn(rid, sid, text):
             exe.write_text(code)
         subprocess.Popen([*([sys.executable, str(exe)] if 'script' in text else [str(exe), '-c', code]), str(DIR / 'server'), name], start_new_session=apart, stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 90
         while not (DIR / 'server').exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError('test signal missing')
             time.sleep(0.01)
         say(sid, 'It runs')
     elif text == 'odd':  # half a character pair, control characters, and numbers no one can read
@@ -127,7 +130,10 @@ def turn(rid, sid, text):
             got = ask(sid, 20, toolCall=d['again'])
         if d.get('back'):
             until = DIR / 'back'
+            deadline = time.monotonic() + 90
             while not until.exists():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('test signal missing')
                 time.sleep(0.01)
             send(method='$/cancel_request', params={'requestId': 20})
         got[0].wait()
@@ -300,7 +306,10 @@ def opened(sid):
 def choose(rid, sid, full, reply):
     if (DIR / 'slow').exists():  # it takes until that file is gone
         (DIR / 'choosing').write_text('')
+        deadline = time.monotonic() + 90
         while (DIR / 'slow').exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError('test signal missing')
             time.sleep(0.02)
     if full not in [i for i, _ in offered()]:
         return send(id=rid, error={'code': -32602, 'message': 'Unknown model ID'})
@@ -314,9 +323,10 @@ def choose(rid, sid, full, reply):
 
 
 def chatter(sid):
-    while True:
+    for _ in range(1800):
         update(sid, 'agent_message_chunk', content={'type': 'text', 'text': 'Any moment now'})
         time.sleep(0.05)
+    raise TimeoutError('chatter was not stopped')
 
 
 def handle(d):
@@ -394,8 +404,9 @@ def handle(d):
         same = f"{p['value']}-{effort}"
         choose(rid, sid, same if same in has else (has or [p['value']])[-1], True)
     elif m == 'session/prompt' and p['prompt'][0]['text'] == 'flood':  # and takes in nothing
-        while True:
+        for _ in range(65536):
             send(id=rid, method='terminal/create', params={})
+        raise TimeoutError('flood was not stopped')
     elif m == 'session/prompt':
         stopped[sid] = threading.Event()
         threading.Thread(target=turn, args=(rid, sid, next((x['text'] for x in p['prompt'] if x['text']), '')), daemon=True).start()

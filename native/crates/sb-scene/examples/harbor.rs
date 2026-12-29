@@ -1,5 +1,7 @@
 //! Draws the live harbor to pictures: `cargo run --release --example harbor -- <folder> [width height scale]`.
 //!
+//! Open harbor-preview-20.html in the output folder to explore the four sample fleets.
+//!
 //! `-- bench` times it instead: how long each picture takes and how evenly they come, with 1, 5, 20 and 60 chats.
 
 use std::sync::mpsc::channel;
@@ -42,6 +44,68 @@ fn made(computers: usize, chats: usize) -> Harbor {
     Harbor { computers: (0..computers).map(one).collect(), chats: all, ..Default::default() }
 }
 
+// Keep the requested count exact. The other pictures show sub-chats separately.
+fn fleet(computers: usize, chats: usize) -> Harbor {
+    let mut h = made(computers, chats);
+    h.chats.retain(|c| c.under.is_none());
+    h
+}
+
+#[test]
+fn preview_sizes() {
+    for (computers, chats) in [(1, 0), (2, 3), (4, 20), (8, 100)] {
+        let h = fleet(computers, chats);
+        let map = harbor::Map::new(vec![harbor::Mark {
+            what: What::Chat("chat 0".into()),
+            at: [0.5; 2],
+            half: [0.1; 2],
+            name: [0.5; 2],
+            far: 1.,
+            named: true,
+        }]);
+        let page = preview(&h, &map, "example");
+        assert_eq!(page.contains("href='#chat0'"), chats != 0);
+        assert_eq!(page.contains("No chats yet"), chats == 0);
+        assert_eq!(page.matches("<li id=").count(), chats);
+        assert_eq!(h.chats.len(), chats);
+        assert_eq!(h.computers.len(), computers);
+        assert!(h.chats.iter().all(|c| h.computers.iter().any(|m| m.id == c.computer)));
+    }
+}
+
+// Only the numbered, made-up fleets above go into these offline pages.
+fn preview(h: &Harbor, map: &harbor::Map, name: &str) -> String {
+    let mut pins = String::new();
+    let mut rows = String::new();
+    for (i, c) in h.chats.iter().enumerate() {
+        let computer = h.computers.iter().position(|m| m.id == c.computer).unwrap();
+        let state = match c.doing {
+            Doing::Finished => "Finished",
+            _ if !h.computers[computer].online => "Offline",
+            Doing::NeedsYou => "Needs you",
+            Doing::Working => "Working",
+            Doing::Idle => "Ready",
+            Doing::Stopped => "Stopped",
+        };
+        let label = format!("Chat {} · Computer {} · {state}", i + 1, computer + 1);
+        if let Some(m) = map.find(&What::Chat(c.id.clone())) {
+            let [x, y] = m.at;
+            let [w, h] = m.half;
+            let rect = format!("left:{}%;top:{}%;width:{}%;height:{}%", x * 100., y * 100., w * 200., h * 200.);
+            pins.push_str(&format!("<a href='#chat{i}' style='{rect}' aria-label='{label}' title='{label}'></a>"));
+        }
+        rows.push_str(&format!("<li id='chat{i}' tabindex='-1'>{label} <a href='#view'>Back to harbor</a></li>"));
+    }
+    if rows.is_empty() {
+        rows.push_str("<li>No chats yet</li>");
+    }
+    include_str!("harbor-preview.html")
+        .replace("@count", &h.chats.len().to_string())
+        .replace("@image", name)
+        .replace("@pins", &pins)
+        .replace("@rows", &rows)
+}
+
 /// Three ships at sea, in front and at the jetty, with 1, 3 and 9 sub-chats. One of the 9 needs you.
 fn subs() -> Harbor {
     use Doing::*;
@@ -73,6 +137,10 @@ fn pictures(dir: &str, view: View) {
     let behind = [Hand::Hold, Hand::Turn([330., 60.]), Hand::Zoom { by: 2.2, at: [980., 166.] }, Hand::LetGo];
     let narrow = View::full(420., 700., view.scale);
     let shots: Vec<(&str, Harbor, View, &[Hand])> = vec![
+        ("empty", fleet(1, 0), view, &[]),
+        ("three", fleet(2, 3), view, &[]),
+        ("twenty", fleet(4, 20), view, &[]),
+        ("hundred", fleet(8, 100), view, &[]),
         ("day", made(4, 20), view, &[]),
         ("dusk", Harbor { hour: 1., ..made(4, 20) }, view, &[]),
         ("winter", Harbor { hour: 1., season: Season::Winter, ..made(3, 12) }, view, &[]),
@@ -126,6 +194,11 @@ fn pictures(dir: &str, view: View) {
         }
         gpu.draw(&scene, &cam, &view, Pass::Soft { from: 0, many: SOFT, mixed: 1. }).expect("a picture");
         let f = gpu.last().expect("a picture").expect("it was started");
+        let sample = matches!(name, "empty" | "three" | "twenty" | "hundred");
+        if sample {
+            let page = preview(&late, &f.map, name);
+            std::fs::write(format!("{dir}/harbor-preview-{}.html", late.chats.len()), page).expect("a preview");
+        }
         let mut rgb: Vec<u8> = f.bgra.chunks(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
         // Where the marks are: red for what can be clicked, yellow where a name goes.
         let mut dot = |x: f32, y: f32, c: [u8; 3]| {
@@ -134,7 +207,7 @@ fn pictures(dir: &str, view: View) {
                 rgb[i..i + 3].copy_from_slice(&c);
             }
         };
-        for m in f.map.marks.iter().filter(|_| marks) {
+        for m in f.map.marks.iter().filter(|_| marks && !sample) {
             for i in 0..=60 {
                 let t = i as f32 / 30. - 1.;
                 for s in [-1., 1.] {

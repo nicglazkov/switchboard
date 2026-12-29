@@ -34,11 +34,12 @@ fn echo_words(text: &str) -> String {
 }
 
 impl Gate {
-    pub fn monitor(&self, monitored: bool, manual: bool, confirming: bool) -> bool {
+    pub fn monitor(&mut self, monitored: bool, manual: bool, confirming: bool) -> bool {
+        self.start();
         monitored && !self.failed && !manual && !confirming
     }
 
-    pub fn start(&mut self) {
+    fn start(&mut self) {
         self.headset = false;
         self.matched = cfg!(windows);
         self.peak = None;
@@ -117,6 +118,17 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::{Decision::*, *};
+
+    #[test]
+    fn acknowledgement_needs_its_own_output_and_speech_evidence() {
+        let mut gate = Gate { headset: true, matched: true, ..Default::default() };
+        gate.level(true, 1.);
+        gate.level(true, 1.1);
+        assert!(gate.monitor(true, false, false));
+        assert!(!gate.live());
+        assert_eq!(gate.decide("Wait here", "On it.", 1.2), Ignore);
+        assert!(!gate.monitor(true, true, false));
+    }
 
     #[test]
     fn closed_turns_and_failed_devices_use_the_shortcut() {

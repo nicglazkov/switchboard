@@ -150,6 +150,7 @@ async fn ask_long(k: &Shared, path: &str, body: Value) -> (u16, Value) {
 /// Looks at the files of each computer, as its helper does every few seconds, until `f` holds.
 async fn looking(what: &str, ks: &[&Arc<Shared>], mut f: impl FnMut() -> bool) {
     let end = std::time::Instant::now() + Duration::from_secs(150);
+    let mut pause = Duration::from_millis(20);
     loop {
         for k in ks {
             k.tick().await;
@@ -158,7 +159,8 @@ async fn looking(what: &str, ks: &[&Arc<Shared>], mut f: impl FnMut() -> bool) {
             return;
         }
         assert!(std::time::Instant::now() < end, "never happened: {what}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_millis(100));
     }
 }
 
@@ -242,15 +244,17 @@ async fn three() -> Three {
     home.publish_now().await;
     let now = home.roster().unwrap();
     assert_eq!((now.body.epoch, now.body.devices.len()), (1, 3));
-    for m in [&tower, &laptop] {
+    let seq = now.body.seq;
+    let pull = |m: Arc<Shared>| async move {
         for _ in 0..50 {
-            if m.pull_now().await.is_ok() && seq_of(m) == now.body.seq {
+            if m.pull_now().await.is_ok() && seq_of(&m) == seq {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert_eq!(seq_of(m), now.body.seq);
-    }
+        assert_eq!(seq_of(&m), seq);
+    };
+    tokio::join!(pull(tower.clone()), pull(laptop.clone()));
     // (the list every computer holds says where the tower is: that is how the laptop finds the home computer
     // again once it has moved there, in a lab with no relay)
     assert!(!now.device(&tower.status().unwrap().id).unwrap().addrs.is_empty());
@@ -719,10 +723,13 @@ async fn the_key_is_kept_until_the_new_home_computer_answers_as_home() {
         // the new home computer took over and is gone: nothing says that it works, so the key stays
         looking("the tower answers as home", &[&t.tower], || is_home(&t.tower)).await;
         t.tower.shutdown().await;
+        // The peer stays down for both calls. Still open real tunnels and require the refusal.
+        t.home.kit.short_probes.store(true, Ordering::SeqCst);
         let r = t.home.home_move(home::MoveAsk::Undo).await;
         assert_eq!(r.unwrap_err().kind, "unsure", "nobody proved anything");
         assert!(t.home.home_move(home::MoveAsk::Resume).await.is_err());
         assert_eq!(key_id(&t.hd), Some(t.id), "{retire}");
+        t.home.kit.short_probes.store(false, Ordering::SeqCst);
         // it is back
         let (tower, _parts) = able(&t.td, t.hub, t.server, t.binds.1).await;
         looking("it is home again", &[&tower], || is_home(&tower)).await;
@@ -798,6 +805,7 @@ async fn a_helper_that_starts_with_the_other_computer_gone_is_the_home_computer_
     t.home.shutdown().await;
     t.tower.shutdown().await;
     let (home, parts) = able(&t.hd, t.hub, t.server, t.binds.0).await;
+    home.kit.short_probes.store(true, Ordering::SeqCst);
     looking("it is home again", &[&home], || is_home(&home) && !t.hd.join("home-move.json").exists()).await;
     assert_eq!(*parts.said.lock().unwrap(), ["start"]);
     assert_eq!((note_why(&t.hd), key_id(&t.hd)), (None, Some(t.id)));
@@ -1161,6 +1169,7 @@ async fn a_second_helper_that_looks_all_the_time_does_not_lose_the_home_computer
     let left = ["home-arrive.json", "device.key.home", ".home-staging"];
     assert!(left.iter().all(|f| !t.td.join(f).exists()));
     looks.abort();
+    let _ = looks.await;
     for k in [&t.home, &t.tower, &second, &t.laptop] {
         k.shutdown().await;
     }
@@ -1185,10 +1194,10 @@ async fn takes_over_while_its_port_is_taken() -> bool {
     // the port the tower answers on is taken the moment it lets go of it, and comes free a little later
     let port = t.binds.1;
     let held = Arc::new(AtomicBool::new(false));
-    let over = Arc::new(AtomicBool::new(false));
-    let (has, stop) = (held.clone(), over.clone());
+    let (over, stop) = std::sync::mpsc::channel::<()>();
+    let has = held.clone();
     let taker = std::thread::spawn(move || {
-        while !stop.load(Ordering::SeqCst) {
+        while matches!(stop.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
             if let Ok(_mine) = std::net::UdpSocket::bind(port) {
                 has.store(true, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_secs(3));
@@ -1212,9 +1221,10 @@ async fn takes_over_while_its_port_is_taken() -> bool {
         is_home(&t.tower) && reaches_home(&t.home) && !t.hd.join("home-move.json").exists()
     })
     .await;
-    over.store(true, Ordering::SeqCst);
+    drop(over);
     assert!(!is_home(&second) && !is_home(&t.home));
     looks.abort();
+    let _ = looks.await;
     taker.join().unwrap();
     for k in [&t.home, &t.tower, &second, &t.laptop] {
         k.shutdown().await;
@@ -1340,6 +1350,7 @@ async fn take_back_from_kept_key_refuses_while_new_home_answers_and_succeeds_whe
     assert!(!is_home(&t.home));
     // Now the new home is gone for good
     t.tower.shutdown().await;
+    t.home.kit.short_probes.store(true, Ordering::SeqCst);
     std::fs::write(t.hd.join(home::KEPT_KEY), &kept_bytes).unwrap();
     let ok = t.home.home_move(home::MoveAsk::TakeBack).await.unwrap();
     assert_eq!(ok["state"], "taken_back");
@@ -1390,6 +1401,7 @@ async fn legacy_move_without_id_can_be_called_off_after_confirm_when_other_is_no
     *t.home.kit.stop_at.lock().unwrap() = None;
     // Other computer is gone/unreachable and did not become home
     t.tower.shutdown().await;
+    t.home.kit.short_probes.store(true, Ordering::SeqCst);
     let path = t.hd.join("home-move.json");
     let mut j: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     j.as_object_mut().unwrap().remove("move_id");

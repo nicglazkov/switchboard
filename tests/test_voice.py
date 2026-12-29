@@ -262,14 +262,14 @@ class Conversation(unittest.TestCase):
 
     def test_a_person_does_not_have_to_say_the_word_yes(self):
         for text in ('Yes.', 'Sure.', 'Uh, sure', 'absolutely sure', 'Yeah, go ahead.', 'yep', 'Okay', 'Of course!', 'why not',
-                     'I guess so', 'sounds good to me', 'Sure, start it.', 'yes please', 'that’s fine', 'no problem', 'go for it, thanks', 'sure thing', 'not a problem',
+                     'I guess so', 'Sure?', 'I think so', 'sounds good to me', 'Sure, start it.', 'yes please', 'that’s fine', 'no problem', 'go for it, thanks', 'sure thing', 'not a problem',
                      'uh huh', 'Mhm.'):
             self.assertEqual(answered(text), ('yes', ''), text)
         for text in ('No.', 'Nope', 'no thanks', 'not now', 'absolutely not', 'please don’t', 'Yeah, no.', 'sure, not now',
                      'never mind', 'don’t do that', 'definitely not', 'no no no',
                      'do it later', 'I don’t think so', 'I’d say no', 'yes, I do not'):
             self.assertEqual(answered(text), ('no', ''), text)
-        for text in ('Maybe.', 'hmm', 'I’m not sure', 'I don’t know', 'what?', 'yes, but wait', 'say that again', 'sure, maybe', 'let me think'):
+        for text in ('Maybe.', 'sure, but why?', 'hmm', 'I’m not sure', 'I don’t know', 'what?', 'yes, but wait', 'say that again', 'sure, maybe', 'let me think'):
             self.assertEqual(answered(text)[0], 'unsure', text)
         for text in ('great question about cars', 'purple', 'right after lunch', 'show me the price',
                      'do that tomorrow', 'yes, if the tests pass', 'okay, only on Windows'):

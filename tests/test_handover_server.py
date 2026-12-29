@@ -480,6 +480,24 @@ class ContinueMoveServerTest(unittest.TestCase):
         app.fleet.poll()
         return app, m
 
+    def test_codex_move_uses_edits_that_joined_while_waiting(self):
+        app, _ = self.setup_pair()
+        move = dict(src='desk', sid=SID, dst='tower', src_agent='codex', dst_agent='codex',
+                    wait_idle=True, model='initial')
+        job = dict(kind='continue', machine='tower', plan=move)
+        for edit in ({'model': 'chosen', 'effort': 'medium'}, {'effort': 'high'}):
+            _, _, job['plan'], _ = app._add_up(job, 'relaunch', 'desk', {'changes': [edit]})
+        req = {}
+        app._attach_move_opts('tower', 'codex', 'codex', job['plan'], req, {'model': 'old', 'effort': 'low'}, 'test')
+        self.assertEqual(req, {'model': 'chosen', 'effort': 'high'})
+        other = {}
+        app._attach_move_opts('tower', 'codex', 'claude', job['plan'], other, {}, 'test')
+        self.assertEqual(other, {'model': 'initial'})
+        acp = {}
+        plan = dict(move, src_agent=ME, dst_agent=ME, changes=[{'model': 'selected', 'effort': None}])
+        app._attach_move_opts('tower', ME, ME, plan, acp, {'effort': 'high'}, 'test')
+        self.assertEqual(acp, {'model': 'selected'})
+
     def test_continue_preview_returns_both_choices_and_uncommitted_warning(self):
         app, m = self.setup_pair()
         r = app.post('/api/continue', {'machine': 'desk', 'sid': SID, 'to': 'tower', 'preview': True})

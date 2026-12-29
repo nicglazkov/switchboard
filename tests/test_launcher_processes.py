@@ -28,7 +28,7 @@ if '--bg' in a:
         f.write(str(p.pid))
     print('  claude stop %%s    stop this session' %% bg)
 elif a[:1] == ['agents']:
-    print(json.dumps([{'id': n, 'pid': p, 'kind': 'background', 'status': 'idle', 'sessionId': n} for n, p in rows()]))
+    print(json.dumps([{'id': n, 'pid': p, 'kind': 'background', 'status': 'idle', 'sessionId': n + '-1111-2222-3333-444444444444'} for n, p in rows()]))
 elif a[:1] == ['logs']:
     print('https://claude.ai/code/session_X')
 elif a[:1] == ['stop']:
@@ -80,6 +80,27 @@ class Leftovers(unittest.TestCase):
         for k, v in constants.items():
             text, n = re.subn(rf'(?m)^{k} = .*$', f'{k} = {v}', text)
             self.assertEqual(n, 1, k)
+        if os.environ.get('SB_LOAD_TIMING') == '1':
+            # Instrument only this test's disposable launcher. No job data in the timings.
+            marker = "if __name__ == '__main__':"
+            self.assertIn(marker, text)
+            text = text.replace(marker, """
+if __name__ == '__main__' and sys.argv[1:2] == ['launcher']:
+    def timed(fn):
+        def call(*args, **kwargs):
+            t = time.monotonic()
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                with open(Path(os.environ['FAKE_CHATS']).parent / 'timings', 'a') as f:
+                    print(fn.__name__, time.monotonic() - t, file=f)
+        return call
+    _Turn.take = timed(_Turn.take)
+    _run_launch = timed(_run_launch)
+    wait_live = timed(wait_live)
+    find_url = timed(find_url)
+    _run_job = timed(_run_job)
+""" + marker)
         self.py.write_text(text, encoding='utf-8')
 
     def launcher(self, *args, python=sys.executable):
@@ -159,7 +180,18 @@ class Leftovers(unittest.TestCase):
         seen = until(settled)
         self.assertTrue(seen, 'the launcher, the chat and its tools: what started it is gone')
         kept = {pid for pid in seen if pid != p.pid}
+        timing = self.tmp / 'timings'
+        timing.unlink(missing_ok=True)
+        began = time.monotonic()
         chats = self.start([f'chat {n}' + (' tools' if n % WITH_TOOLS == 0 else '') for n in range(CHATS)])
+        if timing.exists():
+            print(f'{CHATS} queued through last receipt {time.monotonic() - began:.3f}s')
+            samples = {}
+            for line in timing.read_text().splitlines():
+                step, duration = line.split()
+                samples.setdefault(step, []).append(float(duration))
+            for step, values in sorted(samples.items()):
+                print(step, len(values), f'mean {1000 * sum(values) / len(values):.1f} ms')
         self.assertEqual(len(set(chats)), CHATS)
         children = {int((self.chats / bg).read_text()) for bg in chats}
         self.assertEqual(len(children), CHATS)

@@ -10,6 +10,51 @@ from tests.test_live_state import fleet, MACH
 
 
 class WarmList(ChatsBase):
+    def test_process_and_account_indexes_last_one_list(self):
+        sb = self.sb
+        agents = []
+        for pid, sid in enumerate((SID_A, SID_B), 1):
+            self.chat(sid, sid, NOW - 100, NOW - 60)
+            agents.append(dict(sessionId=sid, kind='background', status='idle', pid=pid))
+        procs = {1: dict(ppid=3, mb=10), 2: dict(ppid=0, mb=20), 3: dict(ppid=1, mb=5)}
+        with patch.object(sb, '_task_roots', return_value=([], [])), \
+                patch.object(sb, '_process_children', wraps=sb._process_children) as index, \
+                patch.object(sb, '_account_roots', wraps=sb._account_roots) as roots:
+            for n in (1, 2):
+                if n == 2:
+                    procs[3]['ppid'] = 2
+                rows = sb.list_sessions(NOW, agents, procs=procs)
+                expected = {SID_A: 15, SID_B: 20} if n == 1 else {SID_A: 10, SID_B: 35}
+                self.assertEqual({r['sid']: r['mb'] for r in rows}, expected)
+                self.assertEqual((index.call_count, roots.call_count), (n, n))
+
+    def test_task_lookup_keeps_siblings_and_never_counts_the_same_folder_twice(self):
+        names = ['00000000-a', '00000000-b', '00000001-c', 'other']
+        find = self.sb._task_names
+        self.assertEqual(list(find(names, names[0], '00000000-')), names[:2])
+        self.assertEqual(list(find(names, 'other', '00000000-')), ['other'] + names[:2])
+        self.assertEqual(list(find(names, 'absent', None)), [])
+
+    def test_replaced_and_current_chats_share_roots_only_within_a_list(self):
+        sb = self.sb
+        self.chat(SID_A, 'Lights', NOW - 9000, NOW - 8000)
+        self.chat(SID_B, 'Lights (from Laptop)', NOW - 7000, NOW - 100)
+        with patch.object(sb, '_account_roots', wraps=sb._account_roots) as roots:
+            for count in (1, 2):
+                replaced = []
+                rows = sb.list_sessions(NOW, [], replaced, procs={})
+                self.assertEqual([s['sid'] for s in rows], [SID_B])
+                self.assertEqual([s['sid'] for s in replaced], [SID_A])
+                self.assertEqual(roots.call_count, count)
+
+    def test_lookup_matches_the_original_scan_including_order(self):
+        raw = ['c0ffee00-z', 'c0ffee00-abc', 'extra-long', 'extra', 'c0ffee00-a', 'c0ffee001', 'c0ffee00-']
+        names, order = self.sb._task_index([Path(n) for n in raw])
+        for sid in raw + ['absent', 'ex', 'c0ffee00']:
+            for prefix in (None, 'c0ffee00-', 'c0ffee01-'):
+                expected = [n for n in raw if n == sid or (prefix and n.startswith(prefix))]
+                self.assertEqual(list(self.sb._task_names(names, sid, prefix, order)), expected)
+
     def test_only_the_changed_chat_is_read_again(self):
         sb = self.sb
         path = Path(self.chat(SID_A, 'First', NOW - 100, NOW - 60))
@@ -95,6 +140,37 @@ class WarmList(ChatsBase):
         self.assertFalse(sb.has_schedule(path))
         path.write_bytes(b'{"name":"CronCreate"}\n' + suffix + b'{}\n')
         self.assertTrue(sb.has_schedule(path))
+
+    def test_partial_schedule_tail_is_read_once_until_it_grows(self):
+        path = self.tmp / 'scheduled.jsonl'
+        path.write_bytes(b'{}\n' * 10000 + b'{"name":"CronCreate"}')
+        os.utime(path, (1, 1))
+        cache = {}
+        with patch.object(self.sb, '_sched_scan', wraps=self.sb._sched_scan) as scan:
+            for _ in range(5):
+                self.assertFalse(self.sb.has_schedule(path, cache))
+            self.assertEqual(scan.call_count, 1)
+            self.assertTrue(self.sb.has_schedule(path))
+            with path.open('ab') as f:
+                f.write(b'\n')
+            self.assertTrue(self.sb.has_schedule(path, cache))
+            self.assertEqual(scan.call_args.args[1]['at'], 30000)
+
+    def test_growth_during_poll_keeps_only_the_completed_prefix(self):
+        path = self.tmp / 'scheduled.jsonl'
+        path.write_bytes(b'{}\n' * 10000)
+        cache = {}
+        scan = self.sb._sched_scan
+        def growing(p, old):
+            result = scan(p, old)
+            with path.open('ab') as f:
+                f.write(b'{"name":"CronCreate"}\n')
+            return result
+        with patch.object(self.sb, '_sched_scan', growing):
+            self.assertTrue(self.sb.has_schedule(path, cache))
+        self.assertEqual(cache[str(path)]['at'], 30000)
+        self.assertTrue(self.sb.has_schedule(path, cache))
+        self.assertEqual(cache[str(path)]['made'], 1)
 
     def test_unsettled_equal_stamp_rechecks_the_whole_file(self):
         path = self.tmp / 'scheduled.jsonl'
@@ -210,6 +286,75 @@ class QuietBoard(unittest.TestCase):
         for cache in (f._held, f._published, f._late, f._looked, f._full_list_due):
             self.assertFalse(cache)
 
+    def test_account_poll_groups_replies_once_and_keeps_scopes_separate(self):
+        class Rows(list):
+            scans = 0
+
+            def __iter__(self):
+                self.scans += 1
+                return super().__iter__()
+
+        f = fleet.Fleet(MACH[:1])
+        name = MACH[0]['name']
+        chats = Rows(dict(account='work', last_ts=NOW) for _ in range(100))
+        accounts = [dict(id=k, limits=dict(updated=NOW - 500), usage=dict(at=NOW - 400)) for k in ('work', 'other')]
+        f.state[name].update(online=True, features=[fleet.ACCOUNTS_FEATURE], accounts=accounts, sessions=chats)
+        self.assertEqual(f._account_ask_others(name), {'work': fleet.ACCOUNT_EVERY, 'other': fleet.ACCOUNT_IDLE})
+        self.assertEqual(chats.scans, 1)
+        chats.clear()
+        self.assertEqual(f._account_ask_others(name)['work'], fleet.ACCOUNT_IDLE)
+
+    def test_stop_overlay_is_only_scanned_with_a_stop_pending(self):
+        f = fleet.Fleet(MACH[:1])
+        name = MACH[0]['name']
+        with patch.object(f, '_overlay', wraps=f._overlay) as overlay:
+            f.store(name, dict(sessions=[dict(sid=SID_A)]))
+            overlay.assert_not_called()
+            f.mark_stopped(name, SID_A)
+            f.store(name, dict(sessions=[dict(sid=SID_A, status='stopped')]))
+            self.assertTrue(overlay.called)
+            self.assertNotIn((name, SID_A), f._stopped)
+
+    def test_a_missing_stop_row_cannot_keep_every_machine_scanning(self):
+        clock = [NOW]
+        f = fleet.Fleet(MACH, clock=lambda: clock[0])
+        f.mark_stopped('desk', SID_A)
+        with patch.object(f, '_overlay', wraps=f._overlay) as overlay:
+            f.store('tower', dict(sessions=[dict(sid=SID_A)]))
+            overlay.assert_not_called()
+            f.store('desk', dict(sessions=[], agents_ok=False))
+            self.assertIn(('desk', SID_A), f._stopped)
+            clock[0] += f.STOP_HOLD + 1
+            f.store('desk', dict(sessions=[dict(sid=SID_B)]))
+            overlay.assert_not_called()
+            self.assertNotIn(('desk', SID_A), f._stopped)
+            self.assertEqual(f.stopped_at('desk', SID_A), NOW)
+
+    def test_direct_and_grouped_replies_agree_across_agents_and_clock_skew(self):
+        f = fleet.Fleet(MACH)
+        lim = dict(updated=NOW - 100)
+        f.state['desk'].update(skew=-15, sessions=[
+            dict(agent='codex', last_ts=NOW), dict(agent='claude', last_ts=NOW - 30),
+            dict(account='work', last_ts=NOW - 10), dict(account='work', last_ts=NOW - 50)])
+        with f.lock:
+            replies = {}
+            for account, expected in (('default', NOW - 45), ('work', NOW - 25), ('other', NOW - 115)):
+                self.assertEqual(f._replied('desk', lim, account), expected)
+                self.assertEqual(f._replied('desk', lim, account, replies), expected)
+                self.assertEqual(f._replied('desk', None, account, replies), 0)
+
+    def test_grouped_replies_follow_changes_to_the_first_online_reporter(self):
+        f = fleet.Fleet(MACH)
+        for name in ('desk', 'tower'):
+            f.state[name].update(online=True, features=[fleet.ACCOUNTS_FEATURE],
+                                 accounts=[dict(id='work', limits=dict(updated=NOW - 500), usage=dict(at=NOW - 400))])
+        f.state['tower'].update(skew=600, sessions=[dict(account='work', last_ts=NOW)])
+        self.assertEqual(f._account_ask_others('desk'), {'work': fleet.ACCOUNT_EVERY})
+        self.assertIsNone(f._account_ask_others('tower'))
+        f.store('desk', dict(online=False))
+        f.store('tower', dict(sessions=[dict(account='other', last_ts=NOW)]))
+        self.assertEqual(f._account_ask_others('tower'), {'work': fleet.ACCOUNT_IDLE})
+
     def test_one_computer_needs_no_executor(self):
         f = fleet.Fleet(MACH[:1])
         with patch.object(fleet, 'ThreadPoolExecutor') as pool, patch.object(f, '_poll_one') as poll, \
@@ -240,3 +385,11 @@ class QuietBoard(unittest.TestCase):
         send(5, expiry=None)
         send(6, expiry=None)
         self.assertEqual(changes, [name] * 5)
+
+
+class MainChecks(unittest.TestCase):
+    def test_each_main_push_has_its_own_pending_slot(self):
+        workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/ci.yml').read_text(encoding='utf-8')
+        group = next(line for line in workflow.splitlines() if line.strip().startswith('group:'))
+        self.assertIn("github.ref == 'refs/heads/main' && github.run_id", group)
+        self.assertIn("cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}", workflow)

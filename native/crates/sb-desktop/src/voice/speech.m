@@ -410,7 +410,7 @@ static SBLocalVoice *delegate;
     }];
 }
 
-+ (void)speak:(const char *)utf8 {
++ (void)speak:(const char *)utf8 slower:(int)slower {
     [self hush];
     startingBluetooth = NO;
     if (![self checkOutput]) return;
@@ -421,6 +421,7 @@ static SBLocalVoice *delegate;
     }
     AVSpeechUtterance *line = [AVSpeechUtterance speechUtteranceWithString:[NSString stringWithUTF8String:utf8]];
     line.voice = voice;
+    if (slower) line.rate = AVSpeechUtteranceDefaultSpeechRate * 0.8f;
     delegate = [SBLocalVoice new];
     speaker = [AVSpeechSynthesizer new];
     speaker.delegate = delegate;

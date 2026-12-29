@@ -810,7 +810,13 @@ class WindowsTest(unittest.TestCase):
     def test_no_program_can_stop_these_scripts_with_a_printed_error(self):
         """Read, not run: Windows PowerShell 5 ends the script at `2>` when a program prints an error. Quietly doesn't."""
         for name in ('install-server.ps1', 'switchboard.ps1', 'install-agent.ps1'):
-            for line in (scripts.INSTALL / name).read_text().splitlines():
+            script = (scripts.INSTALL / name).read_text()
+            if name == 'install-server.ps1':
+                ctl = script.split('function Ctl-Out(', 1)[1].split('\n}', 1)[0]
+                before, after = ctl.split('-File $controller @a 2>&1')
+                self.assertIn("$old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'", before)
+                self.assertIn('$ErrorActionPreference = $old', after)
+            for line in script.splitlines():
                 # (a Launcher line, and one with >>, is text for cmd.exe)
                 if re.search(r' 2>(\$null|&1)', line) and '>> ""$log""' not in line and not line.strip().startswith('Launcher ') and '& $exe @a' not in line and '-File $controller @a' not in line:
                     self.assertIn('Quietly {', line, name)

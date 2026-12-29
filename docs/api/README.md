@@ -32,6 +32,8 @@ The fixtures include request samples, worker states, delivery outcomes and a tra
 
 - Each summary forecast can include `provider` and `group`. An empty group covers the account. A named group covers only that model pool. Clients scheduling an account reset use the account-wide forecast.
 - An account usage report can include `usage_id`. Clients compare the 32 hexadecimal characters only within the same provider. Continue using the machine and account ID for commands.
+- Only a verified sign-in can supply a shared usage ID. Keep anonymous readings separate even when plans and reset times match. A limit with a null \`pct\` is unavailable. Optional \`previous_at\` gives the sample time of an older number from that same window. Optional \`added_at\` gives the time the provider returned at least one percentage point. Both times are Unix seconds.
+- Posting an empty object to \`/api/usage/refresh\` requests a fresh reading from all online sign-ins. The reply retains the default usage shape. Reload sessions and accounts for the individual readings. An explicit non-default account still selects that account.
 - A watch event can include `source`, a GitHub link. After a fix request, `result` can include the latest check state and revision. A passing check alone does not establish that the requested change was made.
 - The evidence operation `previews` returns `previews`, a list of up to 100 eligible PNG names in the project root. It reads no image contents. The manual file name field still works with older helpers.
 
@@ -54,6 +56,12 @@ An observed reply comes from an in-process request with a temporary home and sim
 ## Voice interruption context
 
 For a board turn on `POST /api/voice_mode` with `op: "board"`, the optional boolean `helper` defaults to false. When on, an unmatched board question can use Claude Haiku on the person's plan. The lookup can include the question, previous exchange, titles and states of up to 20 live chats and up to three short replies. A reply with `looking: true` and `watch: true` means a read-only lookup is in progress. Poll with the same session, ticket and helper setting and an empty text. On interruption send `text: "cancel"` with that ticket and ignore any late poll. An open proposal uses the usual confirmation and a new ticket. Clients that do not use Board helper can omit `helper`.
+
+For a spoken call that supports countdowns, send `"counts": true` on every `POST /api/voice_mode` board turn, including polls. Use one `X-Request-Id` per turn and reuse that ID only for the same request. Omitting `counts` keeps the original confirmation flow.
+
+A reply with `confirm: true`, a `ticket` and `"go": {"after": 3, "title": "Starting a new chat", "detail": "Claude Code, Laptop, project Garden"}` announces one action in `say`. The announcement has at most 12 words, the title at most five words and the detail at most 60 characters. Start counting after speech finishes. Poll with empty text and the same ticket during the count. A matching poll keeps the timer running. If the check fails, stop counting and read the reason. On speech, interrupt the timer and send the person's words normally with the ticket. Send `"text": "cancel"` to cancel. A corrected request or a question can produce another announcement.
+
+After three quiet seconds send `"text": "yes", "heard": true, "auto": true` with that session and ticket once. Only a ticket issued with `go` allows this. Choices, permissions and agent questions never count down. Follow `watch` by polling with the ticket. On `"focus": {"machine": "desk", "sid": "example"}`, stay in the call and continue in that chat. The first focus after a new chat starts may also include `started: true`.
 
 For a single-chat `POST /api/voice_mode` turn with `op: "next"`, send `cut: true` and the confirmed end of the spoken reply in `heard`. An empty string means no complete words were confirmed. Omit both fields for an uninterrupted turn. Where the reader reports audio frames without word markers, optional `played_ms` gives nonnegative whole milliseconds played into the interrupted segment after the confirmed text. It excludes time on pause. A missing value means there is no such timing measurement. Older clients can still send just the words. The helper associates this context with the next matching message. No microphone audio is included.
 

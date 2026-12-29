@@ -4682,11 +4682,13 @@ impl BoardView {
                     .flex()
                     .justify_end()
                     .gap(px(8.))
-                    .child(ui::line_btn(&t, "mv-cancel", 32.).px(px(12.)).child("Cancel").on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
-                            this.app.update(cx, |s, cx| s.cancel_move(cx));
-                        },
-                    )))
+                    .child(
+                        ui::line_btn(&t, "mv-cancel", 32.).px(px(12.)).aria_label("Cancel").child("Cancel").on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.app.update(cx, |s, cx| s.cancel_move(cx));
+                            }),
+                        ),
+                    )
                     .child(go_btn),
             );
         div()
@@ -5058,6 +5060,7 @@ impl BoardView {
                                         .px(px(10.))
                                         .text_size(crate::ui::font(12.5))
                                         .child(ui::icon("resume", 13., t.dim))
+                                        .aria_label("Resume")
                                         .child("Resume")
                                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                             cx.stop_propagation();
@@ -5102,6 +5105,7 @@ impl BoardView {
                                     ui::line_btn(&t, SharedString::from(format!("job-back-{}", j.id)), 28.)
                                         .px(px(10.))
                                         .text_size(crate::ui::font(12.5))
+                                        .aria_label("Carry on there")
                                         .child("Carry on there")
                                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                             cx.stop_propagation();

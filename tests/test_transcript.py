@@ -170,7 +170,9 @@ class TranscriptTest(RpcBase):
         end = r['end']
         self.assertEqual(end, p.stat().st_size)
         while r['more']:
+            before = r['start']
             r = self.read(before=r['start'])
+            self.assertTrue(0 <= r['start'] < before)
             seen = [i['text'].split()[1] for i in r['items']] + seen
             pages += 1
             self.assertLess(pages, 50)
@@ -215,6 +217,7 @@ class TranscriptTest(RpcBase):
             self.assertEqual(page['start'], cursor)
             self.assertGreater(page['end'], cursor)
             cursor = page['end']
+            self.assertLessEqual(cursor, p.stat().st_size)
             seen.extend(int(i['text'].split()[0]) for i in page['items'])
             if not page.get('newer'):
                 break
@@ -236,7 +239,9 @@ class TranscriptTest(RpcBase):
         self.assertEqual(r['items'][0]['text'].split()[1], '0')
         got = len(r['items'])
         while r['more']:
+            before = r['start']
             r = self.read(before=r['start'])
+            self.assertTrue(0 <= r['start'] < before)
             got += len(r['items'])
         self.assertEqual(got, 24)
         # one record bigger than a whole answer still comes, alone
@@ -253,7 +258,9 @@ class TranscriptTest(RpcBase):
         r = self.read()
         texts, turns = [i['text'] for i in r['items']], 0
         while r['more']:
+            before = r['start']
             r = self.read(before=r['start'])
+            self.assertTrue(0 <= r['start'] < before)
             texts = [i['text'] for i in r['items']] + texts
             turns += 1
             self.assertLess(turns, 10)
@@ -297,7 +304,9 @@ class TranscriptTest(RpcBase):
             seen = [i.get('text') or i['id'] for i in r['items']] + seen
             if not r['more']:
                 break
-            r = self.read(before=r['start'])
+            before = r['start']
+            r = self.read(before=before)
+            self.assertTrue(0 <= r['start'] < before)
         self.assertEqual(seen, ['first', 'a', 'between', 'b', 'last'])
 
     def test_a_long_line_still_being_written_waits(self):
@@ -356,7 +365,9 @@ class TranscriptTest(RpcBase):
         self.assertGreater(r['start'], 0)
         seen = []
         while r['more']:
+            before = r['start']
             r = self.read(before=r['start'])
+            self.assertTrue(0 <= r['start'] < before)
             seen = [i['text'] for i in r['items']] + seen
         self.assertEqual(seen, ['Which day is it?', 'Step 2'])
 

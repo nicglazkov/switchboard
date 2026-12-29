@@ -261,7 +261,10 @@ class PackTest(unittest.TestCase):
         buf = b''
         while True:  # small chunks, the way the server pulls them
             c = self.sb.rpc({'verb': 'library_chunk', 'id': r['id'], 'offset': len(buf), 'size': 100}, NOW, agents=[])
-            buf += base64.b64decode(c['data'])
+            piece = base64.b64decode(c['data'])
+            self.assertTrue(piece or c['last'])
+            self.assertLessEqual(len(buf) + len(piece), r['size'])
+            buf += piece
             if c['last']:
                 break
         self.assertEqual(hashlib.sha256(buf).hexdigest(), r['sha256'])

@@ -1041,12 +1041,20 @@ pub fn startup_flag(os: Os, on: bool) -> &'static str {
     }
 }
 
-/// What starts at login, why, and how to turn it off. `by_hand`: the installer found nothing that could start it.
+/// How to start the server by hand or turn off automatic startup.
 pub fn login_tip(os: Os, by_hand: bool) -> String {
     if by_hand {
-        return "The server can't start automatically on this computer. After a restart, run switchboard start in a \
-                terminal."
-            .into();
+        return match os {
+            Os::Windows => {
+                r#"After a restart, open PowerShell and run
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Switchboard\switchboard.ps1" start"#
+            }
+            Os::Mac | Os::Linux => {
+                "After a restart, open a terminal and run
+~/.local/bin/switchboard start"
+            }
+        }
+        .into();
     }
     let flag = if os == Os::Windows { "-NoTasks" } else { "--no-service" };
     format!("To install without automatic startup, run the terminal installer with {flag}.")
@@ -1078,16 +1086,13 @@ pub fn awake_tip(os: Os, laptop: bool) -> (String, Option<(&'static str, &'stati
     }
 }
 
-/// How phones and the other machines find the new server.
+/// How to pair a phone or tablet with the new server.
 pub fn find_tip(os: Os) -> String {
-    let mut s = "Your phone and your other computers on this network find it on their own: open Switchboard there \
-                 and it shows up while it searches. To run chats on another machine, use Add a machine in Settings."
+    let mut s = "Choose Open Devices, then Add a device. Open Switchboard on your phone or tablet and scan the QR \
+                 code or paste the invitation link."
         .to_string();
     if os == Os::Mac {
-        s.push_str(
-            " If macOS asks whether Python may accept incoming network connections, choose Allow, so they can reach \
-             it.",
-        );
+        s.push_str(" If macOS asks whether Python may accept incoming network connections, choose Allow.");
     }
     s
 }
@@ -1227,6 +1232,7 @@ mod tests {
         let p = ports_of(Facts { other_ports: true, ..named });
         assert_eq!((p.mark, p.title.as_str()), (Mark::Ok, "Switchboard will choose an available port instead of 8131"));
         assert_eq!(ports_words(&[8130, 8131, 8132], &[8131]), "8130, 8132 and a free port in place of 8131");
+        assert_eq!(ports_words(&[9010, 9011, 9012], &[9010, 9012]), "9011 and free ports in place of 9010 and 9012");
         assert_eq!(ports_words(&[8130, 8131], &[8130, 8131]), "free ports in place of 8130 and 8131");
         assert_eq!(ports_words(&[8130, 8131, 8132], &[]), "8130, 8131 and 8132");
         // A setup that failed at its last step left its own services on the ports: trying again is not blocked.
@@ -1448,7 +1454,10 @@ mod tests {
             i.line(line);
             assert_eq!(i.by_hand, by_hand);
         }
-        assert!(login_tip(Os::Linux, true).contains("After a restart"));
+        for os in [Os::Mac, Os::Linux] {
+            assert!(login_tip(os, true).ends_with("~/.local/bin/switchboard start"));
+        }
+        assert!(login_tip(Os::Windows, true).ends_with(r#""$env:LOCALAPPDATA\Switchboard\switchboard.ps1" start"#));
     }
 
     #[test]
@@ -1462,7 +1471,8 @@ mod tests {
         assert!(!find_tip(Os::Linux).contains("Allow"));
         // The phone may be an iPhone or an Android phone: the tip names neither.
         for os in [Os::Mac, Os::Windows, Os::Linux] {
-            assert!(find_tip(os).starts_with("Your phone and your other computers"), "{}", find_tip(os));
+            assert!(find_tip(os).contains("Open Devices, then Add a device"));
+            assert!(find_tip(os).contains("QR code or paste the invitation link"));
             assert!(!find_tip(os).contains("iPhone"));
         }
         assert_eq!(and_list(&["a".into(), "b".into(), "c".into()]), "a, b and c");

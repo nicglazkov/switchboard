@@ -736,7 +736,11 @@ mod tests {
             "agent_setup": {"claude": {"state": "unknown", "version": null, "action": "install", "command": "get it"}},
             "accounts": [{"id": "default", "name": "Personal", "agent": "claude", "signed_in": false}]}));
         let r = agent_row(&m, Agent::Claude).unwrap();
-        assert!(r.slow && r.line.contains("version check timed out") && !r.line.contains("missing"), "{}", r.line);
+        assert!(
+            r.slow && r.line.contains("Couldn’t verify the installation") && !r.line.contains("missing"),
+            "{}",
+            r.line
+        );
         assert_eq!(r.sign_in.len(), 1);
     }
 

@@ -418,8 +418,11 @@ impl Render for Evidence {
         let draft = !self.pending["draft"].is_null();
         let p = &self.pending["preview"];
         if !self.opened.is_empty() {
-            let back = ui::line_btn(&t, "source-chat", 32.).px(px(10.)).child("Back to chat").on_click(cx.listener(
-                |v, _: &ClickEvent, _, cx| {
+            let back = ui::line_btn(&t, "source-chat", 32.)
+                .px(px(10.))
+                .aria_label("Back to chat")
+                .child("Back to chat")
+                .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
                     let app = state::app(cx);
                     if app.read(cx).core.server().as_ref() != Some(&v.base) {
                         v.message = "Home changed. Reopen this chat.".into();
@@ -428,8 +431,7 @@ impl Render for Evidence {
                     }
                     let key = format!("{}:{}", v.machine, v.sid);
                     crate::open_alert(&app, key, cx);
-                },
-            ));
+                }));
             page = page
                 .child(row().child(back).child(button("reviews", "All reviews")).child(button("status", "Check again")))
                 .child(ui::wrap(format!("Review chat · {} · {}", self.label, self.message)));

@@ -207,6 +207,7 @@ fn command(speak: bool) -> Result<Command, &'static str> {
         [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
         $voice = New-Object System.Speech.Synthesis.SpeechSynthesizer
         [Console]::WriteLine('ready')
+        if ($env:SB_SLOW_SPEECH -eq '1') { $voice.Rate = -2 }
         $voice.Speak([Console]::In.ReadToEnd())
         $voice.Dispose()
         "#
@@ -548,20 +549,30 @@ impl Audio {
     }
 
     pub fn start(&mut self, say: Option<&str>) -> Result<(), &'static str> {
+        self.start_at_rate(say, false)
+    }
+
+    pub fn start_at_rate(&mut self, say: Option<&str>, slower: bool) -> Result<(), &'static str> {
         if say.is_some() {
             self.hush();
         } else {
             self.mute();
         }
-        let started = self.open(say);
+        let started = self.open(say, slower);
         if started.is_err() {
             self.stop();
         }
         started
     }
 
-    fn open(&mut self, say: Option<&str>) -> Result<(), &'static str> {
+    fn open(&mut self, say: Option<&str>, slower: bool) -> Result<(), &'static str> {
         let mut cmd = command(say.is_some())?;
+        if slower && say.is_some() {
+            #[cfg(windows)]
+            cmd.env("SB_SLOW_SPEECH", "1");
+            #[cfg(not(windows))]
+            cmd.args(["-s", "135"]);
+        }
         #[cfg(not(windows))]
         let legacy = std::path::Path::new(cmd.get_program()).ends_with("pocketsphinx_continuous");
         let fail = if say.is_some() {

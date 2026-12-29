@@ -597,7 +597,7 @@ lock_same_inode() {  # true when open fd 9 is still the live file at $1 (a lock 
   elif command -v python3 >/dev/null 2>&1; then
     python3 -c 'import os, sys; a = os.fstat(0); b = os.stat(sys.argv[1]); sys.exit(0 if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino) else 1)' "$1" <&9 2>/dev/null
   else
-    return 0
+    [ /dev/fd/9 -ef "$1" ]
   fi
 }
 
@@ -617,11 +617,12 @@ take_lock() {
         fi
         exec 9>>"$SHARE/install.lock" ;;
     esac
-    # (1 is only "somebody has it". A computer that can't lock files at all still gets its server.)
+    # Only contention returns 1.
     if command -v flock >/dev/null; then why=$(flock -n 9 2>&1) || rc=$?
     else why=$(perl -MErrno=EWOULDBLOCK -e 'open(F, ">&=9") && flock(F, 6) and exit 0; exit 1 if $! == EWOULDBLOCK; print "$!"; exit 2' 2>&1) || rc=$?; fi
     [ "$rc" != 1 ] || die "An update is already running on this computer. If it never ends, restart the home computer."
     if [ "$rc" != 0 ]; then
+      # (A computer that can't lock files at all still gets its server, without the record that setup's undo needs.)
       say "This computer could not lock a file (${why:-error $rc}). Don't start another install or update until this one ends."
       return 0
     fi
@@ -672,6 +673,7 @@ esac
 
 has_systemd() { [ "$OSN" = linux ] && command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1; }
 # Someone who turned starting at login off keeps it off through updates, which run this with no flags for it.
+[ "$UNINSTALL" = 1 ] || take_lock
 BY_HAND="$SHARE/no-service"
 if [ "$SERVICE" = 1 ] && [ "$NO_SERVICE" = 1 ]; then
   die "choose either --service or --no-service."
@@ -700,8 +702,13 @@ fi
 HUB_UNIT="$HOME/.config/systemd/user/switchboard-hub.service"
 [ "$OSN" != mac ] || HUB_UNIT="$HOME/Library/LaunchAgents/com.switchboard.hub.plist"
 
-# Never arm undo before acquiring the lock and taking the complete snapshot.
-[ "$UNINSTALL" = 1 ] || take_lock
+# Never arm undo before taking the complete snapshot.
+receipt_tool=${SB_DESKTOP_RECEIPT:-}
+if [ "${SB_DESKTOP_RECEIPT_VERSION:-}" != 4 ] || [ ! -f "$receipt_tool" ] || [ ! -x "$receipt_tool" ]; then
+  receipt_tool=
+fi
+unset SB_DESKTOP_RECEIPT SB_DESKTOP_RECEIPT_VERSION
+seal_receipt=0
 CTL_ASIDE=0
 # Snapshot what existed before a first install changes anything (#623).
 HERE_BEFORE=1
@@ -750,6 +757,10 @@ if [ "$UNINSTALL" = 0 ]; then
       if [ ! -e "$_f" ] && [ ! -L "$_f" ]; then UNDO_STAGING+=("$_f"); fi
     done
     HERE_BEFORE=0
+    if [ "$LOCK_HELD" = 1 ] && [ -n "$receipt_tool" ] && [ "$BIN_SB_WAS$BIN_HUB_WAS$ENV_WAS$DL_WAS" = 0000 ] &&
+       [ ! -e "$CFG/server.json" ] && [ ! -e "$CFG/server.json.bak" ] && [ ! -e "$CFG/fleet.json" ]; then
+      if first_home=$("$receipt_tool" --setup-check) && [ "$first_home" = SB_FIRST_HOME ]; then seal_receipt=1; fi
+    fi
   fi
   one_at_a_time
   for live in "$DL" "$SHARE/downloads/python"; do
@@ -1786,6 +1797,9 @@ fi
 # The install is done. Setup waits for answers, and another update may run meanwhile.
 keep_new
 FINISHED=1
+if [ "$seal_receipt" = 1 ] && receipt=$("$receipt_tool" --setup-receipt); then
+  printf '%s\n' "$receipt"
+fi
 exec 9>&- 4>&-
 
 # ---------------------------------------------------------------- first-run setup

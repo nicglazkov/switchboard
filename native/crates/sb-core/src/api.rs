@@ -1929,6 +1929,10 @@ impl ApiCredits {
 /// surface, named by `label`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ApiLimit {
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub previous_at: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub added_at: Option<f64>,
     #[serde(default, deserialize_with = "lenient_string")]
     pub kind: String,
     #[serde(default, deserialize_with = "lenient_f64")]

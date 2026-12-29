@@ -538,7 +538,7 @@ def reviewable(session):
 def matching_permissions(machines):
     groups, seen, ambiguous = {}, set(), set()
     for m in machines:
-        if not m.get('online') or 'answer' not in (m.get('features') or []):
+        if not m.get('online') or m.get('agents_ok') is False or 'answer' not in (m.get('features') or []):
             continue
         for s in m.get('sessions') or []:
             identity = (m['name'], s.get('sid'))
@@ -617,6 +617,7 @@ class Fleet:
         self.node_offline = {}  # machine -> expiry of the hub's explicit offline report
         self.links_at = float('-inf')  # when the hub last said who is linked
         self.unlinked = set()  # linked machines the hub no longer lists (nodes.sync): not asked until it does again
+        self.usage_open_until = 0
         self._account_busy = threading.Lock()  # one Refresh of the account's usage report at a time
         self._held = {}  # machine: the highest weekly number an agent from before merged limits has shown (limits)
         self.on_change = None  # called with a machine's name when what it reports changed (the server's live updates)
@@ -1266,6 +1267,30 @@ class Fleet:
             digest = hashlib.sha256(json.dumps(said, sort_keys=True, default=str,
                                                separators=(',', ':')).encode()).digest()
             old = self.state[name]
+            upd = dict(upd)
+            if upd.get('account') and old.get('account') and same_usage(upd['account'], old['account']):
+                if (upd['account'].get('at') or 0) < (old['account'].get('at') or 0):
+                    upd['account'] = old['account']
+                else:
+                    upd['account'] = usage_history(upd['account'], old['account'])
+            if upd.get(AGY):
+                upd[AGY] = dict(upd[AGY])
+            if upd.get('accounts'):
+                upd['accounts'] = [dict(a) for a in upd['accounts']]
+            for row in [upd.get(AGY)] + list(upd.get('accounts') or []):
+                if not row or not row.get('usage'):
+                    continue
+                prev = old.get(AGY) if row is upd.get(AGY) else next(
+                    (x for x in old.get('accounts') or [] if x['id'] == row['id']), None)
+                prior = (prev or {}).get('usage') or {}
+                current = row['usage']
+                if same_usage(current, prior):
+                    if (current.get('at') or 0) < (prior.get('at') or 0):
+                        row['usage'] = prior
+                    elif (current.get('tried') or 0) < (prior.get('tried') or 0) and current.get('at') == prior.get('at'):
+                        row['usage'] = prior
+                    else:
+                        row['usage'] = usage_history(current, prior)
             if 'accounts' in upd:
                 def identities(rows):
                     keys = ('agent', 'auth', 'signed_in', 'has_key', 'method', 'installed', 'endpoint', 'home')
@@ -1283,8 +1308,16 @@ class Fleet:
             if link_down:  # retire polls started on the previous link, even before its first reply
                 self.state[name] = dict(old)
             self.state[name].update(upd)
-            for row in (self.state[name].get('sessions') or []) + (self.state[name].get('replaced') or []):
-                self._overlay(name, row, self.clock())  # a list that shows the stop ends its hold, also when nobody looks
+            if self._stopped:
+                now = self.clock()
+                # A stopped chat may disappear entirely, leaving no row to retire its hold.
+                for key, at in list(self._stopped.items()):
+                    if now - at > self.STOP_HOLD:
+                        del self._stopped[key]
+                if any(machine == name for machine, _ in self._stopped):
+                    for group in ('sessions', 'replaced'):
+                        for row in self.state[name].get(group) or ():
+                            self._overlay(name, row, now)  # retire confirmed stops even when nobody looks
             changed = self._digest.get(name) != digest
             self._digest[name] = digest
         if changed and self.on_change:
@@ -1373,6 +1406,8 @@ class Fleet:
                     continue
                 at = report['at'] + (machine.get('skew') or 0)
                 for limit in report.get('limits') or []:
+                    if limit.get('previous_at'):
+                        continue
                     group = limit.get('label')
                     key = {'session_scoped': 'five_hour', 'weekly_scoped': 'seven_day'}.get(limit.get('kind'))
                     if not key or not group:
@@ -1490,10 +1525,11 @@ class Fleet:
             return rows
         for i, row in enumerate(rows):
             if row.get('id') == ACCOUNT_DEFAULT:
-                if not row.get('usage'):
+                current = row.get('usage')
+                if not current or (same_usage(report, current) and (report.get('at') or 0) > (current.get('at') or 0)):
                     rows[i] = dict(row, usage=report)
                 return rows
-        if report.get('usage_id'):
+        if report.get('usage_id') or usage_pair(report):
             rows.append(dict(id=ACCOUNT_DEFAULT, agent='claude', name='Default', default=True, usage=report))
         return rows
 
@@ -1566,16 +1602,26 @@ class Fleet:
         good = [n for n in able if not (self.state[n].get('account') or {}).get('error')]
         return (good or able or [None])[0]
 
-    def _replied(self, name, lim, account=ACCOUNT_DEFAULT):
+    def _replied(self, name, lim, account=ACCOUNT_DEFAULT, replies=None):
         """The newest sign that one of a machine's chats used the account, on the server's clock: when its plan numbers
         were seen, or when a chat last wrote something. The numbers alone miss replies: a chat with no status line
         (in the background, or in print mode) brings none, and one that says a lower number than the last report doesn't
         move the merged one (#847). Called with the lock held. 0 when there is none."""
         out = _num((lim or {}).get('updated')) or 0
-        if lim:  # an account with no plan numbers has nothing to keep up with
+        if lim and replies is None:
+            # A single lookup never reuses an index.
             for s in self.state[name].get('sessions') or []:
                 if (s.get('account') or ACCOUNT_DEFAULT) == account and (account != ACCOUNT_DEFAULT or s.get('agent') in (None, 'claude')):
                     out = max(out, _num(s.get('last_ts')) or 0)
+        elif lim:
+            if name not in replies:
+                latest = replies[name] = {}
+                for s in self.state[name].get('sessions') or []:
+                    aid = s.get('account') or ACCOUNT_DEFAULT
+                    if not isinstance(aid, str) or (aid == ACCOUNT_DEFAULT and s.get('agent') not in (None, 'claude')):
+                        continue
+                    latest[aid] = max(latest.get(aid, 0), _num(s.get('last_ts')) or 0)
+            out = max(out, replies[name].get(account, 0))
         return out and out + (self.state[name].get('skew') or 0)
 
     def _asked_at(self, name, rep):
@@ -1618,6 +1664,96 @@ class Fleet:
         able = [m for m in snap if feat in (m.get('features') or [])]
         support = {'able': len(able), 'online': sum(1 for m in able if m.get('online')), 'machines': len(snap)}
         return best or failed, support
+
+    def refresh_usage(self, include_google=True):
+        """Read each online sign-in concurrently. Keep the last reading through a failed check."""
+        from concurrent.futures import wait
+        self.usage_open_until = self.clock() + 660
+        if not self._account_busy.acquire(False):
+            return False
+        try:
+            jobs = []
+            def epoch(n, aid):
+                return (self.account_epochs.get(n), self.selection_epochs.get(n, {}).get(aid))
+            with self.lock:
+                for n in self.order:
+                    st = self.state[n]
+                    if not st.get('online'):
+                        continue
+                    features = st.get('features') or []
+                    rows = {a['id']: a for a in st.get('accounts') or []}
+                    if ACCOUNT_FEATURE in features:
+                        rows.setdefault(ACCOUNT_DEFAULT, {})
+                    for aid, row in rows.items():
+                        if (row.get('signed_in') is False or row.get('installed') is False or row.get('method') == 'none'
+                                or (aid == ACCOUNT_DEFAULT and ACCOUNT_FEATURE not in features)
+                                or (aid != ACCOUNT_DEFAULT and ACCOUNTS_FEATURE not in features)):
+                            continue
+                        jobs.append((n, aid, row, self.machines[n]['target'], epoch(n, aid)))
+                    g = st.get(AGY) or {}
+                    if include_google and g.get('signed_in') and 'agy_refresh' in features:
+                        jobs.append((n, None, g, self.machines[n]['target'], epoch(n, None)))
+
+            def read(n, aid, row, target, started):
+                req = dict(verb='account_usage', max_age=0, **{'as': n})
+                if aid is None:
+                    req['provider'] = AGY
+                elif aid != ACCOUNT_DEFAULT:
+                    req['account'] = aid
+                try:
+                    r = self.transport(target, req, 20)
+                    report = clean_account(r.get('account'), agent=AGY if aid is None else None) if r.get('ok') else None
+                except Exception:
+                    report = None
+                if aid not in (None, ACCOUNT_DEFAULT) and report and r.get('account_id', aid) != aid:
+                    return False
+                with self.lock:
+                    st = self.state.get(n)
+                    if not st or not st.get('online') or self.machines[n]['target'] != target or started != epoch(n, aid):
+                        return False
+                    current = st.get(AGY) if aid is None else next((a for a in st.get('accounts') or [] if a['id'] == aid), {})
+                    if not isinstance(current, dict) or any(current.get(k) != row.get(k) for k in ('signed_in', 'home', 'agent', 'auth')):
+                        return False
+                    old = (st.get('account') if aid == ACCOUNT_DEFAULT else current.get('usage')) or {}
+                    if old.get('usage_id') != (row.get('usage') or {}).get('usage_id') and old.get('usage_id') and old.get('usage_id') != (report or {}).get('usage_id'):
+                        return False
+                    if report and report.get('at') and report['at'] < (old.get('at') or 0):
+                        return False
+                    if report is None and (old.get('at') or 0) > ((row.get('usage') or {}).get('at') or 0) and aid != ACCOUNT_DEFAULT:
+                        return False
+                    ok = bool(report)
+                    if not report or (report.get('error') and not report.get('at')):
+                        report = dict(old, error="Couldn't check.", tried=self.clock() - (st.get('skew') or 0))
+                    if same_usage(report, old):
+                        report = usage_history(report, old)
+                    if aid is None:
+                        st[AGY] = dict(current, usage=report)
+                    else:
+                        if aid == ACCOUNT_DEFAULT:
+                            st['account'] = report
+                        update = dict(usage=report)
+                        if ok and isinstance(r.get('limits'), dict):
+                            update['limits'] = settle_row(r['limits'], report)
+                            if aid == ACCOUNT_DEFAULT:
+                                st['limits'] = update['limits']
+                        st['accounts'] = [dict(a, **update) if a['id'] == aid else a for a in st.get('accounts') or []]
+                if self.on_change:
+                    self.on_change(n)
+                return ok
+
+            if not jobs:
+                return False
+            pool = ThreadPoolExecutor(min(16, len(jobs)))
+            try:
+                done, _ = wait([pool.submit(read, *job) for job in jobs], timeout=23)
+                asked = any(f.result() for f in done if not f.exception())
+                if asked:
+                    self.record_week()
+                return asked
+            finally:
+                pool.shutdown(wait=False)
+        finally:
+            self._account_busy.release()
 
     def refresh_account(self, max_age=ACCOUNT_FRESH, timeout=30, account=ACCOUNT_DEFAULT):
         """Refresh in the apps: ask the asker machine for a report now and keep what it says. One at a time; a
@@ -1714,26 +1850,41 @@ class Fleet:
             st = self.state.get(name) or {}
             if ACCOUNTS_FEATURE not in (st.get('features') or []):
                 return None
-            out = {}
-            for a in st.get('accounts') or []:
-                aid = a['id']
-                if aid == ACCOUNT_DEFAULT:
+            out, replies = {}, {}
+            by_id = {a['id']: [] for a in st.get('accounts') or [] if a['id'] != ACCOUNT_DEFAULT}
+            if by_id:
+                for n in self.order:
+                    for row in self.state[n].get('accounts') or []:
+                        if row['id'] in by_id:
+                            by_id[row['id']].append((n, row))
+            for aid, rows in by_id.items():
+                if next((n for n, _ in rows if self.state[n].get('online')), None) != name:
                     continue
-                first = next((n for n in self.order if self.state[n].get('online')
-                              and any(x['id'] == aid for x in self.state[n].get('accounts') or [])), None)
-                if first != name:
-                    continue
-                rows = [(n, x) for n in self.order for x in self.state[n].get('accounts') or [] if x['id'] == aid]
                 at = max(self._asked_at(n, x.get('usage')) for n, x in rows)
-                seen = max(self._replied(n, x.get('limits'), aid) for n, x in rows)
+                seen = max(self._replied(n, x.get('limits'), aid, replies) for n, x in rows)
                 out[aid] = ACCOUNT_EVERY if seen > at + REPLY_SLACK else ACCOUNT_IDLE
             agy = st.get(AGY)
             if isinstance(agy, dict) and agy.get('state') == 'ok' and agy.get('signed_in') is True:
-                at = self._asked_at(name, agy.get('usage'))
-                skew = st.get('skew') or 0
-                seen = max(((_num(s.get('last_ts')) or 0) + skew for s in st.get('sessions') or []
-                            if s.get('agent') == AGY and _num(s.get('last_ts'))), default=0)
-                out[AGY] = ACCOUNT_EVERY if seen > at + REPLY_SLACK else ACCOUNT_IDLE
+                views = {n: {AGY: self.state[n].get(AGY)} for n in self.order}
+                key = (views[name][AGY].get('usage') or {}).get('usage_id')
+                choices = []
+                active = self.clock() < self.usage_open_until
+                for n in self.order if key else [name]:
+                    other = self.state[n]
+                    google = views[n].get(AGY) or {}
+                    rep = google.get('usage') or {}
+                    if (not other.get('online') or not google.get('signed_in') or rep.get('usage_id') != key
+                            or ACCOUNTS_FEATURE not in (other.get('features') or [])):
+                        continue
+                    chats = [s for s in other.get('sessions') or [] if s.get('agent') == AGY]
+                    working = any(s.get('status') == 'busy' or s.get('state') == 'running' or s.get('turn') is True for s in chats)
+                    active |= working
+                    recent = max((_num(s.get('last_ts')) or 0 for s in chats), default=0)
+                    failed = bool(rep.get('error'))
+                    retry = -(rep.get('tried') or 0) if failed else 0
+                    choices.append(((not failed, retry, working, recent + (other.get('skew') or 0)), n))
+                if choices and max(choices, key=lambda x: x[0])[1] == name:
+                    out[AGY] = 600 if active else 1800
             return out or None
 
     def summary(self, snap=None):
@@ -2180,6 +2331,81 @@ def clean_endpoint(ep):
     return out or None
 
 
+def usage_pair(report):
+    windows = {}
+    for r in report.get('limits') or []:
+        kind = {'session_scoped': 'session', 'weekly_scoped': 'weekly_all'}.get(r['kind'], r['kind'])
+        if kind in ('session', 'weekly_all') and _num(r.get('reset')):
+            windows.setdefault(kind, set()).add(int(r['reset']))
+    if len(windows) == 2 and all(len(x) == 1 for x in windows.values()):
+        return (report.get('plan'), next(iter(windows['session'])), next(iter(windows['weekly_all'])))
+
+
+def same_usage(a, b):
+    key = a.get('usage_id')
+    return isinstance(key, str) and bool(re.fullmatch('[0-9a-f]{32}', key)) and key == b.get('usage_id')
+
+
+def usage_history(new, old):
+    """Keep an older number only for the very same limit and reset."""
+    if not old or not new or not old.get('at') or not new.get('at') or new['at'] < old['at']:
+        return new
+    before = {(r['kind'], r.get('label')): r for r in old.get('limits') or []}
+    rows = []
+    for row in new.get('limits') or []:
+        r = dict(row)
+        prior = before.pop((r['kind'], r.get('label')), {})
+        if r.get('reset') is None and r.get('pct') is None and (prior.get('reset') or 0) > new['at']:
+            r['reset'] = prior['reset']
+        if r.get('reset') and prior.get('reset') == r['reset'] and r['reset'] > new['at']:
+            at = prior.get('previous_at', old['at'])
+            if prior.get('pct') is not None and r.get('previous_at') and r['previous_at'] < at:
+                r.update(pct=None)
+            if prior.get('pct') is not None and at < new['at']:
+                if r.get('pct') is None:
+                    r.update(pct=prior['pct'], previous_at=at)
+                elif prior['pct'] - r['pct'] >= 1:
+                    r['added_at'] = new['at']
+            if prior.get('added_at'):
+                r.setdefault('added_at', prior['added_at'])
+        rows.append(r)
+    for r in before.values():
+        if r.get('kind') not in ('session', 'weekly_all', 'session_scoped', 'weekly_scoped'):
+            continue
+        if new.get('no_session') and r['kind'] == 'session':
+            continue
+        if (r.get('reset') or 0) > new['at'] and r.get('pct') is not None:
+            rows.append(dict(r, previous_at=r.get('previous_at', old['at'])))
+        else:
+            rows.append(dict(kind=r['kind'], label=r.get('label'), pct=None, reset=None))
+    return dict(new, limits=rows[:16])
+
+
+def usage_cards(machines, now=0):
+    """Share history only among verified sign-ins to one provider."""
+    groups = {}
+    for m in machines:
+        if m.get('accounts'):
+            m['accounts'] = [dict(a) for a in m['accounts']]
+        providers = list(m.get('accounts') or [])
+        if m.get(AGY):
+            m[AGY] = dict(m[AGY])
+            providers.append(m[AGY])
+        for row in providers:
+            report = row.get('usage')
+            if not report or row.get('signed_in') is False or row.get('auth') == 'api_key':
+                continue
+            agent = AGY if row is m.get(AGY) else row.get('agent') or 'claude'
+            key = report.get('usage_id')
+            if isinstance(key, str) and re.fullmatch('[0-9a-f]{32}', key):
+                groups.setdefault((agent, key), []).append(row)
+    for rows in groups.values():
+        last = None
+        for row in sorted(rows, key=lambda a: a['usage'].get('at') or 0):
+            if row['usage'].get('at'):
+                last = row['usage'] = usage_history(row['usage'], last)
+
+
 def clean_account(a, *, agent=None):
     """A machine's account usage report (agent/sb.py account_report) with only what has the right shape, so one
     machine's odd answer never reaches the apps: percents 0 to 100, short strings, money as {minor, currency, exp}.
@@ -2201,7 +2427,7 @@ def clean_account(a, *, agent=None):
     if (agent == AGY or a.get('agent') == AGY) and out['error'] and out['error'] != 'Antigravity took too long to answer':
         out['error'] = 'Antigravity usage could not be read'
     for r in a.get('limits') if isinstance(a.get('limits'), list) else []:
-        if isinstance(r, dict) and text(r.get('kind')) and pct(r.get('pct')) is not None:
+        if isinstance(r, dict) and text(r.get('kind')) and (pct(r.get('pct')) is not None or agent == AGY):
             out['limits'].append({'kind': text(r['kind']), 'pct': pct(r['pct']), 'reset': num(r.get('reset')), 'label': text(r.get('label')),
                                   'severity': text(r.get('severity'), 16), 'active': r.get('active') is True})
     out['limits'] = out['limits'][:16]
@@ -2266,7 +2492,7 @@ def said_row(rep):
     out = {'five_hour': None, 'seven_day': None, 'five_hour_reset': None, 'seven_day_reset': None}
     for r in rep['limits']:
         pct, reset = {'session': ('five_hour', 'five_hour_reset'), 'weekly_all': ('seven_day', 'seven_day_reset')}.get(r.get('kind'), (None, None))
-        if pct and out[pct] is None and _isnum(r.get('pct')) and (_num(r.get('reset')) or r['pct'] == 0):
+        if pct and not r.get('previous_at') and out[pct] is None and _isnum(r.get('pct')) and (_num(r.get('reset')) or r['pct'] == 0):
             out[pct], out[reset] = r['pct'], r.get('reset')
     if out['five_hour'] is None and out['seven_day'] is None:
         return None

@@ -40,7 +40,7 @@ class Later(unittest.TestCase):
             self.assertEqual(self.item(lid)['state'], 'failed')
 
     def boot(self):
-        app = server.App(fleet.Fleet(MACH, self.f), state_dir=self.state, web_dir=self.state, sleep=lambda s: None, poll_every=0,
+        app = server.App(fleet.Fleet(MACH, self.f), state_dir=self.state, web_dir=self.state, sleep=lambda s: time.sleep(0.001), poll_every=0,
                          retry_waits=(0, 0), cfg_dir=self.cfg, pusher=lambda *a: self.pushes.append(a), clock=lambda: self.now[0])
         app._refresh_soon = lambda *a, **k: None
         app.feat.dispatch._poll_soon = lambda name: None
@@ -695,6 +695,9 @@ class Later(unittest.TestCase):
     def test_sender_and_reason_survive_until_stop(self):
         task = self.send()
         lid = task['later']
+        other = self.send(task='Check the guide.')['later']
+        self.assertNotEqual(lid, other)
+        before = self.item(other)
         row = self.item(lid)
         self.assertEqual(row['dispatch'], task['id'])
         self.assertTrue(row['sender'].endswith(' on ' + self.app._label('tower')))
@@ -705,6 +708,10 @@ class Later(unittest.TestCase):
         self.assertEqual(moved['when']['kind'], 'at')
         self.op('cancel', lid)
         self.assertEqual(self.item(lid)['state'], 'cancelled')
+
+        after = self.item(other)
+        for key in ('prompt', 'state', 'when', 'sender'):
+            self.assertEqual(after[key], before[key], key)
 
     def test_a_sent_task_waits_and_then_runs(self):
         r = self.send()
@@ -1093,10 +1100,7 @@ class Tool(unittest.TestCase):
         self.assertEqual([i['state'] for i in app.get('/api/later')['items']], ['waiting'])
         online[0] = True
         app.post('/api/refresh', {})
-        for _ in range(100):
-            if started:
-                break
-            time.sleep(0.01)
+        until(lambda: started, 'queued start')
         self.assertEqual(started, ['Run when back'])
 
 

@@ -1191,6 +1191,8 @@ mod tests {
         let port = l.local_addr().unwrap().port();
         let h = thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
+            // a busy Mac can lose the reset of a link that was cut, and then nothing ever ends a read
+            s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
             let mut ws = async_tungstenite::tungstenite::accept(s).unwrap();
             ws.send(Message::text(r#"{"type":"status","state":"open"}"#)).unwrap();
             then(ws)

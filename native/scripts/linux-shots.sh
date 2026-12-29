@@ -7,6 +7,10 @@
 # SB_AS_WINDOWS=1 draws the Windows header; SB_AS_MAC=1 puts the Mac's words on the find, join and setup screens; SB_SHOT_SCROLL=<px> scrolls a Settings page down; SB_SHOT_HIST=<row> picks a History row. SB_SIZE=1280x800 takes the frames at another window size. The app reads SWITCHBOARD_URL, else SB_SHOTS_URL from hosts.sh; point it at a
 # fake server before driving any action, only GETs may reach the live one.
 set -euo pipefail
+case "${SB_SHOT_TEXT:-}" in
+  ""|100|115|130|150) ;;
+  *) echo "Unsupported SB_SHOT_TEXT percentage" >&2; exit 2 ;;
+esac
 cd "$(dirname "$0")/.."
 . scripts/hosts.sh
 . scripts/remote-dir.sh
@@ -66,6 +70,6 @@ for spec in "$@"; do
   IFS=: read -r name state theme dimensions <<<"$spec"
   frame_size=${dimensions:-${SB_SIZE:-1440x900}}
   [[ "$frame_size" =~ ^[0-9]+x[0-9]+$ ]] || exit 2
-  ssh -q $H "cd $REMOTE && ${SB_AS_WINDOWS:+SB_AS_WINDOWS=1} ${SB_AS_MAC:+SB_AS_MAC=1} ${SB_PERF:+SB_PERF=1} ${SB_SHOT_SCROLL:+SB_SHOT_SCROLL=$SB_SHOT_SCROLL} ${SB_SHOT_HIST:+SB_SHOT_HIST=$SB_SHOT_HIST} SB_SIZE=$frame_size bash scripts/remote/linux-shot.sh '$name' '$state' '${theme:-light}' '$URL' '$DRIVE'" || true
+  ssh -q $H "cd $REMOTE && ${SB_AS_WINDOWS:+SB_AS_WINDOWS=1} ${SB_AS_MAC:+SB_AS_MAC=1} ${SB_PERF:+SB_PERF=1} ${SB_SHOT_SCROLL:+SB_SHOT_SCROLL=$SB_SHOT_SCROLL} ${SB_SHOT_HIST:+SB_SHOT_HIST=$SB_SHOT_HIST} ${SB_SHOT_TEXT:+SB_SHOT_TEXT=$SB_SHOT_TEXT} SB_SIZE=$frame_size bash scripts/remote/linux-shot.sh '$name' '$state' '${theme:-light}' '$URL' '$DRIVE'" || true
   rsync -a --include='*.png' --include='*.log' --exclude='*' "$H:$REMOTE/frames/$name/" "$OUT/"
 done

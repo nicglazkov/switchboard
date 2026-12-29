@@ -117,7 +117,8 @@ fn literal(s: &str) -> String {
 pub fn plan(p: &Places) -> Vec<Step> {
     let program = p.program.display().to_string();
     // (a node started by hand, or by the installer on a system with no service manager)
-    let by_hand = || run("pkill", &["-f", &format!("{} run", literal(&program))], "Stopped the node that was running");
+    let by_hand =
+        || run("pkill", &["-f", &format!("^{} run$", literal(&program))], "Stopped the node that was running");
     let (mut steps, mut last) = (vec![], vec![]);
     match p.os {
         Os::Mac => {
@@ -486,7 +487,7 @@ mod tests {
                 "leave .claude/switchboard/sb.py",
                 // last: run from a terminal the node opened, this is where the uninstaller itself may end
                 "run launchctl bootout gui/501/com.switchboard.node",
-                r"run pkill -f /Users/you/\.local/bin/switchboard-node run",
+                r"run pkill -f ^/Users/you/\.local/bin/switchboard-node run$",
             ]
         );
         let home = Path::new("/home/you");
@@ -503,7 +504,7 @@ mod tests {
                 "run systemctl --user stop switchboard-node",
                 // (only now: a service whose file systemd knows to be gone ends its chats when it stops)
                 "run systemctl --user daemon-reload",
-                r"run pkill -f /home/you/\.local/bin/switchboard-node run",
+                r"run pkill -f ^/home/you/\.local/bin/switchboard-node run$",
             ]
         );
         let mut win = places(Os::Windows, home);

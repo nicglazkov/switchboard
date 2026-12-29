@@ -3,6 +3,7 @@ import io
 import json
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -361,10 +362,19 @@ class Server(unittest.TestCase):
 
     def test_only_spoken_jobs_check_early_then_back_off(self):
         for spoken in (False, True):
-            app = mock.Mock(poll_every=5)
-            app.clock.side_effect = [0, 0, 0, 2, 2, 21, 21]
-            app._call.side_effect = [{'state': 'running'}] * 3 + [{'state': 'done'}]
-            server_mod.App._watch(app, 'job', 'desk', 'inner', voice=spoken)
+            app = server_mod.App.__new__(server_mod.App)
+            app.jobs_lock, app.jobs, app._start_polls = threading.Lock(), {'job': {'kind': 'start'}}, {}
+            app.poll_every, app.sleep, app._set = 5, mock.Mock(), mock.Mock()
+            app.clock = mock.Mock(return_value=0)
+            times = iter((0, 2, 21, 22))
+
+            def read(name, req, timeout):
+                app.clock.return_value = next(times)
+                return {'state': 'done' if app.clock.return_value == 22 else 'running'}
+
+            app._call = read
+            self.assertEqual(app._watch('job', 'desk', 'inner', voice=spoken)['state'], 'done')
+            self.assertEqual(app._start_polls, {})
             self.assertEqual(app.sleep.call_args_list, [mock.call(0.16 if spoken else 1), mock.call(1), mock.call(5)])
 
     def test_voice_preparation_needs_no_board_scan(self):

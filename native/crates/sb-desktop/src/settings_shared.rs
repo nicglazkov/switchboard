@@ -450,17 +450,18 @@ impl SettingsView {
             "different" | "only_on_one" => t.accent,
             _ => t.dim,
         };
-        let mut mode_seg = ui::seg_box(t);
+        let mut mode_seg = ui::seg_box(t).max_w_full().flex_wrap();
         for (val, label) in [("only_here", "Only here"), ("shared", "Shared")] {
             let on = f.mode == val;
             let id = f.id.clone();
             let s = src.clone();
             mode_seg = mode_seg.child(
-                ui::seg_btn(t, SharedString::from(format!("sf-mode-{}-{val}", f.id)), on, busy).child(label).on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                ui::seg_btn(t, SharedString::from(format!("sf-mode-{}-{val}", f.id)), on, busy)
+                    .aria_label(label)
+                    .child(label)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.shared_set_mode(id.clone(), val, s.clone(), cx);
-                    }),
-                ),
+                    })),
             );
         }
 
@@ -648,15 +649,18 @@ impl SettingsView {
                 let mut bar = div().flex().flex_wrap().items_center().gap(px(8.)).mt(px(4.));
                 if any_change {
                     let reviewed = chosen;
-                    bar = bar.child(ui::line_btn(t, "sf-add-reviewed", 28.).child("Add to reviewed changes").on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            if this.shared_ready(cx) {
-                                this.shared.reviewed.insert(reviewed.id.clone(), reviewed.clone());
-                                this.shared.diff = None;
-                                cx.notify();
-                            }
-                        }),
-                    ));
+                    bar = bar.child(
+                        ui::line_btn(t, "sf-add-reviewed", 28.)
+                            .aria_label("Add to reviewed changes")
+                            .child("Add to reviewed changes")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if this.shared_ready(cx) {
+                                    this.shared.reviewed.insert(reviewed.id.clone(), reviewed.clone());
+                                    this.shared.diff = None;
+                                    cx.notify();
+                                }
+                            })),
+                    );
                     bar = bar.child(
                         ui::primary_btn(t, SharedString::from(format!("sf-apply-{}", f.id)), 28.)
                             .when(busy, |b| b.opacity(ui::OFF))
@@ -801,6 +805,7 @@ impl SettingsView {
                     }
                     list = list.child(
                         ui::line_btn(t, "sf-library", 28.)
+                            .aria_label("Open Library for tools and versions")
                             .child("Open Library for tools and versions")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go(super::Section::Library, cx))),
                     );
@@ -821,6 +826,7 @@ impl SettingsView {
                             let id = diff.id.clone();
                             list = list.child(
                                 ui::line_btn(t, SharedString::from(format!("setup-remove-{id}")), 28.)
+                                    .aria_label("Remove from review")
                                     .child("Remove from review")
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         this.shared.reviewed.remove(&id);
@@ -830,15 +836,19 @@ impl SettingsView {
                         }
                         list = list.child(
                             ui::primary_btn(t, "sf-batch", 30.)
+                                .aria_label("Apply all reviewed changes with backups")
                                 .child("Apply all reviewed changes with backups")
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.apply_reviewed(cx))),
                         );
-                        list = list.child(ui::line_btn(t, "sf-reset-reviewed", 28.).child("Clear review").on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.shared.reviewed.clear();
-                                cx.notify();
-                            }),
-                        ));
+                        list = list.child(
+                            ui::line_btn(t, "sf-reset-reviewed", 28.)
+                                .aria_label("Clear review")
+                                .child("Clear review")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.shared.reviewed.clear();
+                                    cx.notify();
+                                })),
+                        );
                     }
                     if data.files.is_empty() {
                         list =

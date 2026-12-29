@@ -835,7 +835,7 @@ impl Account {
     pub fn checking(&self) -> bool {
         !self.reports_nothing()
             && self.state.ok()
-            && self.windows.iter().all(|w| w.pct.is_none() || w.absent)
+            && self.windows.iter().all(|w| (w.pct.is_none() && w.sub.is_none()) || w.absent)
             && self.balance.is_none()
     }
     /// An agent or API that reports no usage (OpenCode, GitHub Copilot, or Claude Code on a custom endpoint):
@@ -859,11 +859,11 @@ impl Account {
         }
     }
 
-    /// How old the account's usage numbers are when older than 10 minutes ("As of 25m ago"). None when fresh or unknown.
+    /// Age of the newest reading.
     pub fn usage_age(&self, now: f64) -> Option<String> {
         let at = self.usage_at?;
         let age = now - at;
-        (age > 600.0).then(|| format!("As of {} ago", fmt::until(age)))
+        Some(format!("Last checked {} ago", fmt::until(age.max(0.))))
     }
     /// The live window closest to or at its limit, used for warning checks across multi-group accounts.
     pub fn hottest(&self, now: f64) -> Option<&Win> {
@@ -979,6 +979,10 @@ impl Account {
     pub fn state_line(&self) -> Option<String> {
         Some(match &self.state {
             State::SignedIn | State::Unknown => return None,
+            State::SignedOut if self.agent == Agent::Antigravity => format!(
+                "Not signed in on {}. Open Accounts and sign in to Antigravity.",
+                self.machines.first().map(|m| m.label.as_str()).unwrap_or("this computer")
+            ),
             State::SignedOut => "Sign in to see limits".into(),
             State::NoKey => "Add a key to use it".into(),
             State::KeyRejected => format!("{} refused the key", self.agent.name()),
@@ -1149,27 +1153,6 @@ pub fn build(src: &Sources, now: f64) -> Vec<Account> {
     build_rows(src, now, false).into_iter().map(|(a, _)| a).collect()
 }
 
-/// Two computers' default Claude logins count as one unless their reports contradict each other. Reports are taken at
-/// different times, so only weekly resets that both lie ahead and are clearly apart say it is another account.
-fn compatible_defaults(a: &ApiAccountRow, b: &ApiAccountRow, now: f64) -> bool {
-    const APART: f64 = 15. * 60.;
-    fn evidence(r: &ApiAccountRow) -> (Option<&str>, Option<&str>, Option<f64>) {
-        let u = r.usage.as_ref();
-        let l = r.limits.as_ref();
-        let reset = |kind: &str| -> Option<f64> { u?.limits.iter().find(|x| x.kind == kind)?.reset };
-        (
-            u.and_then(|x| x.usage_id.as_deref()).filter(|x| !x.is_empty()),
-            r.plan.as_deref().or_else(|| u?.plan.as_deref()).filter(|x| !x.is_empty()),
-            l.and_then(|x| x.seven_day_reset).or_else(|| reset("weekly_all")),
-        )
-    }
-    let (id, plan, week) = evidence(a);
-    let (other, tier, weekly) = evidence(b);
-    id.zip(other).is_none_or(|(x, y)| x == y)
-        && plan.zip(tier).is_none_or(|(x, y)| x.eq_ignore_ascii_case(y))
-        && week.zip(weekly).is_none_or(|(x, y)| x <= now || y <= now || (x - y).abs() <= APART)
-}
-
 // Registry IDs route actions. For reading usage, even codex-default may be a
 // different login on each computer. Join the two feeds for that computer first.
 fn build_rows(src: &Sources, now: f64, reading: bool) -> Vec<(Account, Option<String>)> {
@@ -1188,7 +1171,11 @@ fn build_rows(src: &Sources, now: f64, reading: bool) -> Vec<(Account, Option<St
             x.id == id
                 && (!reading
                     || (Agent::known(x.agent.as_deref()) == provider
-                        && ((provider != Some(Agent::Codex) && id != DEFAULT_ID) || ms[0].machine == machine)))
+                        && (ms[0].machine == machine
+                            || (provider != Some(Agent::Codex)
+                                && id != DEFAULT_ID
+                                && x.auth.as_deref() == Some("api_key")
+                                && r.auth.as_deref() == Some("api_key")))))
         }) {
             Some((x, ms)) => {
                 merge(x, r);
@@ -1252,36 +1239,17 @@ fn build_rows(src: &Sources, now: f64, reading: bool) -> Vec<(Account, Option<St
             ),
         );
     }
-    // Finish joining both feeds per computer before comparing defaults. A
-    // computer with no report must never bridge two conflicting reports.
+    // Compare verified sign-ins only after building each machine's complete reading.
     if reading {
-        let mut defaults: Vec<Vec<(ApiAccountRow, Vec<OnMachine>)>> = Vec::new();
-        let mut rest = Vec::new();
-        for (mut r, ms) in rows {
-            if r.id != DEFAULT_ID || Agent::known(r.agent.as_deref()) != Some(Agent::Claude) {
-                rest.push((r, ms));
-                continue;
-            }
-            if r.usage.is_none() {
-                r.usage =
-                    src.default_usage.filter(|u| ms.iter().any(|m| u.machine.as_ref() == Some(&m.machine))).cloned();
-            }
-            if let Some(group) = defaults.iter_mut().find(|g| g.iter().all(|(x, _)| compatible_defaults(x, &r, now))) {
-                group.push((r, ms));
-            } else {
-                defaults.push(vec![(r, ms)]);
+        for (row, machines) in &mut rows {
+            if row.id == DEFAULT_ID
+                && let Some(sample) =
+                    src.default_usage.filter(|u| machines.iter().any(|m| u.machine.as_ref() == Some(&m.machine)))
+                && row.usage.as_ref().is_none_or(|old| old.usage_id == sample.usage_id && old.at < sample.at)
+            {
+                row.usage = Some(sample.clone());
             }
         }
-        for group in defaults {
-            let mut iter = group.into_iter();
-            let (mut r, mut ms) = iter.next().unwrap();
-            for (other, machines) in iter {
-                merge(&mut r, &other);
-                ms.extend(machines);
-            }
-            rest.push((r, ms));
-        }
-        rows = rest;
     }
     let split = reading && rows.iter().filter(|(r, _)| r.id == DEFAULT_ID).count() > 1;
     let sessions: Vec<&Session> = src.machines.iter().flat_map(|m| m.sessions.iter()).filter(|s| !s.is_acp()).collect();
@@ -1297,7 +1265,7 @@ fn build_rows(src: &Sources, now: f64, reading: bool) -> Vec<(Account, Option<St
             let api_key = r.auth.as_deref() == Some("api_key");
             let usage = if default && !reading {
                 src.default_usage.or(r.usage.as_ref())
-            } else if r.id == DEFAULT_ID && !split {
+            } else if r.id == DEFAULT_ID && !split && src.default_usage.is_some_and(|u| u.machine.is_none()) {
                 r.usage.as_ref().or(src.default_usage)
             } else {
                 r.usage.as_ref()
@@ -1319,7 +1287,36 @@ fn build_rows(src: &Sources, now: f64, reading: bool) -> Vec<(Account, Option<St
             } else {
                 default
             };
-            let windows = if quiet { Vec::new() } else { windows_of(&r, usage, agent, fallback, src.plan, now) };
+            let mut windows = if quiet { Vec::new() } else { windows_of(&r, usage, agent, fallback, src.plan, now) };
+            if reading
+                && !metered
+                && let Some(u) = usage
+            {
+                for w in &mut windows {
+                    let kind = match w.kind {
+                        WinKind::Five => "session",
+                        WinKind::Week => "weekly_all",
+                        _ => continue,
+                    };
+                    if let Some(limit) = u.limits.iter().find(|l| l.kind == kind) {
+                        let measured = r.limits.as_ref().and_then(|l| l.updated);
+                        let expired = limit.reset.is_some_and(|t| t <= now && measured.is_none_or(|at| at < t));
+                        if expired || (u.at.is_some() && u.at >= measured) {
+                            w.reset = limit.reset;
+                            w.pct = limit.pct.filter(|_| limit.reset.is_none_or(|t| t > now));
+                            w.absent = false;
+                            if w.kind == WinKind::Week {
+                                w.pace = week_pace(w.reset, now);
+                            }
+                        }
+                        if limit.reset == w.reset && limit.pct == w.pct {
+                            w.sub = usage_note(limit, now, agent.name(), w.pct);
+                        } else if w.pct.is_none() {
+                            w.sub = Some("Not available right now".into());
+                        }
+                    }
+                }
+            }
             let balance = r
                 .balance
                 .as_ref()
@@ -1336,10 +1333,9 @@ fn build_rows(src: &Sources, now: f64, reading: bool) -> Vec<(Account, Option<St
                     (m.id.clone(), label.to_string())
                 })
                 .collect();
-            let mine = sessions.iter().filter(|s| {
-                account_of(s) == r.id
-                    && (!reading || (agent != Agent::Codex && !split) || ms.iter().any(|m| m.machine == s.machine))
-            });
+            let mine = sessions
+                .iter()
+                .filter(|s| account_of(s) == r.id && (!reading || ms.iter().any(|m| m.machine == s.machine)));
             let running = mine.clone().filter(|s| s.alive && matches!(s.activity, Activity::Working)).count() as u32;
             let held = mine.filter(|s| s.alive && matches!(s.activity, Activity::Held)).count() as u32;
             let any_hit = windows.iter().any(|w| w.hit(now));
@@ -1349,7 +1345,7 @@ fn build_rows(src: &Sources, now: f64, reading: bool) -> Vec<(Account, Option<St
                 r.name.trim().to_string()
             };
             let identity = usage
-                .filter(|_| reading && agent == Agent::Codex && !api_key && state.ok())
+                .filter(|_| reading && matches!(agent, Agent::Codex | Agent::Claude) && !api_key && state.ok())
                 .and_then(|u| u.usage_id.clone());
             (
                 Account {
@@ -1384,9 +1380,11 @@ fn build_rows(src: &Sources, now: f64, reading: bool) -> Vec<(Account, Option<St
                         .map(str::trim)
                         .filter(|e| !e.is_empty())
                         .map(str::to_string),
-                    usage_at: usage
-                        .and_then(|u| u.at)
-                        .or_else(|| if default { src.plan.updated } else { r.limits.as_ref().and_then(|l| l.updated) }),
+                    usage_at: [usage.and_then(|u| u.at), r.limits.as_ref().and_then(|l| l.updated)]
+                        .into_iter()
+                        .flatten()
+                        .max_by(f64::total_cmp)
+                        .or(if fallback { src.plan.updated } else { None }),
                     listed: true,
                 },
                 identity,
@@ -1434,6 +1432,13 @@ fn windows_of(
                 let pct = live(u.plan_used_pct.filter(|_| on), u.resets_at);
                 let sub = if !on {
                     Some("No plan active".to_string())
+                } else if u.resets_at.is_some_and(|t| t <= now) {
+                    Some("Not available right now".to_string())
+                } else if u.plan_remaining == Some(0.) {
+                    Some(format!(
+                        "{} of the plan left. Chats use credits until the plan renews.",
+                        crate::api::money(0., u.currency.as_deref())
+                    ))
                 } else {
                     u.plan_remaining
                         .map(|v| format!("{} of the plan left", crate::api::money(v, u.currency.as_deref())))
@@ -1443,7 +1448,7 @@ fn windows_of(
                     kind: WinKind::Plan,
                     pct,
                     absent: !on,
-                    reset: u.resets_at.filter(|_| on),
+                    reset: u.resets_at.filter(|t| on && *t > now),
                     pace: None,
                     sub,
                     group: None,
@@ -1506,6 +1511,16 @@ fn windows_of(
     }
 }
 
+fn usage_note(r: &crate::api::ApiLimit, now: f64, provider: &str, pct: Option<f64>) -> Option<String> {
+    if pct.is_none() {
+        return Some("Not available right now".into());
+    }
+    if let Some(at) = r.previous_at {
+        return Some(format!("Last reading: {} ago", fmt::until((now - at).max(0.))));
+    }
+    r.added_at.map(|at| format!("{provider} reported lower usage at {}.", fmt::time(at)))
+}
+
 /// Converts an Antigravity usage report (`machines[].antigravity.usage`) into windows, keeping "Gemini Models"
 /// and "Claude and GPT models" apart. Each group keeps its own 5h and Week meters.
 pub fn agy_windows(usage: Option<&ApiAccount>, now: f64) -> Vec<Win> {
@@ -1522,7 +1537,9 @@ pub fn agy_windows(usage: Option<&ApiAccount>, now: f64) -> Vec<Win> {
             };
             let group = r.label.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
             let pace = if kind == WinKind::Week { week_pace(r.reset, now) } else { None };
-            Some(Win { kind, pct: live(r.pct, r.reset), absent: false, reset: r.reset, pace, sub: None, group })
+            let pct = live(r.pct, r.reset);
+            let sub = usage_note(r, now, "Google", pct);
+            Some(Win { kind, pct, absent: false, reset: r.reset.filter(|t| *t > now), pace, sub, group })
         })
         .collect();
     let group_rank = |g: Option<&str>| match g {
@@ -1553,6 +1570,7 @@ pub fn acp_rows(machines: &[Machine], enabled: impl Fn(Agent) -> bool, now: f64)
             let Some(a) = m.acp(agent) else { continue };
             let state = match a.state() {
                 crate::talk::AgyState::Missing => continue,
+                crate::talk::AgyState::Ready if a.signed_in == Some(false) => State::SignedOut,
                 crate::talk::AgyState::Ready => State::SignedIn,
                 crate::talk::AgyState::SignedOut => State::SignedOut,
                 crate::talk::AgyState::Old => {
@@ -1631,7 +1649,7 @@ impl UsageGroup {
 }
 
 pub fn usage_key(a: &Account) -> String {
-    if (a.agent == Agent::Codex || a.id == DEFAULT_ID)
+    if (a.agent == Agent::Codex || a.id == DEFAULT_ID || (a.agent == Agent::Claude && !a.api_key))
         && let Some(m) = a.machines.first()
     {
         format!("{}:{}", a.id, m.machine)
@@ -1660,7 +1678,13 @@ pub fn usage_groups(src: &Sources, enabled: impl Fn(Agent) -> bool, now: f64) ->
         let index = key.map(|k| *seen.entry((a.agent, k)).or_insert(groups.len()));
         if let Some(g) = index.and_then(|i| groups.get_mut(i)) {
             let row = &mut g.row;
-            if a.usage_at > row.usage_at {
+            let quality = |r: &Account| {
+                (
+                    r.usage_windows().any(|w| w.pct.is_some()) || r.balance.is_some(),
+                    r.refresh_error.is_none() && r.usage_error.is_none(),
+                )
+            };
+            if a.usage_at > row.usage_at || (a.usage_at == row.usage_at && quality(&a) > quality(row)) {
                 row.usage_at = a.usage_at;
                 row.windows = a.windows.clone();
                 row.plan = a.plan.clone();
@@ -2317,6 +2341,11 @@ mod tests {
         assert!(s3.main().unwrap().line(NOW).starts_with("$3.75 left, resets "));
         assert_eq!(s3.models, vec![("kimi-k3".into(), "Kimi K3".into()), ("odd-1".into(), "odd-1".into())]);
         assert_eq!(s3.usage_error, None);
+        let mut empty = ms3[0].accounts[1].clone();
+        empty.usage.as_mut().unwrap().plan_remaining = Some(0.);
+        let windows = windows_of(&empty, empty.usage.as_ref(), Agent::Silk, false, &plan(), NOW);
+        assert!(windows[0].sub.as_ref().unwrap().starts_with("$0.00 of the plan left. Chats use credits"));
+        assert_eq!(windows[0].reset, Some(NOW + 3. * 86400.));
         // Its balance never read: the reason stands in for "Plan not read yet", until a report comes.
         let ms4 = [machine(
             "desk",
@@ -2702,7 +2731,7 @@ mod tests {
     }
 
     #[test]
-    fn default_usage_splits_only_on_conflicting_evidence() {
+    fn default_usage_requires_verified_identity() {
         let make = |name: &str, tier: &str, reset: f64| {
             machine(
                 name,
@@ -2716,22 +2745,68 @@ mod tests {
         let read = |ms: &[Machine]| {
             usage_groups(&Sources { machines: ms, listed: None, plan: &plan(), default_usage: None }, |_| false, NOW)
         };
-        assert_eq!(read(&ms)[0].row.machines.len(), 3);
+        assert_eq!(read(&ms).len(), 3);
         ms[0].accounts[0].usage.as_mut().unwrap().usage_id = Some("a".repeat(32));
         ms[2].accounts[0].usage.as_mut().unwrap().usage_id = Some("b".repeat(32));
-        assert_eq!(read(&ms).len(), 2);
+        assert_eq!(read(&ms).len(), 3);
         ms[2] = make("c", "max", NOW + 1.);
-        assert_eq!(read(&ms).len(), 2);
-        // Without ids: a few minutes apart, or a week that is already over, is the same login read at another time.
-        ms[0].accounts[0].usage.as_mut().unwrap().usage_id = None;
+        assert_eq!(read(&ms).len(), 3);
+        for m in &mut ms {
+            m.accounts[0].usage.as_mut().unwrap().usage_id = Some("a".repeat(32));
+        }
+        assert_eq!(read(&ms)[0].row.machines.len(), 3);
+        for m in &mut ms {
+            m.accounts[0].usage.as_mut().unwrap().usage_id = Some("z".repeat(32));
+        }
+        assert_eq!(read(&ms).len(), 3);
+        for m in &mut ms {
+            m.accounts[0].usage.as_mut().unwrap().usage_id = None;
+        }
         ms[2] = make("c", "pro", NOW + 600.);
-        assert_eq!(read(&ms).len(), 1);
+        assert_eq!(read(&ms).len(), 3);
         ms[2] = make("c", "pro", NOW - 7. * 86400.);
-        assert_eq!(read(&ms).len(), 1);
+        assert_eq!(read(&ms).len(), 3);
         ms[2] = make("c", "pro", NOW + 86400.);
         let groups = read(&ms);
-        assert_eq!(groups.len(), 2);
+        assert_eq!(groups.len(), 3);
         assert_ne!(usage_key(&groups[0].row), usage_key(&groups[1].row));
+    }
+
+    #[test]
+    fn a_newer_meter_can_still_predate_the_reset() {
+        for (updated, expected) in [(NOW - 15., None), (NOW - 5., Some(41.))] {
+            let ms = [machine(
+                "one",
+                json!([{
+                    "id":"work", "agent":"claude", "signed_in":true,
+                    "limits":{"seven_day":41,"updated":updated},
+                    "usage":{"at":NOW-20., "limits":[{"kind":"weekly_all","pct":22,"reset":NOW-10.}]}
+                }]),
+            )];
+            let src = Sources { machines: &ms, listed: None, plan: &plan(), default_usage: None };
+            let groups = usage_groups(&src, |_| false, NOW);
+            let work = groups.iter().find(|g| g.row.id == "work").unwrap();
+            let week = work.row.windows.iter().find(|w| w.kind == WinKind::Week).unwrap();
+            assert_eq!(week.pct, expected);
+        }
+    }
+
+    #[test]
+    fn named_logins_are_local_until_verified() {
+        let make = |name: &str, key: &str| {
+            machine(
+                name,
+                json!([{
+                    "id":"work", "agent":"claude", "signed_in":true, "usage":{"usage_id":key, "at":NOW}
+                }]),
+            )
+        };
+        let ms = [make("a", &"a".repeat(32)), make("b", &"b".repeat(32))];
+        let groups =
+            usage_groups(&Sources { machines: &ms, listed: None, plan: &plan(), default_usage: None }, |_| false, NOW);
+        let keys: Vec<_> = groups.iter().filter(|g| g.row.id == "work").map(|g| usage_key(&g.row)).collect();
+        assert_eq!(keys.len(), 2);
+        assert_ne!(keys[0], keys[1]);
     }
 
     #[test]
@@ -2772,6 +2847,55 @@ mod tests {
         assert_eq!(chip.who.name, "Antigravity");
         assert_eq!(chip.who.machines.len(), 2);
         assert_eq!(chip.who.windows[0].value(), "77%");
+
+        let mut tied = [
+            make("a", "codex-default", "Default", NOW, 77., Some(hash)),
+            make("b", "work", "My Work", NOW, 77., Some(hash)),
+        ];
+        tied[0].accounts[0].usage.as_mut().unwrap().error = Some("Refresh failed".into());
+        for _ in 0..2 {
+            let groups = usage_groups(
+                &Sources { machines: &tied, listed: None, plan: &plan(), default_usage: None },
+                |_| false,
+                NOW,
+            );
+            let group = groups.iter().find(|g| g.row.agent == Agent::Codex).unwrap();
+            assert_eq!(group.members.len(), 2);
+            assert!(group.row.refresh_error.is_none());
+            tied.reverse();
+        }
+    }
+
+    #[test]
+    fn shared_google_uses_seven_minute_reading_and_labels_older_limit() {
+        let mut ms = [machine("a", json!([])), machine("b", json!([])), machine("c", json!([]))];
+        for (m, age) in ms.iter_mut().zip([34., 7., 0.]) {
+            m.antigravity = Some(
+                serde_json::from_value(json!({
+                    "state": if age == 0. { "signed_out" } else { "ok" }, "signed_in": age > 0.,
+                    "usage":{"at":NOW-age*60., "usage_id":"a".repeat(32), "limits":[
+                        {"kind":"weekly_scoped","pct": if age == 34. { None } else { Some(1.) }, "added_at":NOW-420.},
+                        {"kind":"session_scoped","pct":40,"previous_at":NOW-2040.,"reset":NOW+60.}
+                    ]}
+                }))
+                .unwrap(),
+            );
+        }
+        let groups = usage_groups(
+            &Sources { machines: &ms, listed: None, plan: &plan(), default_usage: None },
+            |a| a == Agent::Antigravity,
+            NOW,
+        );
+        let mut google = groups.iter().map(|g| &g.row).filter(|a| a.agent == Agent::Antigravity);
+        let card = google.next().unwrap();
+        assert_eq!(card.machines.len(), 2);
+        assert_eq!(card.usage_at, Some(NOW - 420.));
+        assert!(card.windows[0].sub.as_ref().unwrap().contains("Last reading: 34m ago"));
+        assert!(card.windows[1].sub.as_ref().unwrap().contains("Google reported lower usage"));
+        assert!(google.next().unwrap().state_line().unwrap().contains("Not signed in"));
+        let expired = agy_windows(ms[1].antigravity.as_ref().unwrap().usage.as_ref(), NOW + 61.);
+        assert_eq!(expired[0].pct, None);
+        assert_eq!(expired[0].sub.as_deref(), Some("Not available right now"));
     }
 
     #[test]
@@ -2833,7 +2957,7 @@ mod tests {
         assert_eq!(rows[0].name, "STUDIO");
         assert_eq!(rows[0].windows.len(), 1);
         assert_eq!(rows[0].windows[0].pct, Some(42.0));
-        assert_eq!(rows[0].usage_age(NOW).as_deref(), Some("As of 2h ago"));
+        assert_eq!(rows[0].usage_age(NOW).as_deref(), Some("Last checked 2h ago"));
         assert_eq!(rows[0].refresh_error.as_deref(), Some("Antigravity took too long to answer"));
         assert_eq!(rows[1].name, "LAPTOP");
         assert_eq!(rows[1].state, State::SignedOut);

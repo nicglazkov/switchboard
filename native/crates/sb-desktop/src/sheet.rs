@@ -1861,18 +1861,19 @@ impl NewSheet {
             .child(
                 ui::seg_btn(t, "nw-tools-auto", !pick, false)
                     .child(ui::icon("auto", 12., if pick { t.dim } else { t.accent }))
+                    .aria_label("Auto")
                     .child("Auto")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.tools_pick = false;
                         cx.notify();
                     })),
             )
-            .child(ui::seg_btn(t, "nw-tools-pick", pick, false).child("Pick").on_click(cx.listener(
-                |this, _: &ClickEvent, _, cx| {
+            .child(ui::seg_btn(t, "nw-tools-pick", pick, false).aria_label("Pick").child("Pick").on_click(
+                cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.tools_pick = true;
                     cx.notify();
-                },
-            )));
+                }),
+            ));
         let mut row = div().flex_1().min_w_0().flex().flex_wrap().items_center().gap(px(10.)).child(seg);
         if !pick {
             let (skills, all_skills, mcps) = lib.auto_counts();
@@ -2010,6 +2011,7 @@ impl NewSheet {
                     ui::primary_btn(t, "nw-ps-save", 28.)
                         .px(px(10.))
                         .text_size(ui::font(12.5))
+                        .aria_label("Save")
                         .child("Save")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_preset(cx))),
                 )
@@ -2636,15 +2638,18 @@ impl NewSheet {
                 div().flex().flex_col().items_start().gap(px(4.)).child(ui::wrap(e.clone()).text_color(t.bad)).when(
                     e.contains("Offline:"),
                     |d| {
-                        d.child(ui::line_btn(t, "wait-auto", 28.).child("Choose a computer to wait for").on_click(
-                            cx.listener(|s, _: &ClickEvent, _, cx| {
-                                if !s.sending {
-                                    s.timing = "on";
-                                    s.error = None;
-                                    cx.notify();
-                                }
-                            }),
-                        ))
+                        d.child(
+                            ui::line_btn(t, "wait-auto", 28.)
+                                .aria_label("Choose a computer to wait for")
+                                .child("Choose a computer to wait for")
+                                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                                    if !s.sending {
+                                        s.timing = "on";
+                                        s.error = None;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
                     },
                 )
             }
@@ -3138,6 +3143,19 @@ impl NewSheet {
     }
 }
 
+fn options_fade(offset: f32, max: f32, height: f32) -> f32 {
+    let remaining = max + offset;
+    if remaining > 1. { remaining.min(height) } else { 0. }
+}
+
+#[test]
+fn new_chat_scroll_cue_clears_at_the_last_option() {
+    assert_eq!(options_fade(0., 180., 32.), 32.);
+    assert_eq!(options_fade(-172., 180., 48.), 8.);
+    assert_eq!(options_fade(-180., 180., 32.), 0.);
+    assert_eq!(options_fade(0., 0., 32.), 0.);
+}
+
 fn folder_column(width: f32, scale: f32) -> f32 {
     // Reserve space for the five provider buttons before growing the folder list.
     (width * 0.96 - 560.).clamp(220. + 120. * (scale - 1.), 300.)
@@ -3578,6 +3596,31 @@ impl Render for NewSheet {
             }));
 
         let trust = self.trust_overlay(&t, cx);
+        // Read the scroll position at paint time, after the message and options have been laid out.
+        let body = self.body_scroll.clone();
+        let panel = t.panel2;
+        let edge = canvas(
+            |_, _, _| {},
+            move |mut bounds, _, window, _| {
+                let height =
+                    options_fade(body.offset().y.into(), body.max_offset().y.into(), bounds.size.height.into());
+                if height > 0. {
+                    bounds.origin.y += bounds.size.height - px(height);
+                    bounds.size.height = px(height);
+                    let fade = gpui::linear_gradient(
+                        180.,
+                        gpui::linear_color_stop(panel.opacity(0.), 0.),
+                        gpui::linear_color_stop(panel, 0.75),
+                    );
+                    window.paint_quad(gpui::fill(bounds, fade));
+                }
+            },
+        )
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .h(ui::font(32.));
         div()
             .key_context("NewSheet")
             .relative()
@@ -3709,7 +3752,8 @@ impl Render for NewSheet {
                                 self.codex_options(&t, window, cx)
                             }),
                     )
-                    .child(div().absolute().inset_0().child(gpui_base::Scrollbar::vertical(&self.body_scroll))),
+                    .child(edge)
+                    .child(ui::scrollbar(&self.body_scroll)),
             )
             .when(!self.quick, |d| d.child(
                 div().flex_none().flex().flex_wrap().items_center().gap(px(6.)).px(px(18.)).py(px(6.))
@@ -3811,6 +3855,7 @@ impl Render for NewSheet {
                         ui::line_btn(&t, "nw-cancel", 32.)
                             .px(px(12.))
                             .text_size(ui::font(13.))
+                            .aria_label("Cancel")
                             .child("Cancel")
                             // Cancel keeps the draft for next time, as the X, Esc and a click outside do: "not
                             // now" should never cost a long first message.

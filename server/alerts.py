@@ -21,7 +21,7 @@ is closed and every device agrees on what is new. One alert for each question:
 its chat moves on, or when it is dismissed on any device, and the phones are then told to take it off their screens.
 
 Kept in alerts.json: {"asked": {chat: {...}}, "open": {chat: {...}}}. A chat is "machine/sid"."""
-import hashlib, threading, time, traceback
+import hashlib, secrets, threading, time, traceback
 from collections import deque
 
 import durable
@@ -264,7 +264,11 @@ class Alerts:
             if (self.open.get(k) or {}).get('kind') == ASK:
                 self.open[k]['text'] = words
             if w.get('at') and k not in self.open and prefs['notify'][ASK]:
-                self.open[k] = self._alert(m, s, ASK, words, w['at'])  # its row flickered; no phone hears of it twice
+                alert = self._alert(m, s, ASK, words, w['at'])
+                # The desktop remembers which alert IDs it already displayed.
+                if w.get('alert_id'):
+                    alert['id'] = w['alert_id']
+                self.open[k] = alert
             return None
         w.update(active=active, words=words, last=last, id=q['id'] or w.get('id'), line=q['line'] or w.get('line'))
         if now - w['since'] < ASK_WAIT:
@@ -278,6 +282,7 @@ class Alerts:
         if prefs['notify'][ASK]:
             w['at'] = now  # until it is dismissed
             self._tell(k, m, s, ASK, words, now)
+            w['alert_id'] = self.open[k]['id']
         return None
 
     # ---- telling the devices
@@ -285,8 +290,7 @@ class Alerts:
         sid, up = s['sid'], ' '.join(str((s.get('parent') or {}).get('title') or '').split())[:60]
         if up:  # a sub-chat: which chat it belongs to
             text = f'{text} Started by {up}.'
-        group = _group(m['name'], sid)
-        return {'id': f'{kind}-{group}-{int(now)}', 'kind': kind, 'machine': m['name'], 'where': m.get('label') or m['name'], 'sid': sid,
+        return {'id': 'chat3-' + secrets.token_hex(16), 'kind': kind, 'machine': m['name'], 'where': m.get('label') or m['name'], 'sid': sid,
                 'title': ' '.join(str(s.get('title') or 'A chat').split())[:80], 'text': text, 'at': now, 'url': f'/s/{m["name"]}/{sid}'}
 
     def _tell(self, k, m, s, kind, text, now):
@@ -297,13 +301,15 @@ class Alerts:
                 act.record_alert(a)
             except Exception:
                 pass
-        self._out.append(lambda: self.app._push(a['title'], f'{a["where"]}: {a["text"]}', a['url'], kind, _group(a["machine"], a["sid"])))
+        self._out.append(lambda: self.app._push(a['title'], f'{a["where"]}: {a["text"]}', a['url'], kind, a["id"]))
 
     def _close(self, k, now):
         a = self.open.pop(k, None)
         if a:
             group = _group(a.get('machine'), a.get('sid'))
-            if not str(a.get('id')).startswith(f'{a.get("kind")}-{group}-'):
+            if str(a.get('id')).startswith('chat3-'):
+                group = a['id']
+            elif not str(a.get('id')).startswith(f'{a.get("kind")}-{group}-'):
                 group = f'chat-{a.get("sid")}'  # already delivered before the upgrade
             self._out.append(lambda: self.app.clear_pusher and self.app.clear_pusher(group, int(now)))
 

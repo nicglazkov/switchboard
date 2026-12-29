@@ -199,11 +199,33 @@ class AutoServer(unittest.TestCase):
         self.assertFalse(auto._agent_ok(m, 'claude'))
         self.assertTrue(auto._agent_ok(m, 'claude', 'work'))
 
+    def test_partial_reports_are_not_negative_reports(self):
+        auto = self.make().feat.auto
+        m = {'features': ['codex'], 'agent_setup': {'codex': {'here': True}}}
+        self.assertTrue(auto._agent_ok(m, 'codex'))
+        m['agent_setup']['codex']['signed_in'] = False
+        self.assertFalse(auto._agent_ok(m, 'codex'))
+        with mock.patch.object(auto, 'detected', return_value=None):
+            self.assertEqual(auto.route('run xcodebuild', only=['desk'], rules_only=True)['machine'], 'desk')
+        self.assertTrue(features.need_unknown({'tools': {'cuda': 'unknown'}}, 'cuda'))
+        self.assertFalse(features.has_need({'tools': {'cuda': 'unknown'}}, 'cuda'))
+        self.assertFalse(features.need_unknown(features.apply_setting({}, {'off': ['cuda']}), 'cuda'))
+        partial = ('a', 'A', {'tools': {}})
+        absent = ('b', 'B', {'tools': {'xcode': None}})
+        known = ('c', 'C', DESK)
+        self.assertEqual(features.route_tools([partial, absent, known], 'xcodebuild')[0], [partial, known])
+
     def test_chrome_does_not_bypass_auto_exclusions(self):
         app = self.make(on=('tower',))
         pick = app.feat.auto.route('notes', rules_only=True, chrome=True, chrome_machine='desk')
         self.assertEqual(pick['machine'], 'tower')
         self.assertTrue(any(r['machine'] == 'desk' and 'off' in r['why'] for r in pick['alternatives']))
+
+    def test_chrome_choice_still_explains_other_computers(self):
+        auto = self.make().feat.auto
+        pick = auto.route('notes', rules_only=True, chrome=True, chrome_machine='desk')
+        self.assertEqual((pick['machine'], pick['by']), ('desk', 'chrome'))
+        self.assertIn('tower', [r['machine'] for r in pick['alternatives']])
 
     def test_auto_compares_only_statuses_for_the_requested_copy(self):
         app = self.make()
@@ -378,6 +400,9 @@ class AutoServer(unittest.TestCase):
         with mock.patch.object(auto, 'caps', return_value={'os': 'mac'}):
             self.assertEqual(auto.unavailable(snap, 'claude', None, {'desk'}).extra['offline'], ['desk'])
             self.assertNotIn('offline', auto.unavailable(snap, 'claude', 'missing', None).extra)
+            self.assertNotIn('offline', auto.unavailable(snap, 'claude', None, None, 'run nvcc').extra)
+            snap['machines'][0]['online'] = None
+            self.assertNotIn('offline', auto.unavailable(snap, 'claude', None, {'desk'}).extra)
 
     def test_offline_machines_are_not_picked(self):
         app = self.make()

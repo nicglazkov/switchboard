@@ -4,7 +4,9 @@
 
 Desktop and iPhone start with **Projects** by default. On desktop, choose **Computers** to group chats by computer. On iPhone, choose **All chats** to leave the project list. On desktop, leave the harbor first. The grouping switch appears when there is more than one computer. Chats with the same project ID appear together even if the folders have different names. **Only on** means the server knows of just one copy. Chats without a match stay visible.
 
-In **Settings > Projects**, review the folders on each computer. Review which folders will change groups before joining, splitting or undoing a join. A Git worktree stays with its main folder. Grouping changes the list. Switchboard doesn’t compare, save or move the files.
+On Android, open **Computers > Projects** while connected to your home computer. Enter a folder and choose the computer it’s on. You can join projects, undo the last join or split off a folder. **Remove folder from list** leaves the folder on disk.
+
+On desktop and iPhone, open **Settings > Projects**. Check which folders will change groups before joining, splitting or undoing a join. A Git worktree stays with its main folder. Grouping changes the list. Switchboard doesn’t compare, save or move the files.
 
 - On desktop, choose **Join another project** on the project you want to keep. Find the other project and choose **Join into** followed by the name you picked. **Undo last join** appears on the project you kept when you can reverse the join.
 - For two folders, choose **Make a separate project** under the folder you want to split off. For more, choose **Select to split** under each folder you want in the new project, then **Split off**. Leave at least one folder behind.

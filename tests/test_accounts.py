@@ -351,6 +351,39 @@ class SecretsTest(AccountsBase):
 
 
 class AgentsAndTranscriptsTest(AccountsBase):
+    def test_removed_account_does_not_list_default_chats_as_its_own(self):
+        with self.assertRaises(self.sb.RpcError):
+            self.sb.account_env('removed', {}, management=True)
+
+    def test_missing_logs_only_read_the_launch_accounts_transcript(self):
+        self.add_work()
+        for root in (self.cdir, self.work_home()):
+            folder = root / 'projects' / 'one'
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / (SID_W + '.jsonl')).touch()
+        expected = self.work_home() / 'projects' / 'one' / (SID_W + '.jsonl')
+        with self.sb.as_account('work'), mock.patch.object(self.sb, 'run_claude_cmd', side_effect=OSError()), \
+                mock.patch.object(self.sb, 'transcript_stats', return_value={}) as read:
+            self.sb.find_url('abcd1234', wait=0, sid=SID_W)
+            read.assert_called_once_with(expected)
+
+    def test_single_account_read_does_not_inherit_a_removed_account(self):
+        with self.sb.as_account('removed'), mock.patch.object(
+                self.sb, '_account_agents', side_effect=lambda aid: [self.sb.current_account()]):
+            self.assertEqual(self.sb.claude_agents(), ['default'])
+            self.assertEqual(self.sb.current_account(), 'removed')
+
+    def test_independent_account_reads_overlap_in_registry_order(self):
+        import threading
+        self.add_work()
+        both = threading.Barrier(2, timeout=5)
+        def read(aid):
+            both.wait()
+            return [dict(account=self.sb.current_account(), id=aid)]
+        with mock.patch.object(self.sb, '_account_agents', read):
+            rows = self.sb.claude_agents()
+        self.assertEqual([r['account'] for r in rows], ['default', 'work'])
+
     def test_every_account_is_asked_and_rows_say_whose(self):
         self.add_work()
         self.agents = {'default': [{'id': 'aaaa1111', 'kind': 'background', 'status': 'idle', 'sessionId': SID_A}],
@@ -384,6 +417,26 @@ class AgentsAndTranscriptsTest(AccountsBase):
         tp, _ = self.sb.find_session(SID_W)
         self.assertEqual(Path(tp), Path(p))
         self.assertEqual(self.sb.spend_accounts(), {SID_W: 'work'})
+
+    def test_moved_account_keeps_its_transcript_and_subagents_on_the_next_list(self):
+        self.add_work()
+        old = self.work_home()
+        project = old / 'projects' / 'one'
+        sub = project / SID_W / 'subagents'
+        sub.mkdir(parents=True)
+        rows = [dict(user('2026-10-01T00:00:01Z', 'hi'), cwd=str(self.home / 'work'), sessionId=SID_W)]
+        path = write_transcript(project, rows, name=f'{SID_W}.jsonl')
+        os.utime(path, (NOW - 60, NOW - 60))
+        moved = old.with_name(old.name + '-moved')
+        sb = self.sb
+        with mock.patch.object(sb, 'TASK_ROOTS_KEEP', 3600):
+            for home in (old, moved):
+                if home == moved:
+                    old.rename(moved)
+                    sb.accounts_update(lambda accounts: [dict(a, home=str(moved)) if a['id'] == 'work' else a for a in accounts])
+                listing = sb.list_sessions(NOW, [], procs={})
+                self.assertEqual({s['sid']: s['account'] for s in listing}.get(SID_W), 'work')
+                self.assertIn(home / sub.relative_to(old), list(sb._task_dirs(SID_W)))
 
     def test_stop_and_the_hard_limit_stay_in_their_account(self):
         self.add_work()
@@ -741,6 +794,30 @@ class Machines:
 
 
 class ServerAccountsTest(unittest.TestCase):
+    def test_refresh_reads_all_sign_ins_and_auto_tries_the_next_computer(self):
+        calls = []
+        def read(target, req, timeout):
+            calls.append((req['as'], req.get('account') or req.get('provider') or 'default', req['max_age']))
+            return dict(ok=True, account=dict(at=T0, usage_id='a'*32, limits=[]))
+        f = fleet.Fleet(MACH, read, clock=lambda: T0)
+        for name in ('desk', 'tower'):
+            f.state[name].update(online=True, features=['accounts', 'account_usage', 'agy_refresh'],
+                                 accounts=[dict(id='default', signed_in=True), dict(id='out', signed_in=False),
+                                           dict(id='codex-default', agent='codex', signed_in=True)],
+                                 antigravity=dict(state='ok', signed_in=True),
+                                 sessions=[dict(agent='antigravity', last_ts=T0 if name == 'tower' else T0-100)])
+        self.assertTrue(f.refresh_usage())
+        self.assertCountEqual(calls, [(n, a, 0) for n in ('desk', 'tower')
+                                      for a in ('codex-default', 'default', 'antigravity')])
+        self.assertEqual(f._account_ask_others('tower')['antigravity'], 600)
+        self.assertNotIn('antigravity', f._account_ask_others('desk') or {})
+        f.state['tower']['antigravity']['usage']['error'] = 'unavailable'
+        f.usage_open_until = 0
+        self.assertEqual(f._account_ask_others('desk')['antigravity'], 1800)
+        f.state['tower']['sessions'][0]['status'] = 'busy'
+        self.assertEqual(f._account_ask_others('desk')['antigravity'], 600)
+
+
     def setUp(self):
         self.m, self.clock = Machines(), [T0]
         self.cfg, self.state = Path(mkdtemp()), Path(mkdtemp())
@@ -809,6 +886,31 @@ class ServerAccountsTest(unittest.TestCase):
             self.app.post('/api/new', old)
         self.assertEqual(err.exception.code, 409)
 
+    def test_equal_labels_and_duplicate_ids_stay_in_their_own_scope(self):
+        for name in ('desk', 'tower'):
+            self.f.machines[name]['label'] = 'Studio'
+            self.f.state[name]['accounts'] = [dict(id='research', name='Lab', agent='claude')]
+        def choices(machine):
+            return [(r['machine'], r['account']) for r in
+                    self.app.destinations({'machine': [machine], 'q': ['Studio Lab']}, 'phone')['rows']]
+        self.assertEqual(choices('desk'), [('desk', 'research')])
+        self.assertEqual(choices('tower'), [('tower', 'research')])
+        self.f.state['tower']['accounts'] *= 2
+        self.assertEqual(choices('tower'), [])
+        self.assertEqual(choices('desk'), [('desk', 'research')])
+        self.f.unlinked.add('desk')
+        self.assertEqual(choices('desk'), [])
+
+    def test_page_pressure_is_per_client_and_recovers_next_minute(self):
+        for _ in range(120):
+            self.app.destinations({}, 'one')
+        with self.assertRaises(server.HttpError) as err:
+            self.app.destinations({}, 'one')
+        self.assertEqual(err.exception.code, 429)
+        self.assertTrue(self.app.destinations({}, 'two')['rows'])
+        self.clock[0] += 60
+        self.assertTrue(self.app.destinations({}, 'one')['rows'])
+
     def test_find_one_destination_by_agent_name_and_computer(self):
         path = '/api/accounts/destinations'
         for m in ('desk', 'tower'):
@@ -817,6 +919,30 @@ class ServerAccountsTest(unittest.TestCase):
         rows = self.app.get(path, query)['rows']
         self.assertEqual([(r['machine'], r['account']) for r in rows], [('desk', 'two')])
         self.assertFalse(self.app.get(path, dict(query, account=['one']))['rows'])
+
+    def test_codex_options_need_no_chat_snapshot(self):
+        self.f.snapshot = lambda: self.fail('Codex options read the chat list')
+        self.f.state['desk'].update(features=['codex'], os='linux')
+        plan = self.app._new_codex('desk', {'folder': 'demo'}, 'desktop', go=lambda name, plan, when: plan)
+        self.assertEqual(plan['req']['agent'], 'codex')
+
+    def test_shallow_codex_snapshot_keeps_reported_models_efforts_and_windows_gate(self):
+        self.f.snapshot = lambda: self.fail('Codex options read the chat list')
+        opts = {'model': 'custom/provider', 'effort': 'careful'}
+        row = dict(id='team', agent='codex', models=[dict(id=opts['model'], efforts=['careful'])])
+        self.f.state['desk'].update(features=['codex'], accounts=[row])
+        self.f.state['tower'].update(features=['codex'], accounts=[row])
+
+        def plan(name):
+            return self.app._new_codex(name, dict(account='team', codex=opts), 'desktop',
+                                        go=lambda name, plan, when: plan)
+
+        self.assertEqual(plan('desk')['req']['codex'], opts)
+        with self.assertRaises(server.HttpError) as old:
+            plan('tower')
+        self.assertEqual(old.exception.code, 409)
+        self.f.state['tower']['features'].append('codex_windows')
+        self.assertEqual(plan('tower')['req']['codex'], opts)
 
     def test_menu_without_chat_reads_and_stale_destinations(self):
         path = '/api/accounts/destinations'

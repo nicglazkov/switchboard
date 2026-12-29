@@ -311,6 +311,13 @@ fn add_job(jobs: &mut Vec<Job>, job: Job) -> bool {
     true
 }
 
+fn first_job_poll(kind: JobKind) -> Duration {
+    match kind {
+        JobKind::Switch | JobKind::Continue | JobKind::Relaunch => Duration::from_millis(350),
+        _ => Duration::from_millis(1200),
+    }
+}
+
 /// A relaunch left the queue (it waited for the chat's reply to end): only now is the old chat going away, so only
 /// now does its terminal let go of it.
 fn relaunch_started(kind: JobKind, was: JobState, now: JobState) -> bool {
@@ -1025,6 +1032,10 @@ impl ReviewWait {
         self.pending == 0 && self.lost
     }
 
+    fn full_refresh(snapshot: &Snapshot) -> bool {
+        snapshot.away.is_none()
+    }
+
     pub(crate) fn refreshed(&mut self, started_after_loss: bool, succeeded: bool) -> bool {
         if started_after_loss && succeeded && self.needs_refresh() {
             self.lost = false;
@@ -1161,7 +1172,7 @@ pub struct AppState {
     pub usage_asking: bool,
     /// When the panel's numbers were last read, and when the panel was last drawn (so they stay current while it
     /// is open, without the panel having to say when it closes).
-    usage_loaded: f64,
+    pub usage_loaded: f64,
     pub usage_shown: std::cell::Cell<f64>,
     /// v2: threads by chat key, for History and "This continues...".
     pub threads: HashMap<String, ThreadView>,
@@ -1171,7 +1182,7 @@ pub struct AppState {
     asks_from: bool,
     /// The waiting spell each chat was last notified for (when it last did something): a chat that flickers out of
     /// "needs you" and back, or is held again with nothing new, is not notified twice.
-    notified: HashMap<String, i64>,
+    notified: HashMap<String, (i64, Option<String>)>,
     inflight: bool,
     listening: Option<gpui::Task<()>>,
     last_delta: Option<std::time::Instant>,
@@ -1677,7 +1688,9 @@ impl AppState {
                 }
                 let pending = s.pending_delta.take();
                 let stale = overtaken(edits, s.edits);
-                if s.review_wait.get_mut(&home).is_some_and(|wait| wait.refreshed(after_loss, !stale && res.is_ok())) {
+                if s.review_wait.get_mut(&home).is_some_and(|wait| {
+                    wait.refreshed(after_loss, !stale && res.as_ref().is_ok_and(ReviewWait::full_refresh))
+                }) {
                     // Even an unchanged board must unlock the review controls.
                     cx.notify();
                 }
@@ -2027,18 +2040,17 @@ impl AppState {
             t.until = t.until.max(now + 1.5);
         }
         // What leaves the corner by itself goes to the Notices tray, where it can be looked at again.
-        let (gone, keep): (Vec<Toast>, Vec<Toast>) =
-            std::mem::take(&mut self.toasts).into_iter().partition(|t| t.until <= now);
-        self.toasts = keep;
+        let gone: Vec<_> = self.toasts.extract_if(.., |t| t.until <= now).collect();
         // A finished job stays on screen for 9 s, one called off for 5, an error until it is clicked away (or a minute).
-        let (done, keep): (Vec<Job>, Vec<Job>) =
-            std::mem::take(&mut self.jobs).into_iter().partition(|j| match (j.state, j.ended) {
+        let done: Vec<_> = self
+            .jobs
+            .extract_if(.., |j| match (j.state, j.ended) {
                 (JobState::Done, Some(e)) => now - e >= 9.0,
                 (JobState::Error, Some(e)) if j.cancelled => now - e >= 5.0,
                 (JobState::Error, Some(e)) => now - e >= 60.0,
                 _ => false,
-            });
-        self.jobs = keep;
+            })
+            .collect();
         if !gone.is_empty() || !done.is_empty() {
             for t in gone {
                 self.park_toast(t);
@@ -2076,7 +2088,12 @@ impl AppState {
     pub fn counts_seconds(&self, now: f64) -> bool {
         !self.jobs.is_empty()
             || (self.synced > 0.0 && (15.0..90.0).contains(&(now - self.synced)))
-            || self.snap.sessions().iter().any(|s| !self.is_hidden(&s.key) && s.lamp(now) == Lamp::Warm)
+            || self
+                .snap
+                .machines
+                .iter()
+                .flat_map(|m| &m.sessions)
+                .any(|s| !self.is_hidden(&s.key) && s.lamp(now) == Lamp::Warm)
     }
 
     pub fn is_hidden(&self, key: &str) -> bool {
@@ -2345,9 +2362,39 @@ impl AppState {
     pub fn tray_count(&self) -> (usize, usize) {
         let parked = self.setup_parked().len();
         let optional = usize::from(self.optional_waits());
-        let local = self.settings.notices.len() + parked + optional;
+        let local =
+            self.settings.notices.len() + parked + optional + self.snap.alerts.as_deref().unwrap_or_default().len();
         let local_new = self.settings.notices.iter().filter(|n| n.new).count();
         (local + self.snap.activity.items.len(), local_new + self.snap.activity.unread)
+    }
+
+    fn current_alert(&self, home: &str, alert: &sb_core::api::ApiAlert) -> bool {
+        let rows = self.snap.alerts.as_deref().unwrap_or_default();
+        !alert.id.is_empty()
+            && self.chat_home() == home
+            && rows.contains(alert)
+            && rows.iter().filter(|row| row.id == alert.id).count() == 1
+    }
+
+    pub fn dismiss_alert(&mut self, home: String, alert: sb_core::api::ApiAlert, cx: &mut Context<Self>) {
+        let Some(base) = self.core.server().filter(|_| self.current_alert(&home, &alert)) else {
+            self.toast("Check the latest alerts and try again.", None, true, cx);
+            self.refresh(cx);
+            return;
+        };
+        self.call(
+            cx,
+            move |core| core.dismiss_alert_at(&base, &alert.id),
+            move |s, result, cx| {
+                if s.chat_home() != home {
+                    return;
+                }
+                if result.is_err() {
+                    s.toast("Couldn’t confirm dismissal.", Some("Check the list again.".into()), true, cx);
+                }
+                s.refresh(cx);
+            },
+        );
     }
 
     /// Updates synced read/unread state on the server (#171). Quiet: never fires notifications.
@@ -2693,7 +2740,9 @@ impl AppState {
                     self.needs = Some(held);
                 }
             } else {
-                self.needs.get_or_insert_default().extend(self.alerts.heard());
+                let heard = self.alerts.heard();
+                self.notified.retain(|key, _| !heard.contains(key));
+                self.needs.get_or_insert_default().extend(heard);
             }
         }
         self.asks_from = from;
@@ -2755,14 +2804,17 @@ impl AppState {
             .flat_map(|m| &m.sessions)
             // Parked chats (waiting more than a day) neither count nor notify.
             // Sub-chats do not notify unless "Notify me about sub-chats too" is on.
-            .filter(|s| !s.stale && !self.is_hidden(&s.key) && s.needs_you(now) && (sub_notify || s.parent.is_none()))
+            .filter(|s| !self.is_hidden(&s.key) && s.needs_you(now) && (sub_notify || s.parent.is_none()))
             .filter(|s| !self.asks_from || s.lamp(now) == sb_core::Lamp::Held)
             .map(|s| s.key.clone())
             .collect();
         // Keep a spell through a brief change of status, but forget it when the chat disappears.
         let by_key =
             if current.is_empty() && self.notified.is_empty() { HashMap::new() } else { Self::alert_rows(&self.snap) };
-        let spell = |s: &sb_core::Session| s.active.round() as i64;
+        let spell = |s: &sb_core::Session| {
+            let ask = s.ask.as_ref().filter(|a| !a.at.is_empty()).map(|a| a.at.clone());
+            (s.active.round() as i64, ask)
+        };
         let Some(before) = self.needs.replace(current.clone()) else {
             // The first load is not news: what waits now counts as told.
             self.notified =
@@ -2774,10 +2826,18 @@ impl AppState {
         }
         self.notified.retain(|k, _| by_key.contains_key(k.as_str()));
         let mut new = Vec::new();
-        for key in current.difference(&before) {
+        for key in &current {
             let Some(s) = by_key.get(key.as_str()).copied() else { continue };
-            if self.notified.insert(key.clone(), spell(s)) != Some(spell(s)) {
-                new.push(key.clone()); // not the spell it was already told about
+            let next = spell(s);
+            let changed = match (self.notified.get(key), &next.1) {
+                (Some((_, Some(old))), Some(at)) => old != at,
+                (previous, _) => !before.contains(key) && previous.is_none_or(|old| old.0 != next.0),
+            };
+            if changed {
+                new.push(key.clone());
+            }
+            if changed || next.1.is_some() || !self.notified.contains_key(key) {
+                self.notified.insert(key.clone(), next);
             }
         }
         if new.is_empty() || !self.notify_on() || Self::watching(cx) {
@@ -4340,6 +4400,8 @@ impl AppState {
             |core| core.usage_refresh(),
             |st, res, cx| {
                 st.usage_asking = false;
+                st.refresh_accounts(cx);
+                st.refresh(cx);
                 match res {
                     Ok(u) => {
                         st.usage = Some(u);
@@ -5754,7 +5816,7 @@ impl AppState {
         if !add_job(&mut self.jobs, Job::new(id, kind, key, label, src, from, name, Self::now())) {
             return; // the server took the same action twice (a double click) and gave back the job it has
         }
-        self.poll_job(id.to_string(), Duration::from_millis(1200), cx);
+        self.poll_job(id.to_string(), first_job_poll(kind), cx);
         self.refresh_in(Duration::from_millis(1200), cx);
         cx.notify();
     }
@@ -5768,6 +5830,9 @@ impl AppState {
                 let (c, i) = (core.clone(), id.clone());
                 let res = cx.background_executor().spawn(async move { c.poll_job(&i) }).await;
                 match this.update(cx, |s, cx| s.take_job(&id, res, cx)) {
+                    Ok(Some(d)) if delay == Duration::from_millis(350) && d == Duration::from_millis(1500) => {
+                        delay = Duration::from_millis(850);
+                    }
                     Ok(Some(d)) => delay = d,
                     _ => break,
                 }
@@ -6011,7 +6076,7 @@ mod tests {
             a.call_prefs(cx, |_| Ok(()), |_, _, _| panic!("reply from the previous visit"));
             a.asks_from = true;
             a.needs = Some(Default::default());
-            a.notified.insert("work:one".into(), 1);
+            a.notified.insert("work:one".into(), (1, None));
             a.switch_scope("another".into());
             assert!(!a.asks_from && a.needs.is_none() && a.notified.is_empty());
             assert!(a.prefs.is_none());
@@ -6353,6 +6418,15 @@ mod tests {
     }
 
     #[test]
+    fn switches_check_the_ticket_early() {
+        use super::{JobKind, first_job_poll};
+        for kind in [JobKind::Switch, JobKind::Continue, JobKind::Relaunch] {
+            assert_eq!(first_job_poll(kind).as_millis(), 350);
+        }
+        assert_eq!(first_job_poll(JobKind::Handoff).as_millis(), 1200);
+    }
+
+    #[test]
     fn the_same_job_twice_is_followed_once() {
         use super::{JobKind, JobState};
         let mut jobs = Vec::new();
@@ -6579,6 +6653,88 @@ mod list_tests {
         sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), AppState::now())
     }
 
+    #[test]
+    fn a_stand_in_cannot_confirm_a_lost_permission_answer() {
+        let mut board = waiting(serde_json::Value::Null);
+        assert!(ReviewWait::full_refresh(&board));
+        board.away = Some(Default::default());
+        assert!(!ReviewWait::full_refresh(&board));
+    }
+
+    #[gpui::test]
+    fn dismissal_requires_the_same_home_and_one_unchanged_alert(cx: &mut TestAppContext) {
+        let app = cx.update(init_for_test);
+        app.update(cx, |s, _| {
+            let old = sb_core::api::ApiAlert { id: "first".into(), ..Default::default() };
+            s.snap.alerts = Some(vec![old.clone()]);
+            assert!(s.current_alert(&s.chat_home(), &old));
+            assert!(!s.current_alert("another home", &old));
+            s.snap.alerts = Some(vec![old.clone(), old.clone()]);
+            assert!(!s.current_alert(&s.chat_home(), &old));
+            s.snap.alerts = Some(vec![sb_core::api::ApiAlert { id: "second".into(), ..old.clone() }]);
+            assert!(!s.current_alert(&s.chat_home(), &old));
+        });
+    }
+
+    #[gpui::test]
+    fn countdown_finds_the_last_visible_warm_chat_and_stops_at_expiry(cx: &mut TestAppContext) {
+        let app = cx.update(init_for_test);
+        app.update(cx, |s, _| {
+            s.snap = waiting(serde_json::Value::Null);
+            s.synced = 0.;
+            let rows = &mut s.snap.machines[0].sessions;
+            let mut warm = rows[0].clone();
+            warm.key = "studio:last".into();
+            warm.activity = sb_core::model::Activity::Quiet;
+            warm.cache = sb_core::model::Cache::Warm;
+            warm.cache_until = 101.;
+            rows.resize(99, rows[0].clone());
+            rows.push(warm);
+            assert!(s.counts_seconds(100.));
+            assert!(!s.counts_seconds(101.));
+            s.hidden.insert("studio:last".into(), 100.);
+            assert!(!s.counts_seconds(100.));
+        });
+    }
+
+    #[gpui::test]
+    fn expiry_keeps_the_hovered_toast_and_parks_the_others_once(cx: &mut TestAppContext) {
+        let app = cx.update(init_for_test);
+        app.update(cx, |s, cx| {
+            s.snap = waiting(serde_json::Value::Null);
+            s.live = false;
+            s.settings_path = None;
+            s.settings.notices.clear();
+            s.toasts.clear();
+            for title in ["first", "hovered", "last"] {
+                s.toast(title, None, false, cx);
+                s.toasts.last_mut().unwrap().until = 0.;
+            }
+            s.toast_hover = Some(s.toasts[1].id);
+            s.tick(cx);
+            s.tick(cx);
+            assert_eq!(s.toasts.len(), 1);
+            assert_eq!(s.toasts[0].title, "hovered");
+            let titles: Vec<_> = s.settings.notices.iter().map(|n| n.title.as_str()).collect();
+            assert_eq!(titles, ["last", "first"]);
+        });
+    }
+
+    #[gpui::test]
+    fn consecutive_questions_have_distinct_spells(cx: &mut TestAppContext) {
+        let app = cx.update(init_for_test);
+        app.update(cx, |s, cx| {
+            s.snap = waiting(serde_json::Value::Null);
+            for stamp in ["one", "two", "two"] {
+                let mut ask = sb_core::ask::Ask::open(None);
+                ask.at = stamp.into();
+                s.snap.machines[0].sessions[0].ask = Some(ask);
+                s.notify_needs(cx);
+                assert_eq!(s.notified["studio:a"].1.as_deref(), Some(stamp));
+            }
+        });
+    }
+
     #[gpui::test]
     fn waiting_spells_follow_a_large_board_through_reordering_and_removal(cx: &mut TestAppContext) {
         let app = cx.update(init_for_test);
@@ -6770,6 +6926,12 @@ mod list_tests {
             s.notify_needs(cx);
             assert_eq!(s.needs.as_ref().map_or(0, |n| n.len()), 1, "notifies when turned on");
             assert_eq!(crate::status_item::waiting(s, AppState::now()).collect::<Vec<_>>(), ["studio:c1"]);
+            for chat in &mut s.snap.machines[0].sessions {
+                chat.stale = true;
+            }
+            assert_eq!(crate::status_item::waiting(s, AppState::now()).collect::<Vec<_>>(), ["studio:c1"]);
+            s.notify_needs(cx);
+            assert!(s.needs.as_ref().unwrap().contains("studio:c1"));
             s.live = false;
             assert_eq!(crate::status_item::waiting(s, AppState::now()).count(), 0);
         });

@@ -1313,13 +1313,12 @@ impl BoardView {
             None if s.agent.as_deref() == Some("codex") && s.account.is_some() => {
                 format!("{}:{}", sb_core::accounts::account_of(s), s.machine)
             }
-            None if sb_core::accounts::account_of(s) == sb_core::accounts::DEFAULT_ID => {
-                let group = groups.iter().find(|g| {
-                    g.row.id == sb_core::accounts::DEFAULT_ID && g.row.machines.iter().any(|m| m.machine == s.machine)
+            None => {
+                let member = groups.iter().flat_map(|g| &g.members).find(|a| {
+                    a.id == sb_core::accounts::account_of(s) && a.machines.iter().any(|m| m.machine == s.machine)
                 })?;
-                sb_core::accounts::usage_key(&group.row)
+                sb_core::accounts::usage_key(member)
             }
-            None => sb_core::accounts::account_of(s).to_string(),
         })
     }
 
@@ -1448,7 +1447,7 @@ impl BoardView {
             ChipBody::Alarm(words) => {
                 row = row.child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.bad).child(words.clone()))
             }
-            ChipBody::Checking => row = row.child(div().text_color(t.dim).child("Checking limits")),
+            ChipBody::Checking => row = row.child(div().text_color(t.dim).child("Waiting for usage")),
             ChipBody::Unlisted if who.agent.is_acp() => {}
             ChipBody::Unlisted => row = row.child(div().text_color(t.dim).child("Not in Accounts")),
         }

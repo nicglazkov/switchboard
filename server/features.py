@@ -338,11 +338,6 @@ class Reaper:
     def _trusted(self):
         return self.mono() - self._open_at < OPEN_TRUST or not self.has_hub()
 
-    def open_sure(self):
-        """Did the hub just say which terminals are open? What stops a chat by itself needs that: no answer may mean
-        the chat is open somewhere. A server installed without a hub has no terminals to ask about."""
-        return self._open_snapshot(fresh=True)[1]
-
     def _sure(self):
         """The last question got an answer that counts (_heard)."""
         # A forced recheck can finish on the same clock tick as the last good answer.
@@ -2012,8 +2007,16 @@ def gpu_short(gpu):
 
 def has_need(caps, key):
     t = (caps or {}).get('tools') or {}
-    return bool({'ios': t.get('xcode'), 'android': t.get('android_sdk'), 'cuda': t.get('cuda'),
-                 'windows': (caps or {}).get('os') == 'windows'}[key])
+    value = {'ios': t.get('xcode'), 'android': t.get('android_sdk'), 'cuda': t.get('cuda'),
+             'windows': (caps or {}).get('os') == 'windows'}[key]
+    return bool(value) and value not in ('none', 'unknown')
+
+
+def need_unknown(caps, key):
+    if key == 'windows':
+        return (caps or {}).get('os') in (None, '', 'unknown')
+    field = {'ios': 'xcode', 'android': 'android_sdk', 'cuda': 'cuda'}[key]
+    return ((caps or {}).get('tools') or {}).get(field, 'unknown') == 'unknown'
 
 
 def need_phrase(caps, key):
@@ -2096,9 +2099,9 @@ def route_tools(cands, prompt):
         ('windows', r'\b(?:requires? windows|windows.only build)\b'),
     ) if re.search(pattern, prompt, re.I)]
     needs = [k for k, rx in NEED_RE if rx.search(prompt)]
-    eligible = [c for c in cands if all(has_need(c[2], k) for k in hard)]
+    eligible = [c for c in cands if all(has_need(c[2], k) or need_unknown(c[2], k) for k in hard)]
     best = max((sum(has_need(c[2], k) for k in needs) for c in eligible), default=0)
-    return [c for c in eligible if sum(has_need(c[2], k) for k in needs) == best], hard
+    return [c for c in eligible if sum(has_need(c[2], k) or need_unknown(c[2], k) for k in needs) >= best], hard
 
 
 def changed_copy(rows):
@@ -2144,6 +2147,8 @@ def rules_pick(cands, prompt, folder='', busy=None, recent=None):
         why = 'Has ' + and_join([need_phrase(caps, k) for k in met] + ([f'{repo.rsplit("/", 1)[-1]} checked out'] if repo else [])) + '.'
     elif repo:
         why = f'Has {repo.rsplit("/", 1)[-1]} checked out.'
+    elif any(need_unknown(caps, k) for k in needs):
+        why = 'This computer hasn’t reported all its tools yet.'
     elif needs:
         why = f'No online computer has {and_join([NEED_NAME[k] for k in needs])}, so this is a fallback.'
     elif busy_decided:
@@ -2191,8 +2196,8 @@ def apply_setting(caps, st):
         return caps
     out = dict(caps, tools=dict(caps.get('tools') or {}))
     for k in st.get('off') or []:
-        if k in out['tools']:
-            out['tools'][k] = None if not isinstance(out['tools'][k], bool) else False
+        if k in out['tools'] or k in ('xcode', 'android_sdk', 'cuda'):
+            out['tools'][k] = False if isinstance(out['tools'].get(k), bool) else None
         out['tools'].update(CAP_TIED.get(k, {}))
     if 'cuda' in (st.get('off') or []):
         out['gpu'] = None
@@ -2393,8 +2398,10 @@ class Auto:
             rows = [a for a in (m.get('accounts') or []) if (a.get('agent') or 'claude') == 'claude']
             # Not knowing yet whether somebody is signed in doesn't rule a computer out. Knowing they aren't does.
             row = next((a for a in rows if a.get('id') == (account or ACCOUNT_DEFAULT)), None)
-            if row or account not in (None, '', ACCOUNT_DEFAULT):
-                return bool(row) and need_of(row) is None
+            if row:
+                return need_of(row) is None
+            if account not in (None, '', ACCOUNT_DEFAULT):
+                return 'accounts' not in m and setup.get('signed_in') is not False
             if rows:
                 return any(need_of(a) is None for a in rows)
             return setup.get('signed_in') is not False
@@ -2410,17 +2417,18 @@ class Auto:
             rows = [a for a in (m.get('accounts') or []) if (a.get('agent') or 'claude') == 'codex']
             if account:
                 row = next((a for a in rows if a.get('id') == account), None)
-                return bool(row) and need_of(row) is None
+                return need_of(row) is None if row else 'accounts' not in m and setup.get('signed_in') is not False
             if rows:
                 return any(need_of(a) is None for a in rows)
-            return bool(setup.get('here') and setup.get('version') and setup.get('signed_in') is True)
+            return setup.get('signed_in') is not False
         if agent in fleet_mod.ACP:
             if not self.app.prefs().get(agent):
                 return False
             if agent not in (m.get('features') or []):
                 return False
             info = m.get(agent)
-            return isinstance(info, dict) and info.get('state') == 'ok' and info.get('signed_in') is not False
+            return not isinstance(info, dict) or (info.get('state') not in ('missing', 'signed_out', 'old')
+                                                  and info.get('signed_in') is not False)
         return False
 
     def candidates(self, account=None, agent=None):
@@ -2428,9 +2436,11 @@ class Auto:
         named, only those that have it ready (Auto picks a machine, never an account)."""
         snap = self.app.fleet.snapshot()
         ag = (agent or 'claude').strip().lower()
-        out = [(m['name'], m.get('label') or m['name'], self.caps(m['name']))
-               for m in snap['machines'] if m.get('online') and self._agent_ok(m, ag, account)]
-        return [x for x in out if x[2]], snap
+        settings = self.settings()
+        out = [(m['name'], m.get('label') or m['name'], self.caps(m['name'], settings) or apply_setting({}, settings[m['name']]))
+               for m in snap['machines'] if m.get('online') and settings.get(m['name'], {}).get('on')
+               and self._agent_ok(m, ag, account)]
+        return out, snap
 
     def _cands(self, account, agent=None):
         ag = (agent or 'claude').strip().lower()
@@ -2438,16 +2448,20 @@ class Auto:
             return self.candidates()
         return self.candidates(account, agent=ag)
 
-    def unavailable(self, snap, agent, account, allowed):
+    def unavailable(self, snap, agent, account, allowed, prompt=""):
         enabled = self.enabled()
         eligible = [m for m in snap['machines'] if enabled.get(m['name'])
                     and (allowed is None or m['name'] in allowed)]
-        away = [m for m in eligible if not m.get('online') and self.caps(m['name'])
+        _, required = route_tools([], prompt)
+        away = [m for m in eligible if m.get('online') is False and self.caps(m['name'])
+                and all(has_need(self.caps(m['name']), k) for k in required)
                 and self._agent_ok(m, agent, account)]
         if away:
             labels = ', '.join(m.get('label') or m['name'] for m in away)
             return self.HttpError(400, f'Offline: {labels}. Wait for a connection and try again.',
                                   {'offline': [m['name'] for m in away]})
+        if any(m.get('online') is None for m in eligible):
+            return self.HttpError(400, 'Still checking which computers are available.')
         if agent == 'claude' and any(m.get('online') for m in eligible):
             return self.HttpError(400, 'No available computer has this agent and account ready. Check sign-in and Auto settings.')
         return self.HttpError(400, self.none_reason(agent))
@@ -2485,17 +2499,6 @@ class Auto:
             rules_only = True
         if ag not in ('claude', 'codex', *fleet_mod.ACP):
             raise self.HttpError(400, fleet_mod.AGENTS_ARE)
-        if chrome and ag == 'claude' and not pinned:
-            # Chrome can break a tie, never bypass an exclusion, account or required tool.
-            choices = [c for c in self._cands(account, ag)[0] if allowed is None or c[0] in allowed]
-            names = [n for n, _, _ in route_tools(choices, prompt)[0]]
-            got = self.chrome_pick(names, want=chrome_machine)
-            if got:
-                name, why = got
-                caps = self.caps(name) or {}
-                given = folder and repo_match(caps.get('repos'), folder)
-                return {'ok': True, 'machine': name, 'label': self.app._label(name), 'why': why, 'by': 'chrome',
-                        'folder': given or folder, 'create': bool(folder and caps.get('repos') is not None and not given)}
         cands, snap = self._cands(account, ag)
         if allowed is not None:
             cands = [x for x in cands if x[0] in allowed]
@@ -2506,18 +2509,18 @@ class Auto:
             cands, snap, fresh = *self._cands(account, ag), True
             if allowed is not None:
                 cands = [x for x in cands if x[0] in allowed]
-        if chrome and ag == 'claude':  # several machines with Chrome and the chosen one is away: Auto picks among them
-            with_chrome = [x for x in cands if (self.chrome(x[0]) or {}).get('connector')]
-            cands = with_chrome or cands
         if not cands:
-            raise self.unavailable(snap, ag, account, allowed)
-        if not rules_only and not fresh:
+            raise self.unavailable(snap, ag, account, allowed, prompt)
+        chrome_choice = None
+        if chrome and ag == 'claude' and not pinned:
+            chrome_choice = self.chrome_pick([n for n, _, _ in route_tools(cands, prompt)[0]], want=chrome_machine)
+        if not rules_only and not fresh and not chrome_choice:
             self.refresh([m for m in snap['machines'] if self.enabled().get(m['name']) and (allowed is None or m['name'] in allowed)], force=True, wait=CAPS_FRESH_S)
             keep = {n for n, _, _ in cands}
             cands, snap = self._cands(account, ag)
             cands = [x for x in cands if x[0] in keep] or ([x for x in cands if x[0] in allowed] if allowed is not None else cands)
             if not cands:
-                raise self.unavailable(snap, ag, account, allowed)
+                raise self.unavailable(snap, ag, account, allowed, prompt)
         by = {m['name']: m for m in snap['machines']}
         busy = {n: sum(1 for s in (by.get(n) or {}).get('sessions') or [] if s.get('status') == 'busy' and not s.get('stalled'))
                 for n, _, _ in cands}
@@ -2530,8 +2533,17 @@ class Auto:
             if capable and any(self.enabled().get(n) and self._agent_ok(by[n], ag, account) for n in capable):
                 raise self.unavailable(snap, ag, account, capable)
             raise self.HttpError(400, 'No available computer has ' + and_join([NEED_NAME[k] for k in required]) + '.')
+        tool_eligible = {n for n, _, _ in cands}
+        if chrome and ag == 'claude' and not pinned:
+            if not chrome_choice and not fresh and not rules_only:
+                chrome_choice = self.chrome_pick([n for n, _, _ in cands], want=chrome_machine)
+            if chrome_choice:
+                rules_only = True
+            else:
+                connected = [x for x in cands if (self.chrome(x[0]) or {}).get('connector')]
+                cands = connected or cands
         recent, copies = {}, {}
-        if projects and folder:
+        if projects and folder and not chrome_choice:
             table = projects.table()
             for machine, _, caps in cands:
                 path = repo_match(caps.get('repos'), folder) or folder
@@ -2547,12 +2559,15 @@ class Auto:
                 and all('workspace_snap' in (by[n].get('features') or []) for n in copies)):
             statuses = projects_mod.inspect_copies(self.app, [(n, path) for n, (_, path) in copies.items()], timeout=3)
             changed = changed_copy([dict(row, machine=n) for (n, _), row in statuses.items()])
-        name, rfolder, why = rules_pick(cands, prompt, folder, busy=busy, recent=recent)
+        confirmed = [c for c in cands if all(has_need(c[2], k) for k in required)]
+        name, rfolder, why = rules_pick(confirmed or cands, prompt, folder, busy=busy, recent=recent)
         if changed:
             name, rfolder = changed, copies[changed][1]
             why = 'Only this copy has local edits on the same Git revision.'
             rules_only = True
         pick = {'machine': name, 'folder': rfolder, 'why': why, 'by': 'rules'}
+        if chrome_choice:
+            pick.update(machine=chrome_choice[0], why=chrome_choice[1], by='chrome', folder='')
         ai = self.ai_on()
         if not rules_only and not ai:  # Claude picks are opt-in (Settings): the rules pick, and the app says why
             pick['ai'] = False
@@ -2567,7 +2582,7 @@ class Auto:
         caps = dict((n, c) for n, _, c in cands)[pick['machine']]
         given = folder and repo_match(caps.get('repos'), folder)
         if folder:
-            pick['folder'], pick['create'] = (given, False) if given else (folder, True)
+            pick['folder'], pick['create'] = (given, False) if given else (folder, not chrome_choice or caps.get('repos') is not None)
         else:
             pick['folder'] = repo_match(caps.get('repos'), pick.get('folder')) or ''
             pick['create'] = False
@@ -2578,8 +2593,8 @@ class Auto:
         eligible = {n for n, _, _ in cands}
         alternatives = [{'machine': n, 'label': label, 'why': (
             'Missing ' + and_join([NEED_NAME[k] for k in sorted(set(required).union(
-                k for k, rx in NEED_RE if rx.search(prompt))) if not has_need(c, k)]) + '.'
-            if n not in eligible else ('Also eligible. ' + (f"{busy[n]} active chat" + ('s.' if busy[n] != 1 else '.') if busy[n] else 'No active chats.')))}
+                k for k, rx in NEED_RE if rx.search(prompt))) if not has_need(c, k) and not need_unknown(c, k)]) + '.'
+            if n not in tool_eligible else 'Chrome is on another computer.' if n not in eligible else ('Another option. ' + (f"{busy[n]} active chat" + ('s.' if busy[n] != 1 else '.') if busy[n] else 'No active chats.')))}
             for n, label, c in askers if n != pick['machine']]
         considered = {n for n, _, _ in askers}
         enabled = self.enabled()
@@ -2589,7 +2604,8 @@ class Auto:
             why = ('Auto is off here.' if not enabled.get(n) else
                    'Outside the project rule.' if pinned and n != pinned[0] else
                    'Not available for this task.' if allowed is not None and n not in allowed else
-                   'Offline.' if not machine.get('online') else
+                   'Offline.' if machine.get('online') is False else
+                   'Still checking the connection.' if machine.get('online') is None else
                    'Agent or account unavailable.' if not self._agent_ok(machine, ag, account) else
                    'No current setup report for this task.')
             alternatives.append({'machine': n, 'label': machine.get('label') or n, 'why': why})
@@ -4192,18 +4208,31 @@ class Search:
 
     def _ask(self, names, make):
         """make(name)'s request to each computer, side by side: {name: answer, or why there is none}."""
-        snap = {m['name']: m for m in self.app.fleet.snapshot()['machines']}
+        with self.app.fleet.lock:
+            state = self.app.fleet.state
+            snap = {}
+            for n in names:
+                if n in state:
+                    features = state[n].get('features')
+                    supported = 'search' in features if isinstance(features, (list, tuple, set)) else None
+                    snap[n] = state[n].get('online'), supported
 
         def one(name):
-            m = snap.get(name) or {}
-            if not m.get('online'):
+            online, supported = snap.get(name, (None, None))
+            if not isinstance(online, bool):
+                return 'error', 'Still checking the connection.'
+            if not online:
                 return 'offline', None
-            if 'search' not in (m.get('features') or []):
+            if supported is None:
+                return 'error', 'Still checking whether this computer can search chats.'
+            if not supported:
                 return 'old', None
             try:
                 r = self.app._call(name, make(name), timeout=SEARCH_WAIT)
                 return ('off' if r.get('off') else None), r
             except Exception as e:
+                if str(e) == 'agent is claude or codex':  # Older search helpers reject ACP filters.
+                    return 'old', None
                 return 'error', str(e)[:200]
         if not names:
             return {}
@@ -4224,8 +4253,8 @@ class Search:
             raise ValueError('Type a word to search for.')
         if len(req['q']) > 400:
             raise ValueError('That search is too long.')
-        if req['agent'] not in (None, 'claude', 'codex'):
-            raise ValueError('agent is claude or codex')
+        if req['agent'] not in (None, 'claude', 'codex', *fleet_mod.ACP):
+            raise ValueError('Unknown search agent.')
         try:
             at, *last = one('before').split(',', 2)  # time, chat, computer: more chats can have that same time
             if last and not (len(last) == 2 and SID_RE.fullmatch(last[0])):
@@ -4899,6 +4928,8 @@ class Features:
         if path.startswith('/api/library/'):
             return self.library.post(path, body)
         if path.startswith('/api/shared_files/'):
+            if path == '/api/shared_files/note' and body.get('by') in ('chat', 'subchat', 'claude'):
+                raise self.HttpError(403, 'Review project notes in the Switchboard app.')
             return self.syncfiles.post(path, body, origin)
         if path == '/api/route':
             prompt, folder = body.get('prompt') or '', body.get('folder') or ''

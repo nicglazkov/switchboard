@@ -39,12 +39,12 @@ BAD_SERVER = 'import sys\nsys.exit(3)\n'
 # python3 as the scripts find it. The downloads part (server/downloads.py, or python3 -m http.server 8131 before
 # it) only waits here, so no test opens that port.
 PYTHON = '''#!/bin/bash
-case " $* " in *" -c "*) ;; *" -m http.server "*|*"/server/downloads.py "*) while :; do sleep 1; done ;; esac
+case " $* " in *" -c "*) ;; *" -m http.server "*|*"/server/downloads.py "*) while :; do /bin/sleep 1; done ;; esac
 exec "%s" "$@"
 '''
 HUB = '''#!/bin/sh
 [ "$1" = --version ] && { echo "switchboard-hub %s"; exit 0; }
-while :; do sleep 1; done
+while :; do /bin/sleep 1; done
 '''
 UNAME = '''#!/bin/sh
 case "$1" in -s|"") echo %s ;; *) exec /usr/bin/uname "$@" ;; esac
@@ -177,15 +177,15 @@ class Scripts(unittest.TestCase):
 
     def answer(self, within=10.0):
         """What the stand-in server says (its version), or None when nothing answers in time."""
-        end = time.time() + within
+        end = time.monotonic() + within
         while True:
             try:
                 with urllib.request.urlopen(self.url, timeout=2) as r:
                     return r.read().decode()
             except OSError:
-                if time.time() > end:
+                if time.monotonic() > end:
                     return None
-                time.sleep(0.2)
+                time.sleep(0.025)
 
     def kit(self, version, server=GOOD_SERVER):
         d = self.tmp / f'kit-{version}'
@@ -263,6 +263,17 @@ class PortLease(unittest.TestCase):
 
 
 class Installs(Scripts):
+    def setUp(self):
+        super().setUp()
+        # Speed up the installer's answer retries and the command's status pause.
+        # Leave signal timing, stop checks and the stand-in services' loops alone.
+        self.shim('sleep', """#!/bin/sh
+case "$1" in
+  1|2) exec /bin/sleep 0.15 ;;
+  *) exec /bin/sleep "$@" ;;
+esac
+""")
+
     def started(self, calls):
         """The calls, with how the node was started read as one word. A Linux computer whose user has no systemd
         of their own (a test run over ssh, a container) starts it as a background process, `run`, where a Mac
@@ -307,6 +318,64 @@ class OneAtATime(Installs):
         self.addCleanup(f.close)
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return f
+
+    def test_installer_does_not_launch_an_older_desktop(self):
+        tool = self.shim('receipt', '#!/bin/sh\ntouch "$HOME/launched"\n')
+        code, out = self.run_script(self.kit('1.0.0'), '--yes', '--no-setup', '--plain', '--no-service', '--no-hub',
+                                    SB_DESKTOP_RECEIPT=str(tool), SWITCHBOARD_INSTALL_WAIT='20')
+        self.assertEqual(code, 0, out)
+        self.assertFalse((self.home / 'launched').exists())
+
+    def test_failed_receipt_does_not_fail_install_or_publish_partial_output(self):
+        tool = self.shim('receipt', """#!/bin/sh
+case "$1" in
+  --setup-check) echo SB_FIRST_HOME ;;
+  --setup-receipt) touch "$HOME/sealing"; echo 'SB_RECEIPT []'; exit 1 ;;
+esac
+""")
+        code, out = self.run_script(self.kit('1.0.0'), '--yes', '--no-setup', '--plain', '--no-service', '--no-hub',
+                                    SB_DESKTOP_RECEIPT=str(tool), SB_DESKTOP_RECEIPT_VERSION='4', SWITCHBOARD_INSTALL_WAIT='20')
+        self.assertEqual(code, 0, out)
+        self.assertTrue((self.home / 'sealing').exists(), out)
+        self.assertNotIn('SB_RECEIPT', out)
+
+    def test_two_installers_cannot_share_first_home_or_seal_each_others_receipt(self):
+        tool = self.shim('receipt', """#!/bin/sh
+touch "$HOME/$1"
+while [ ! -f "$HOME/$1.go" ]; do sleep 0.05; done
+case "$1" in
+  --setup-check) echo SB_FIRST_HOME ;;
+  --setup-receipt) echo SB_RECEIPT-sealed ;;
+esac
+""")
+        args = ['--yes', '--no-setup', '--plain', '--no-service', '--no-hub']
+        first, other = self.kit('1.0.0'), self.kit('2.0.0')
+        out = self.tmp / 'first.log'
+        with out.open('w') as log:
+            child = subprocess.Popen(['bash', str(first), *args], env=dict(self.env, SB_DESKTOP_RECEIPT=str(tool), SB_DESKTOP_RECEIPT_VERSION='4',
+                                     SWITCHBOARD_INSTALL_WAIT='20'), cwd=self.tmp, stdin=subprocess.DEVNULL,
+                                     stdout=log, stderr=subprocess.STDOUT)
+            try:
+                for phase in ('--setup-check', '--setup-receipt'):
+                    for _ in range(1200):
+                        if (self.home / phase).exists() or child.poll() is not None:
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue((self.home / phase).exists(), out.read_text())
+                    code, said = self.run_script(other, *args)
+                    self.assertNotEqual(code, 0, said)
+                    self.assertIn(self.BUSY, said)
+                    (self.home / (phase + '.go')).touch()
+                self.assertEqual(child.wait(timeout=30), 0, out.read_text())
+            finally:
+                for phase in ('--setup-check', '--setup-receipt'):
+                    (self.home / (phase + '.go')).touch()
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+        self.assertIn('SB_RECEIPT-sealed', out.read_text())
+        self.assertEqual(self.installed_version(), '1.0.0')
+        self.hold().close()
 
     def test_signal_while_taking_lock_does_not_undo_another_install(self):
         self.share.mkdir(parents=True)
@@ -368,8 +437,8 @@ exec /usr/bin/uname "$@"
         held = {}
 
         def take_lock():
-            end = time.time() + 10
-            while not ready.exists() and time.time() < end:
+            end = time.monotonic() + 30
+            while not ready.exists() and time.monotonic() < end:
                 time.sleep(0.01)
             held['f'] = self.hold()
             taken.write_text('1')
@@ -489,16 +558,16 @@ print('switchboard-hub A')
         sb.parent.mkdir(parents=True, exist_ok=True)
         sb.write_text(f"""import pathlib, time
 pathlib.Path({str(flag_in)!r}).write_text('in')
-end = time.time() + 15
-while not pathlib.Path({str(flag_go)!r}).exists() and time.time() < end:
+end = time.monotonic() + 30
+while not pathlib.Path({str(flag_go)!r}).exists() and time.monotonic() < end:
     time.sleep(0.05)
 """)
         p = subprocess.Popen(['bash', str(self.bin / 'switchboard'), 'uninstall', '--yes'],
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True, env=self.env)
         try:
-            end = time.time() + 15
-            while not flag_in.exists() and time.time() < end:
+            end = time.monotonic() + 30
+            while not flag_in.exists() and time.monotonic() < end:
                 time.sleep(0.05)
             self.assertTrue(flag_in.exists(), 'uninstall reached helper step')
             code, out = self.install('2.0.0', '--no-hub', '--no-start')
@@ -1265,7 +1334,7 @@ class KeysStay(Installs):
 
             def log_message(self, *a):
                 pass
-        control = http.server.HTTPServer(('127.0.0.1', 0), Control)
+        control = http.server.HTTPServer(('127.0.0.1', free_port(lease=self.addCleanup)), Control)
         threading.Thread(target=control.serve_forever, daemon=True).start()
         self.addCleanup(control.server_close)
         self.addCleanup(control.shutdown)
@@ -1282,6 +1351,9 @@ class KeysStay(Installs):
         for f in (ROOT / 'server').glob('*.py'):
             if f.name != 'server.py':
                 shutil.copy(f, script.parents[2] / 'server' / f.name)
+        # Setup needs candidate addresses only from the test computer.
+        with (script.parents[2] / 'server' / 'addresses.py').open('a', encoding='utf-8') as file:
+            file.write("\nAddresses.home_ip = lambda self: '192.0.2.9'\nAddresses.tailscale_status = lambda self: ''\n")
         return script
 
     def go(self, version):
@@ -1306,6 +1378,9 @@ class KeysStay(Installs):
         self.assertIn('Keys only is on here and stays on.', out)
         self.assertNotIn('Keys are on:', out)
         self.assertIn('CODE-1', out)
+        code, out = self.run_script(self.bin / 'switchboard', 'setup', '--yes', '--address', '192.0.2.9')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(self.server_json.read_text())['keys'], 'only')
 
     def test_settings_added_to_env_stay(self):
         self.share.mkdir(parents=True)

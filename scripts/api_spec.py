@@ -623,6 +623,10 @@ def operations(routes, responses):
             raise ValueError('Contract without a route: ' + path)
         ops[key] = dict(version=1, body=shape(EXAMPLES[path[5:]]) if method == 'POST' else None,
                         response=replies.get(key), observed=key in responses)
+        if key == 'POST /api/model_switch':
+            ops[key]['optional_body_fields'] = {'revision': 'str'}
+        if key == 'GET /api/sessions':
+            ops[key].setdefault('optional_response_fields', {})['machines[].sessions[].model_switch.revision'] = 'str'
         if key in optional:
             ops[key]['optional_response_fields'] = optional[key]
         if method == 'GET' and path[5:] in queries:

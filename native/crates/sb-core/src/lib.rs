@@ -126,6 +126,39 @@ pub struct Core {
 /// snapshot only paints the first frame of the next start, so a minute old is plenty.
 pub const SAVE_EVERY: f64 = 60.0;
 
+fn removal_complete(raw: &api::ApiSessions, bytes: &[u8], local: Option<&str>) -> bool {
+    let Some(name) = local else { return false };
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(bytes) else { return false };
+    let Some(machine) = raw.machines.iter().find(|m| m.name == name) else { return false };
+    doc["away"].is_null()
+        && machine.online == Some(true)
+        && machine.slow != Some(true)
+        && machine.error.is_none()
+        && doc["later"].as_array().is_some_and(|a| a.len() == raw.later.len())
+        && raw.later.iter().all(|i| {
+            matches!(i.state.as_str(), "waiting" | "starting" | "unclear" | "started" | "failed" | "cancelled")
+        })
+        && doc["machines"].as_array().is_some_and(|rows| {
+            rows.len() == raw.machines.len()
+                && rows.iter().any(|row| {
+                    row["name"] == name && row["sessions"].as_array().is_some_and(|a| a.len() == machine.sessions.len())
+                })
+        })
+}
+
+#[test]
+fn removal_needs_a_readable_home_queue() {
+    let check = |later: &str| {
+        let text = format!(r#"{{"machines":[{{"name":"one","online":true,"sessions":[]}}]{later}}}"#);
+        let raw = serde_json::from_str(&text).unwrap();
+        removal_complete(&raw, text.as_bytes(), Some("one"))
+    };
+    assert!(check(r#","later":[]"#));
+    assert!(!check(""));
+    assert!(!check(r#","later":[null]"#));
+    assert!(!check(r#","later":[{}]"#));
+}
+
 impl Core {
     pub fn new(config: CoreConfig) -> Core {
         let ua = config.user_agent.unwrap_or_else(|| format!("SwitchboardDesktop/{}", version()));
@@ -169,6 +202,13 @@ impl Core {
     pub fn refresh(&self) -> Result<Snapshot, CoreError> {
         let (raw, bytes, base) = self.client.sessions()?;
         Ok(self.snapshot(&raw, &bytes, base))
+    }
+
+    /// A normal board can skip an unreadable row. Removal must distinguish that from an empty queue.
+    pub fn removal_board(&self, local: Option<&str>) -> Result<(Snapshot, bool), CoreError> {
+        let (raw, bytes, _) = self.client.sessions()?;
+        let complete = removal_complete(&raw, &bytes, local);
+        Ok((model::normalize(&raw, fmt::now_epoch()), complete))
     }
 
     /// Seed the live connection with the same bytes the server indexed for this address.
@@ -946,6 +986,10 @@ impl Core {
     /// Opens a pull request, for the person's own press.
     pub fn review_answer(&self, row: &crate::api::PermissionReview, choice: &str) -> Result<(), CoreError> {
         self.client.review_answer(row, choice)
+    }
+
+    pub fn dismiss_alert_at(&self, base: &str, id: &str) -> Result<(), CoreError> {
+        self.client.dismiss_alert_at(base, id)
     }
 
     pub fn watch_pull(&self, body: &serde_json::Value) -> Result<(), CoreError> {

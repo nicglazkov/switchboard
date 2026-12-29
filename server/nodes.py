@@ -88,6 +88,9 @@ def transport(target, req, timeout, hub=None, sleep=time.sleep, clock=time.monot
             r = hub_call('POST', f'/internal/rpc/{target[len(PREFIX):]}?timeout={round(left)}', req, timeout=left + 5, hub=hub)
             if not isinstance(r, dict) or not r:
                 raise fleet_mod.MaybeDelivered("The computer's answer could not be read.")
+            # The node answered, but its child did not. A start may already be on disk.
+            if r.get('ok') is False and re.fullmatch(r"sb[.]py didn't answer in [0-9]+ s", str(r.get('error'))):
+                raise fleet_mod.MaybeDelivered(r['error'])
             if r.get('node_busy') is not True or r.get('ok') is not False:
                 return r
             wait = BUSY_WAITS[min(n, len(BUSY_WAITS) - 1)]

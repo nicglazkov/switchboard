@@ -69,6 +69,46 @@ if ($SetText -and $NoStart) { Die "-Set needs the server running, so it can't go
 $Here = $PSScriptRoot
 $Repo = (Resolve-Path (Join-Path $Here '..\..')).Path
 $Base = if ($env:SWITCHBOARD_BASE) { $env:SWITCHBOARD_BASE } else { Join-Path $env:LOCALAPPDATA 'Switchboard' }
+# Same temporary file as desktop setup undo. Leave the file in place.
+$InstallLock = $null
+try {
+    $LockDir = Join-Path $env:LOCALAPPDATA 'Temp'
+    [void][IO.Directory]::CreateDirectory($LockDir)
+    $InstallLock = [IO.File]::Open((Join-Path $LockDir 'switchboard-server-install.lock'),
+        [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+} catch {
+    if (($_.Exception.GetBaseException().HResult -band 65535) -in 11,32,33) {
+        Die 'Another install is running. Try again when it finishes.'
+    }
+    Say 'Could not lock setup. Wait for this install to finish before starting another one. Undo is unavailable.'
+}
+try {
+$ReceiptTool = if ($InstallLock -and $env:SB_DESKTOP_RECEIPT_VERSION -eq '4' -and -not $env:SWITCHBOARD_BASE) {
+    $env:SB_DESKTOP_RECEIPT
+}
+$env:SB_DESKTOP_RECEIPT = $null
+$env:SB_DESKTOP_RECEIPT_VERSION = $null
+$TaskStamps = @{}
+function Read-SetupRecord([string]$flag) {
+    $child = $null
+    try {
+        $child = New-Object System.Diagnostics.Process
+        $child.StartInfo.FileName = $ReceiptTool
+        $child.StartInfo.Arguments = $flag
+        $child.StartInfo.UseShellExecute = $false
+        $child.StartInfo.CreateNoWindow = $true
+        $child.StartInfo.RedirectStandardOutput = $true
+        foreach ($name in $TaskStamps.Keys) {
+            $child.StartInfo.EnvironmentVariables["SB_SETUP_$name"] = $TaskStamps[$name]
+        }
+        if (-not $child.Start()) { return }
+        $outputTask = $child.StandardOutput.ReadToEndAsync()
+        if (-not $child.WaitForExit(15000)) { $child.Kill(); return }
+        if ($child.ExitCode -eq 0 -and $outputTask.Wait(1000)) { return $outputTask.Result.Trim() }
+    } catch { return }
+    finally { if ($child) { $child.Dispose() } }
+}
+$SealReceipt = $false
 $App = Join-Path $Base 'app'
 $Dl = Join-Path $Base 'downloads'
 $Logs = Join-Path $Base 'logs'
@@ -131,7 +171,7 @@ function Answers([int]$seconds, [string]$at = $Port) {
     }
     return $false
 }
-$Wait = if ($env:SWITCHBOARD_INSTALL_WAIT) { [int]$env:SWITCHBOARD_INSTALL_WAIT } else { 30 }  # (for this script's own tests)
+$Wait = if ($env:SWITCHBOARD_INSTALL_WAIT) { [int]$env:SWITCHBOARD_INSTALL_WAIT } else { 60 }  # (for this script's own tests)
 # Runs switchboard.ps1 and returns what it printed, a line each; $script:Rc is how it ended.
 function Ctl-Out([string[]]$a) {
     $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
@@ -460,6 +500,10 @@ function PortsPy([string[]]$a) {
 }
 $HereBefore = Test-Path $App
 $ConfigHome = Split-Path -Parent $PortsFile
+if ($ReceiptTool -and -not $HereBefore -and -not (Test-Path $Old) -and
+    -not (Test-Path (Join-Path $ConfigHome 'server.json')) -and -not (Test-Path (Join-Path $ConfigHome 'server.json.bak'))) {
+    $SealReceipt = (Read-SetupRecord '--setup-check') -ceq 'SB_FIRST_HOME'
+}
 $NewKeys = -not ($HereBefore -or $Keys -or $NoKeys -or $env:SWITCHBOARD_BASE -or $env:SWITCHBOARD_CONFIG_DIR -or $env:SWITCHBOARD_NODE_CONFIG -or (Test-Path $Old))
 foreach ($file in 'server.json', 'server.json.bak', 'node.json', 'device.key') {
     if (Test-Path -LiteralPath (Join-Path $ConfigHome $file)) { $NewKeys = $false }
@@ -593,8 +637,19 @@ function Task([string]$name, [string]$cmdline, [string]$log, [string]$set = '') 
     SetAside "$name.vbs"
     # (server\logfile.py writes the log and keeps its size down)
     Launcher $name "set ""SWITCHBOARD_LOG=$log"" && $set$cmdline 2>&1 | ""$pyw"" ""$App\server\logfile.py"" ""$log"""
-    if ($NoTasks) { return }
+    if ($NoTasks) { $TaskStamps[$name] = 'none'; return }
     LogonTask $name
+    if ($SealReceipt) {
+        try {
+            $scheduler = New-Object -ComObject Schedule.Service
+            $scheduler.Connect()
+            $xml = [string]$scheduler.GetFolder('\').GetTask($name).Xml
+            if (-not $xml) { throw 'Missing task' }
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $TaskStamps[$name] = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($xml))) }
+            finally { $sha.Dispose() }
+        } catch { $script:SealReceipt = $false }
+    }
 }
 # The logon task that runs a part's script. It is made from a file, as switchboard-node makes its own: Windows PowerShell
 # and schtasks both change the quotes in a command line, which broke a folder with a space or an apostrophe in it. The file
@@ -846,6 +901,15 @@ Say 'Other devices reach the server only if Windows Firewall lets them. In Power
 $fw = if ($HasHub) { "$Port,$DlPort,$HubPort" } else { "$Port,$DlPort" }
 Say "  New-NetFirewallRule -DisplayName Switchboard -Direction Inbound -Protocol TCP -LocalPort $fw -Action Allow -Profile Private"
 if ($Keys) { Say 'Computers that joined with a key need no rule: they connect to this PC with their key.' }
+
+if ($SealReceipt) {
+    $record = Read-SetupRecord '--setup-receipt'
+    if ($record -cmatch '^SB_RECEIPT [^\r\n]+$') { Write-Output $record }
+    else { Say 'Setup could not save an undo record.' }
+}
+} finally {
+    if ($InstallLock) { $InstallLock.Dispose() }
+}
 
 # ---------------------------------------------------------------- first-run setup
 if (-not $NoSetup -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {

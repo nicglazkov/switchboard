@@ -2269,6 +2269,10 @@ impl Client {
         self.with_base(|base| chat_receipt(&self.post_json(base, "/api/answer", &body)?).map(|_| ()))
     }
 
+    pub fn dismiss_alert_at(&self, base: &str, id: &str) -> Result<(), CoreError> {
+        self.post_json(base, "/api/alerts", &serde_json::json!({"dismiss": id})).map(|_| ())
+    }
+
     pub fn watch_pull(&self, body: &serde_json::Value) -> Result<(), CoreError> {
         self.with_base(|base| {
             let (status, raw) = self.post_raw(base, "/api/pr", body)?;
@@ -2348,7 +2352,11 @@ impl Client {
 
     /// POST /api/message: a job. `id` is the message's own.
     pub fn message(&self, machine: &str, sid: &str, text: &str, id: &str) -> Result<ApiPostReply, CoreError> {
-        let body = serde_json::json!({"machine": machine, "sid": sid, "text": text, "id": id});
+        let mut body = serde_json::json!({"machine": machine, "sid": sid, "text": text, "id": id});
+        if id.starts_with("wait-") {
+            body["when"] = "idle".into();
+            body["wake"] = false.into();
+        }
         self.with_base(|base| chat_receipt(&self.post_json(base, "/api/message", &body)?))
     }
 

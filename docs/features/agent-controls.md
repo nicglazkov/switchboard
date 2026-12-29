@@ -6,13 +6,47 @@ These are runtime capabilities advertised in `agent_features`. Check the compute
 |---|---|
 | claude | start, resume, fork, fresh, handoff, compact, stop, idle_stop, dismiss, rename, busy, transcript, summary, browse, search, relaunch, model_once, terminal, attach, keep, remote_link, continue, subagents, library, computer_use, chrome, cost, answer, interrupt |
 | codex | start, resume, fork, fresh, handoff, compact, stop, idle_stop, dismiss, rename, busy, transcript, summary, browse, search, relaunch, model_once, terminal, continue, library, chrome |
-| antigravity | start, resume, stop, dismiss, rename, busy, transcript, browse, relaunch, continue, say, interrupt, model_once, answer |
-| opencode | start, resume, stop, dismiss, rename, busy, transcript, browse, relaunch, continue, say, interrupt, model_once, answer |
-| copilot | start, resume, stop, dismiss, rename, busy, transcript, browse, relaunch, continue, say, interrupt, model_once, answer |
+| antigravity | start, resume, stop, dismiss, rename, busy, transcript, browse, search, relaunch, continue, say, interrupt, model_once, answer |
+| opencode | start, resume, stop, dismiss, rename, busy, transcript, browse, search, relaunch, continue, say, interrupt, model_once, answer |
+| copilot | start, resume, stop, dismiss, rename, busy, transcript, browse, search, relaunch, continue, say, interrupt, model_once, answer |
 
 See [platform support](../platforms.md) and [Codex parity](codex-parity.md). The Chrome entry describes a bridge. It makes no claim about ChatGPT browser features, account eligibility or cost. Those need separate verification.
 
 When an adapter changes, update its row and run tests.test_adapters_173. Record live evidence separately from advertised support.
+
+## Agent controls by app
+
+Each cell reads **server / desktop / iPhone**. Y means the code has a path. C means an extra condition below applies. T means terminal input only. N means Switchboard has no such control. These are code paths, not live results. All require a compatible computer, helper and agent with the relevant settings and access. An offline computer or absent report leaves support unknown.
+
+| Control | Claude Code | Codex | Antigravity | OpenCode | GitHub Copilot |
+|---|---|---|---|---|---|
+| Start | Y/Y/Y | Y/Y/Y | Y/Y/Y | Y/Y/Y | Y/Y/Y |
+| Resume | Y/Y/Y | Y/Y/Y | C/C/C | C/C/C | C/C/C |
+| Stop | Y/Y/Y | Y/Y/Y | Y/Y/Y | Y/Y/Y | Y/Y/Y |
+| Message while working | Y/Y/Y | Y/Y/Y | Y/Y/Y | Y/Y/Y | Y/Y/Y |
+| Interrupt a turn | Y/Y/Y | T/T/T | Y/Y/Y | Y/Y/Y | Y/Y/Y |
+| Answer a question | C/C/C | T/T/T | C/C/C | C/C/C | C/C/C |
+| Answer a permission request | C/C/C | T/T/T | C/C/C | C/C/C | C/C/C |
+| Model | C/C/C | C/C/C | C/C/C | C/C/C | C/C/C |
+| Effort | C/C/C | C/C/C | C/C/C | N/N/N | N/N/N |
+| Permission mode | Y/Y/Y | C/C/C | N/N/N | N/N/N | N/N/N |
+| Plan usage | C/C/C | C/C/C | C/C/C | N/N/N | N/N/N |
+| Sign in | Y/Y/Y | Y/Y/Y | C/C/C | C/C/C | C/C/C |
+| Install | Y/Y/Y | Y/Y/Y | Y/Y/Y | Y/Y/Y | Y/Y/Y |
+| Start a sub-chat | Y/Y/Y | Y/Y/Y | Y/Y/Y | Y/Y/Y | Y/Y/Y |
+| Hand work to another chat | Y/Y/Y | Y/Y/Y | Y/Y/Y | Y/Y/Y | Y/Y/Y |
+| Search messages | Y/Y/Y | Y/Y/Y | Y/Y/Y | Y/Y/Y | Y/Y/Y |
+| Upload files | Y/Y/Y | Y/Y/Y | Y/Y/Y | Y/Y/Y | Y/Y/Y |
+| Voice conversation | C/C/C | C/C/C | C/C/C | C/C/C | C/C/C |
+
+- Antigravity, OpenCode and GitHub Copilot use the Agent Client Protocol (ACP). Open a sleeping chat to read it. Send a new message to resume it. A message sent during work can wait for the next turn. Stop ends work. Interrupt asks to end the turn.
+- Answer cards need an actual request from the agent and the corresponding answer setting. Reply to a question in ordinary text with a message. For Codex, use its terminal where available. Otherwise use the computer running it.
+- Choose among the models and effort levels the computer reports for that account. A switch can require a restart. Next message only needs the helper's one-turn support. Managed Codex chats can change approval policy on restart. That never answers an open request.
+- Usage needs a reading for the right account. Antigravity needs a verified Google identity for grouping. A sign-in or a missing reading tells you nothing about the remaining balance.
+- ACP setup uses the computer's own sign-in or provider connection. Some steps finish in a terminal. Windows needs a helper with Windows Codex support. Antigravity model selection, OpenCode and GitHub Copilot require a supported platform. See [platform support](../platforms.md).
+- A manual sub-chat can itself have children. This differs from the agent's built-in background workers. A handover starts a separate chat with context. It does not silently move accounts at a limit.
+- Message search uses each computer's local index. Older helpers cover Claude Code and Codex only. Uploads put files on the chosen computer. The model may need tools to read them.
+- Voice uses the app's microphone and speech support and the home server's chat controls. The agent receives messages. A spoken reply does not grant permission.
 
 ## If a switch fails
 

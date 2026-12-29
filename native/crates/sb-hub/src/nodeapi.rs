@@ -224,7 +224,12 @@ fn bearer(headers: &HeaderMap) -> &str {
         .unwrap_or("")
 }
 
-async fn node(ws: WebSocketUpgrade, State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
+async fn node(
+    progress: Option<axum::Extension<crate::progress::Progress>>,
+    ws: WebSocketUpgrade,
+    State(hub): State<Arc<Hub>>,
+    headers: HeaderMap,
+) -> Response {
     // nodes are programs, never pages: a browser always sends Origin
     if headers.contains_key(header::ORIGIN) {
         return err(403, "Pages can't link computers.");
@@ -235,7 +240,8 @@ async fn node(ws: WebSocketUpgrade, State(hub): State<Arc<Hub>>, headers: Header
     let Some(n) = hub.nodes.find(bearer(&headers)) else {
         return err(401, "This computer isn't linked to the hub. Pair it again with a new code.");
     };
-    ws.max_message_size(4 << 20).max_frame_size(4 << 20).on_upgrade(move |socket| serve_link(hub, socket, n.name))
+    let read = progress.map(|p| p.0).unwrap_or_default();
+    ws.max_message_size(4 << 20).max_frame_size(4 << 20).on_upgrade(move |socket| serve_link(hub, socket, n.name, read))
 }
 
 /// Sends one message on a link. False if the node left, or took nothing for `patience`. A large message (a piece
@@ -250,7 +256,7 @@ async fn send(ws: &mut (impl Sink<Message> + Unpin), m: Message, patience: Durat
     matches!(tokio::time::timeout(patience, ws.send(m)).await, Ok(Ok(())))
 }
 
-async fn serve_link(hub: Arc<Hub>, ws: WebSocket, name: String) {
+async fn serve_link(hub: Arc<Hub>, ws: WebSocket, name: String, progress: crate::progress::Progress) {
     let patience = hub.cfg.link_patience;
     let link = Arc::new(Link::new(&name, hub.links.next_era(), unix_now()));
     hub.links.insert(link.clone());
@@ -308,7 +314,9 @@ async fn serve_link(hub: Arc<Hub>, ws: WebSocket, name: String) {
                     if let Some(Some(_)) = stream.as_mut().peek().now_or_never() {
                         continue;
                     }
-                    break "went quiet";
+                    if progress.quiet(PING_EVERY * QUIET_PINGS) {
+                        break "went quiet";
+                    }
                 }
                 // (no room: the last ping has not gone out yet, and a second one behind it would add nothing)
                 let _ = first_tx.try_send(Message::Ping(Vec::new().into()));

@@ -314,6 +314,8 @@ class StartTest(Base):
             r2 = self.start(machine='tower', name='Ask')
         self.assertEqual(r2['folder'], 'work/Switchboard')
 
+    @mock.patch.object(subchats, 'WORK_MAX', 5)
+    @mock.patch.object(subchats, 'COMPUTER_MAX', 5)
     def test_five_work_at_a_time_and_a_persons_do_not_count(self):
         app = self.make()
         self.wait_job(app.post('/api/new', {'machine': 'desk', 'folder': 'p', 'prompt': 'hi', 'parent': {'machine': 'desk', 'sid': FROM}}, APP)['job'])
@@ -331,6 +333,139 @@ class StartTest(Base):
         self.reports(did, sid, 'Done.')
         self.until(did, 'done')
         self.assertEqual(self.tell(old[0][0])['state'], 'working')
+
+
+class BurstTest(Base):
+    def test_five_starts_share_the_slow_probe_and_recover_lost_answers(self):
+        import threading
+        from concurrent.futures import Future, ThreadPoolExecutor
+        import nodes
+
+        # Hold only the first folder read until the other four requests have joined it.
+        joined = threading.Barrier(5, timeout=10)
+
+        class Read(Future):
+            def result(self, timeout=None):
+                joined.wait()
+                return super().result(timeout)
+
+        class Slow(Three):
+            probes = 0
+            lost = False
+            def __call__(self, target, req, timeout):
+                if req['verb'] == 'folder_check':
+                    self.probes += 1
+                    if self.probes == 1:
+                        joined.wait()
+                        return nodes.transport('node:desk', req, timeout)
+                result = super().__call__(target, req, timeout)
+                if req['verb'] == 'start':
+                    with self.lock:
+                        if not self.lost:
+                            self.lost = True
+                            return nodes.transport('node:desk', req, timeout)
+                return result
+
+        f = Slow()
+        f.features.append('places')
+        self.make(f)
+        timed = dict(ok=False, error="sb.py didn't answer in 20 s")
+        with mock.patch.object(nodes, 'hub_call', return_value=timed), mock.patch.object(subchats, 'Future', Read):
+            with ThreadPoolExecutor(5) as pool:
+                rows = list(pool.map(lambda i: self.start(task=f'Review part {i}', machine='desk', folder='switchboard'), range(5)))
+            ids = {r['id'] for r in rows}
+            self.assertEqual(len(ids), 5)
+            self.assertEqual(len({self.until(d, 'working')['sid'] for d in ids}), 5)
+        self.assertEqual((f.probes, len(self.starts())), (1, 5))
+        self.assertTrue(any(req.get('drop') for _, req in f.verbs('job')))
+
+    def test_repeat_after_folder_becomes_unavailable_returns_original_id(self):
+        f = Three()
+        f.features.append('places')
+        app = self.make(f)
+        first, _ = self.child(folder='switchboard')
+        with mock.patch.object(app.feat.subs, '_check_folder_exists', side_effect=server.HttpError(400, 'gone')):
+            self.assertEqual(self.start(folder='switchboard')['id'], first)
+        self.assertEqual(len(self.starts()), 1)
+
+    def test_inherited_folder_is_checked_at_launch_without_a_second_process(self):
+        f = Three()
+        f.features.append('places')
+        self.make(f)
+        self.child()
+        self.assertEqual(f.verbs('folder_check'), [])
+        self.assertEqual(self.starts()[0]['folder'], 'switchboard')
+
+    def test_finishing_starts_use_the_shared_board_refresh(self):
+        app = self.make()
+        app._poll_soon = mock.Mock()
+        app._refresh_soon = mock.Mock()
+        self.child(task='First')
+        self.child(task='Second')
+        until(lambda: app._poll_soon.call_args_list.count(mock.call('desk', 0.5)) >= 2)
+        self.assertNotIn(mock.call('desk', 0.5), app._refresh_soon.call_args_list)
+
+    def test_one_read_for_a_hundred_watched_starts(self):
+        app = self.make()
+        tickets = [f'{i:012x}' for i in range(100)]
+        app._start_polls = {('desk', t): None for t in tickets}
+        app._start_polls['tower', tickets[0]] = None
+        def read(name, req, timeout):
+            self.assertEqual(name, 'desk')
+            self.assertNotIn('drop', req)
+            return dict(ok=True, state='done', sid=req['id'],
+                        also={k: dict(ok=True, state='done', sid=k) for k in req.get('also', [])})
+        with mock.patch.object(app, '_call', side_effect=read) as call:
+            self.assertEqual([app._read_start('desk', t)[0]['sid'] for t in tickets], tickets)
+            self.assertEqual(call.call_count, 1)
+            self.assertIsNone(app._start_polls['tower', tickets[0]])
+        with mock.patch.object(app, '_call', side_effect=lambda name, req, timeout: dict(ok=True, sid=req['id'])):
+            # An older helper ignores the extra tickets. Never use the leader's answer for them.
+            self.assertEqual([app._read_start('desk', t)[0]['sid'] for t in tickets[:2]], tickets[:2])
+
+    def test_overlapping_read_does_not_charge_the_same_wait_twice(self):
+        app = self.make()
+        app.poll_every = 3
+        now = 100.0
+        first, second = 'a' * 12, 'b' * 12
+        app.jobs['job'] = {'kind': 'start'}
+        waits = []
+
+        def sleep(seconds):
+            nonlocal now
+            waits.append(seconds)
+            if len(waits) == 1:
+                now += 0.25
+                app._start_polls['desk', second] = None
+                app._read_start('desk', second)
+                now += seconds - 0.25
+            else:
+                now += seconds
+
+        def read(name, req, timeout):
+            self.assertEqual(req['verb'], 'job')
+            if req['id'] == second:
+                self.assertIn(first, req['also'])
+                return dict(ok=True, state='done', also={first: dict(ok=True, state='running')})
+            return dict(ok=True, state='done' if waits else 'queued')
+
+        with mock.patch.object(app, 'clock', lambda: now), mock.patch.object(app, 'sleep', sleep), \
+                mock.patch.object(app, '_set'), mock.patch.object(app, '_call', side_effect=read):
+            result = app._watch('job', 'desk', first)
+        self.assertEqual(result['state'], 'done')
+        self.assertEqual(waits, [1, 0.25])
+
+    def test_node_timeout_during_list_keeps_the_last_chats(self):
+        import nodes
+        app = self.make()
+        def transport(target, req, timeout):
+            return nodes.transport('node:desk', req, timeout)
+        with mock.patch.object(nodes, 'hub_call', return_value=dict(ok=False, error="sb.py didn't answer in 15 s")), \
+                mock.patch.object(app.fleet, 'transport', transport):
+            app.fleet.poll_one('desk')
+        row = app.fleet.state['desk']
+        self.assertTrue(row['online'])
+        self.assertEqual(row['sessions'][0]['sid'], FROM)
 
 
 class OnceTest(Base):
@@ -1721,6 +1856,16 @@ class TellTest(Base):
         self.assertIn('said no', self.check(did)['error'])
         self.assertEqual(len(self.sent()), 2)
 
+    def test_idle_followup_also_checks_the_program_before_relaunch(self):
+        self.make()
+        did, sid = self.done(agent='claude')
+        self.f.chat(sid)['status'] = 'idle'
+        self.f.setup['desk'] = {'claude': {'here': True, 'version': None, 'held': True}}
+        self.app.fleet.poll()
+        with self.assertRaisesRegex(server.HttpError, 'Nothing was sent'):
+            self.tell(did, 'Continue.')
+        self.assertEqual(self.sent(), [])
+
     def test_tell_to_stopped_subchat_refuses_when_macos_may_ask_about_program(self):
         self.make()
         did, sid = self.done(agent='claude')
@@ -2379,6 +2524,38 @@ class HelperTest(unittest.TestCase):
             setattr(e, k, v)
         return e
 
+    def test_launcher_claim_is_not_an_unknown_job(self):
+        sb = self.sb
+        q = sb.paths_q()['queue']
+        q.mkdir(parents=True, exist_ok=True)
+        ticket = 'a' * 12
+        (q / (ticket + '.claimed')).write_text('{}')
+        self.assertEqual(sb.rpc(dict(verb='job', id=ticket), time.time())['state'], 'queued')
+
+    def test_launcher_publishes_between_status_and_queue_reads(self):
+        sb = self.sb
+        ticket = 'b' * 12
+        get = sb._jget
+        def publish(path):
+            if path.name == ticket + '.json':
+                sb._jput(path.with_name(ticket + '.result.json'), dict(state='done', sid=CHILD))
+            return get(path)
+        with mock.patch.object(sb, '_jget', publish):
+            r = sb.rpc(dict(verb='job', id=ticket), time.time())
+        self.assertEqual(r.get('sid'), CHILD)
+
+    def test_helper_collects_receipts_by_id_without_cancelling_unknown_jobs(self):
+        sb = self.sb
+        q = sb.paths_q()['queue']
+        q.mkdir(parents=True, exist_ok=True)
+        first, second, late = ('a'*12, 'b'*12, 'c'*12)
+        for ticket in (first, second):
+            sb._jput(q / (ticket + '.result.json'), dict(state='done', sid=ticket))
+        r = sb.rpc(dict(verb='job', id=first, also=[second, late]), time.time())
+        self.assertEqual((r['sid'], r['also'][second]['sid']), (first, second))
+        self.assertFalse(r['also'][late]['ok'])
+        self.assertFalse((q / (late + '.start')).exists())
+
     def test_start_chat(self):
         out, bad = self.tool('start_chat', {'task': 'Review it.', 'agent': 'codex', 'model': '', 'name': 'Look'},
                              {'ok': True, 'id': 'd-0123456789ab', 'machine': 'desk', 'agent': 'codex', 'note': 'Same folder.', 'job': 's-1'})
@@ -2389,6 +2566,7 @@ class HelperTest(unittest.TestCase):
         self.assertEqual((bad, out['id'], out['note'], 'job' in out), (False, 'd-0123456789ab', 'Same folder.', False))
         out, bad = self.tool('start_chat', {'task': 'x'}, error=self.error('Too late.', maybe_delivered=True))
         self.assertTrue(bad)
+        self.assertEqual(out['id'], self.sent[-1][2]['id'])
         self.assertIn(self.sent[-1][2]['id'], out['error'])
         self.assertIn('never starts a second one', out['error'])
         out, bad = self.tool('start_chat', {'task': 'x'}, error=self.error('not found', code=404))

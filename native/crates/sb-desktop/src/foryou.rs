@@ -1527,16 +1527,17 @@ impl ForYou {
         let waiting = app.review_wait.get(&home).is_some_and(|wait| wait.waiting());
         if waiting {
             if self.review.is_empty() {
-                return list.child(ui::wrap("Waiting for updated questions before another review."));
+                return list.child(ui::wrap("Checking for new questions. You can still answer in each chat."));
             }
-            list = list.child(ui::wrap("Waiting for updated questions."));
+            list = list.child(ui::wrap("Checking for new questions."));
         }
         if self.review.is_empty() {
-            for group in &self.app.read(cx).snap.matching {
+            for (index, group) in self.app.read(cx).snap.matching.iter().enumerate() {
                 let Some(first) = group.first() else { continue };
                 let rows = group.clone();
                 list = list.child(ui::wrap(first.command.clone())).child(
                     ui::line_btn(t, SharedString::from(format!("review-{}", review_key(first))), 36.)
+                        .aria_label(format!("Review group {}, {} requests, {}", index + 1, rows.len(), first.command))
                         .child(format!("Review together ({})", rows.len()))
                         .on_click(self.press(false, cx, move |v, _, cx| {
                             let app = v.app.read(cx);
@@ -1557,10 +1558,10 @@ impl ForYou {
         }
         for row in &self.review {
             let id = review_key(row);
-            list = list.child(ui::wrap(format!("{} · {}\n{}\n{}", row.machine, row.title, row.folder, row.command)));
+            list = list.child(ui::wrap(format!("{}: {}\n{}\n{}", row.machine, row.title, row.folder, row.command)));
             if let Some(result) = self.receipts.get(&id) {
                 list = list.child(ui::wrap(result.clone()));
-            } else {
+            } else if !waiting {
                 let shown = row.clone();
                 list = list.child(
                     ui::line_btn(t, SharedString::from(format!("select-{id}")), 36.)
@@ -1574,7 +1575,11 @@ impl ForYou {
                         ))
                         .child(if self.selected.contains(&id) { "Selected" } else { "Select" })
                         .on_click(self.press(false, cx, move |v, _, cx| {
-                            if !v.review.contains(&shown) || v.receipts.contains_key(&id) {
+                            let app = v.app.read(cx);
+                            if app.review_wait.get(&app.chat_home()).is_some_and(|wait| wait.waiting())
+                                || !v.review.contains(&shown)
+                                || v.receipts.contains_key(&id)
+                            {
                                 return;
                             }
                             if !v.selected.remove(&id) {
@@ -1599,20 +1604,15 @@ impl ForYou {
                 ));
             }
         }
-        if waiting {
-            return list;
-        }
-        list.child(ui::line_btn(t, "review-done", 36.).child("Done reviewing").on_click(self.press(
-            false,
-            cx,
-            |v, _, cx| {
+        list.child(ui::line_btn(t, "review-done", 36.).aria_label("Done reviewing").child("Done reviewing").on_click(
+            self.press(false, cx, |v, _, cx| {
                 v.review.clear();
                 v.selected.clear();
                 v.receipts.clear();
                 v.review_home = None;
                 cx.notify();
-            },
-        )))
+            }),
+        ))
     }
 
     fn send_permissions(&mut self, choice: &'static str, cx: &mut Context<Self>) {
@@ -1663,7 +1663,7 @@ impl ForYou {
                     cx.notify();
                 });
                 let _ = this.update(cx, |v, cx| {
-                    if Some(v.app.read(cx).chat_home()) != target_home {
+                    if v.review_home != target_home || Some(v.app.read(cx).chat_home()) != target_home {
                         return;
                     }
                     let text = match result {

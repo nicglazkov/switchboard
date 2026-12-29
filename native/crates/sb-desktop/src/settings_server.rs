@@ -412,6 +412,7 @@ impl SettingsView {
                     .child(
                         div().mt(px(12.)).child(
                             ui::line_btn(t, "srv-retry", 32.)
+                                .aria_label("Try again")
                                 .child("Try again")
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.server_load(true, cx))),
                         ),
@@ -843,6 +844,7 @@ impl SettingsView {
             .child(
                 ui::line_btn(t, "srv-copy-line", 32.)
                     .child(ui::icon("copy", 13., t.dim))
+                    .aria_label("Copy command")
                     .child("Copy command")
                     .on_click(move |_, _, cx| crate::state::copy_text(cx, copy.clone())),
             )
@@ -868,6 +870,7 @@ impl SettingsView {
                 div().mt(px(14.)).flex().gap(px(8.)).child(
                     ui::line_btn(t, "srv-recheck", 32.)
                         .child(ui::icon("update", 13., t.dim))
+                        .aria_label("Check again")
                         .child("Check again")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.server_load(true, cx))),
                 ),
@@ -933,6 +936,7 @@ impl SettingsView {
             Some(
                 ui::line_btn(t, "srv-copy", 32.)
                     .child(ui::icon("copy", 13., t.dim))
+                    .aria_label("Copy server details")
                     .child("Copy server details")
                     .on_click(move |_, _, cx| crate::state::copy_text(cx, details.clone()))
                     .into_any_element(),

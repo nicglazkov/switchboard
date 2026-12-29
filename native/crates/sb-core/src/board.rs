@@ -417,6 +417,16 @@ fn machine_of(key: &str) -> &str {
 /// number in the lane of the last card that stays. That number has all without a card, so the ones on an offline
 /// computer too. With no card at all there is no line: one on an offline computer is in that lane's `waiting`.
 fn few_ask(board: &mut Board, snap: &Snapshot, under: &BTreeMap<String, String>, now: f64) {
+    if board.subs.is_empty() && board.lanes.iter().all(|l| !dark(snap, &l.machine)) {
+        return;
+    }
+    let asking: HashSet<_> = snap
+        .machines
+        .iter()
+        .flat_map(|m| &m.sessions)
+        .filter(|s| Column::of(s.lamp(now)) == Column::Need)
+        .map(|s| s.key.as_str())
+        .collect();
     // by parent: its cards so far, and the lane of the last one that stays
     let mut cards: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     for (i, lane) in board.lanes.iter_mut().enumerate().filter(|(_, l)| !dark(snap, &l.machine)) {
@@ -431,7 +441,7 @@ fn few_ask(board: &mut Board, snap: &Snapshot, under: &BTreeMap<String, String>,
         });
     }
     for (p, (n, at)) in &cards {
-        let all = board.under(p).iter().filter(|k| asks(snap, k, now)).count();
+        let all = board.under(p).iter().filter(|k| asking.contains(k.as_str())).count();
         let left = all.saturating_sub(*n.min(&ASK_KEEP));
         if left > 0 {
             board.lanes[*at].more.push((p.to_string(), left as u32));
@@ -443,13 +453,29 @@ fn few_ask(board: &mut Board, snap: &Snapshot, under: &BTreeMap<String, String>,
         }
         let own = lane.cells[Column::Need.index()].iter().filter(|k| !under.contains_key(*k));
         let subs = board.subs.iter().filter(|(p, _)| !cards.contains_key(p.as_str())).flat_map(|(_, l)| l);
-        own.chain(subs.filter(|k| machine_of(k) == lane.machine && asks(snap, k, now))).cloned().collect()
+        own.chain(subs.filter(|k| machine_of(k) == lane.machine && asking.contains(k.as_str()))).cloned().collect()
     };
     let waiting: Vec<Vec<String>> = board.lanes.iter().map(waiting).collect();
     for (lane, keys) in board.lanes.iter_mut().zip(waiting) {
         lane.waiting = keys;
     }
-    let below: Vec<u32> = board.lanes.iter().map(|l| board.asking_rows(snap, l, now).len() as u32).collect();
+    let covered: HashSet<_> = board.lanes.iter().flat_map(|l| &l.more).map(|(p, _)| p).collect();
+    let waiting: HashSet<_> = board.lanes.iter().flat_map(|l| &l.waiting).collect();
+    let shown: HashSet<_> =
+        board.lanes.iter().filter(|l| !dark(snap, &l.machine)).flat_map(|l| l.cells.iter().flatten()).collect();
+    let below: Vec<u32> = board
+        .lanes
+        .iter()
+        .map(|lane| {
+            lane.cells
+                .iter()
+                .flatten()
+                .filter(|p| !covered.contains(*p))
+                .flat_map(|p| board.under(p))
+                .filter(|k| asking.contains(k.as_str()) && !shown.contains(*k) && !waiting.contains(*k))
+                .count() as u32
+        })
+        .collect();
     for (lane, n) in board.lanes.iter_mut().zip(below) {
         lane.rows_asking = n;
     }
@@ -475,12 +501,15 @@ fn place(
         }
     }
     // Asking, working, then the newest. Working ones keep one order, or they'd trade places all day.
-    let rank = |s: &Session| sub_rank(s, now);
-    for list in subs.values_mut() {
-        list.sort_by(|a, b| {
-            let by_age = if rank(a) == 2 { b.active.total_cmp(&a.active) } else { std::cmp::Ordering::Equal };
-            rank(a).cmp(&rank(b)).then(by_age).then(a.key.cmp(&b.key))
+    for list in subs.values_mut().filter(|list| list.len() > 1) {
+        let mut ranked: Vec<_> = list.iter().map(|&s| (sub_rank(s, now), s)).collect();
+        ranked.sort_unstable_by(|(ra, a), (rb, b)| {
+            let by_age = if *ra == 2 { b.active.total_cmp(&a.active) } else { std::cmp::Ordering::Equal };
+            ra.cmp(rb).then(by_age).then(a.key.cmp(&b.key))
         });
+        for (slot, (_, s)) in list.iter_mut().zip(ranked) {
+            *slot = s;
+        }
     }
     // A chat is as recent as the newest of its sub-chats, so it stays on the board while they do.
     let last = |s: &Session| subs.get(&s.key).into_iter().flatten().map(|x| x.active).fold(s.active, f64::max);
@@ -923,6 +952,25 @@ mod tests {
     }
 
     #[test]
+    fn large_tree_counts_match_individual_rows() {
+        let mut s = snap(&[("studio", "boss", "working", 1., None), ("studio", "sub", "needs", 2., BOSS)]);
+        let sessions = &mut s.machines.iter_mut().find(|m| m.name == "studio").unwrap().sessions;
+        let child = sessions.iter().find(|c| c.sid == "sub").unwrap().clone();
+        sessions.retain(|c| c.sid != "sub");
+        for i in 0..999 {
+            let mut c = child.clone();
+            c.sid = format!("child{i}");
+            c.key = format!("studio:{}", c.sid);
+            sessions.push(c);
+        }
+        let board = on(&s);
+        assert_eq!(board.under("studio:boss").len(), 999);
+        for lane in &board.lanes {
+            assert_eq!(lane.rows_asking as usize, board.asking_rows(&s, lane, NOW).len());
+        }
+    }
+
+    #[test]
     fn six_old_questions_stay_in_needs_you_once() {
         let chats = ["a", "b", "c", "d", "e", "f"].map(|id| ("studio", id, "needs", 300_000., None));
         let s = snap(&chats);
@@ -1041,6 +1089,9 @@ mod tests {
             let b = build(&s, NOW, &HashSet::new(), only);
             assert_eq!(b.under("studio:boss"), ["laptop:ask", "laptop:run", "laptop:idle"]);
             assert_eq!(b.column_counts, [1, 0, 0, 0, 1]);
+            for lane in &b.lanes {
+                assert_eq!(lane.rows_asking as usize, b.asking_rows(&s, lane, NOW).len());
+            }
             assert_eq!(b.lanes.iter().map(|l| l.quiet_shown).sum::<usize>(), 1);
         }
         let mut chats = vec![("studio", "boss", "quiet", 1., None), ("laptop", "idle", "quiet", 2., BOSS)];

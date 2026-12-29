@@ -134,21 +134,7 @@ fn destination_lock(dest: &Path) -> Result<std::fs::File, String> {
     let mut h = DefaultHasher::new();
     dest.hash(&mut h);
     let path = std::env::temp_dir().join(format!("switchboard-install-{:016x}.lock", h.finish()));
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .map_err(|e| format!("Couldn't lock the installation folder. {e}"))?;
-    // A program being started holds a copy of every open file for a moment, also of a lock just let go.
-    for _ in 0..20 {
-        if lock.try_lock().is_ok() {
-            return Ok(lock);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    Err("Another installer may be using this folder. Try again when it finishes.".into())
+    sb_core::hostsetup::rollback::installation_lock(&path)
 }
 
 /// Puts back an app that an install which was cut short (a crash, the power) left moved aside with nothing in its

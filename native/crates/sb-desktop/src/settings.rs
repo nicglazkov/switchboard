@@ -481,6 +481,7 @@ impl SettingsView {
         let app = app.clone();
         let retry = state.prefs_failed.then(|| {
             ui::line_btn(t, id, 28.)
+                .aria_label("Try again")
                 .child("Try again")
                 .on_click(move |_, _, cx| {
                     app.update(cx, |st, cx| {
@@ -1235,14 +1236,16 @@ impl SettingsView {
                     crate::theme::save_look_here(cx, |s| s.term_size = Some(next));
                 }))
         };
-        let mut cursors = ui::seg_box(t);
+        let mut cursors = ui::seg_box(t).max_w_full().flex_wrap();
         for (i, (v, label)) in [("block", "Block"), ("bar", "Bar"), ("underline", "Underline")].into_iter().enumerate()
         {
-            cursors = cursors.child(ui::seg_btn(t, ("st-cur", i), look.cursor == v, false).child(label).on_click(
-                cx.listener(move |_, _: &ClickEvent, _, cx| {
-                    crate::theme::save_look(cx, |s| s.term_cursor = Some(v.to_string()))
-                }),
-            ));
+            cursors = cursors.child(
+                ui::seg_btn(t, ("st-cur", i), look.cursor == v, false).aria_label(label).child(label).on_click(
+                    cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        crate::theme::save_look(cx, |s| s.term_cursor = Some(v.to_string()))
+                    }),
+                ),
+            );
         }
         let blink = look.blink;
         let close_stops = self.app.read(cx).close_stops_on();
@@ -1384,38 +1387,42 @@ impl SettingsView {
             let p = app.prefs.as_ref()?;
             (p.auto_stop_h?, p.cmd_stop_h)
         };
-        let mut seg = ui::seg_box(t);
+        let mut seg = ui::seg_box(t).max_w_full().flex_wrap();
         let lit = wait_choice(&IDLE_STOP_CHOICES, hours);
         for (i, (h, label)) in IDLE_STOP_CHOICES.into_iter().enumerate() {
-            seg = seg.child(ui::seg_btn(t, ("st-idle-stop", i), lit == Some(i), false).child(label).on_click(
-                cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.save_field(
-                        serde_json::json!({"auto_stop_h": h}),
-                        Some(h),
-                        |p| Some(&mut p.auto_stop_h),
-                        Some("Saved"),
-                        cx,
-                    )
-                }),
-            ));
-        }
-        let mut rows = vec![Self::crow_under(t, "Put idle chats to sleep", IDLE_STOP_NOTE, seg.into_any_element())];
-        // Newer: a server that does not send it does not do it, so it is not shown.
-        if let Some(cmd_hours) = cmd_hours {
-            let mut seg = ui::seg_box(t);
-            let lit = wait_choice(&CMD_STOP_CHOICES, cmd_hours);
-            for (i, (h, label)) in CMD_STOP_CHOICES.into_iter().enumerate() {
-                seg = seg.child(ui::seg_btn(t, ("st-cmd-stop", i), lit == Some(i), false).child(label).on_click(
+            seg = seg.child(
+                ui::seg_btn(t, ("st-idle-stop", i), lit == Some(i), false).aria_label(label).child(label).on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.save_field(
-                            serde_json::json!({"cmd_stop_h": h}),
+                            serde_json::json!({"auto_stop_h": h}),
                             Some(h),
-                            |p| Some(&mut p.cmd_stop_h),
+                            |p| Some(&mut p.auto_stop_h),
                             Some("Saved"),
                             cx,
                         )
                     }),
-                ));
+                ),
+            );
+        }
+        let mut rows = vec![Self::crow_under(t, "Put idle chats to sleep", IDLE_STOP_NOTE, seg.into_any_element())];
+        // Newer: a server that does not send it does not do it, so it is not shown.
+        if let Some(cmd_hours) = cmd_hours {
+            let mut seg = ui::seg_box(t).max_w_full().flex_wrap();
+            let lit = wait_choice(&CMD_STOP_CHOICES, cmd_hours);
+            for (i, (h, label)) in CMD_STOP_CHOICES.into_iter().enumerate() {
+                seg = seg.child(
+                    ui::seg_btn(t, ("st-cmd-stop", i), lit == Some(i), false).aria_label(label).child(label).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.save_field(
+                                serde_json::json!({"cmd_stop_h": h}),
+                                Some(h),
+                                |p| Some(&mut p.cmd_stop_h),
+                                Some("Saved"),
+                                cx,
+                            )
+                        }),
+                    ),
+                );
             }
             rows.push(Self::crow_under(
                 t,
@@ -1767,6 +1774,7 @@ impl SettingsView {
                 ui::primary_btn(t, ids.1, 32.)
                     .px(px(12.))
                     .text_size(ui::font(13.))
+                    .aria_label("Save")
                     .child("Save")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_edit(cx))),
             )
@@ -1950,14 +1958,14 @@ impl SettingsView {
                 .child(el)
         };
         if self.adding {
-            let mut oss = ui::seg_box(t);
+            let mut oss = ui::seg_box(t).max_w_full().flex_wrap();
             for (i, (v, l)) in [("mac", "macOS"), ("linux", "Linux"), ("windows", "Windows")].into_iter().enumerate() {
-                oss = oss.child(ui::seg_btn(t, ("st-os", i), self.add_os == v, false).child(l).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| {
+                oss = oss.child(ui::seg_btn(t, ("st-os", i), self.add_os == v, false).aria_label(l).child(l).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.add_os = v;
                         cx.notify();
-                    },
-                )));
+                    }),
+                ));
             }
             body = body.child(
                 div()
@@ -2013,6 +2021,7 @@ impl SettingsView {
                                 ui::primary_btn(t, "st-add-go", 32.)
                                     .px(px(14.))
                                     .text_size(ui::font(13.))
+                                    .aria_label("Add computer")
                                     .child("Add computer")
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.add(cx))),
                             ),
@@ -2030,6 +2039,7 @@ impl SettingsView {
                             .px(px(14.))
                             .text_size(ui::font(13.))
                             .child(ui::icon("plus", 14., t.on_accent))
+                            .aria_label("Add a computer")
                             .child("Add a computer")
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| crate::files::open_pair(cx))),
                     )
@@ -2037,6 +2047,7 @@ impl SettingsView {
                         ui::line_btn(t, "st-ssh", 34.)
                             .px(px(14.))
                             .text_size(ui::font(13.))
+                            .aria_label("Add over SSH")
                             .child("Add over SSH")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.adding = true;
@@ -2088,6 +2099,7 @@ impl SettingsView {
                         ui::line_btn(t, "st-srv-add", 32.)
                             .px(px(12.))
                             .text_size(ui::font(13.))
+                            .aria_label("Add address")
                             .child("Add address")
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_address(window, cx))),
                     ),
@@ -2244,11 +2256,16 @@ impl SettingsView {
                             None => t.faint,
                         })),
                 )
-                .child(ui::line_btn(t, "st-rename", 30.).px(px(12.)).text_size(ui::font(13.)).child("Rename").on_click(
-                    cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.start_edit(Edit::Name(n1.clone()), label.clone(), window, cx)
-                    }),
-                ))
+                .child(
+                    ui::line_btn(t, "st-rename", 30.)
+                        .px(px(12.))
+                        .text_size(ui::font(13.))
+                        .aria_label("Rename")
+                        .child("Rename")
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.start_edit(Edit::Name(n1.clone()), label.clone(), window, cx)
+                        })),
+                )
                 .into_any_element()
         };
         let mut body = div().flex().flex_col().child(div().mb(px(10.)).ml(px(-8.)).child(back)).child(title);
@@ -2364,12 +2381,15 @@ impl SettingsView {
         body = body.child(Self::group(t, "About this computer", None, about));
 
         let target = name.clone();
-        body = body.child(ui::line_btn(t, "computer-setup", 30.).child("Preview shared setup").on_click(cx.listener(
-            move |this, _: &ClickEvent, _, cx| {
-                this.shared.setup = Some(target.clone());
-                this.go(Section::SharedFiles, cx);
-            },
-        )));
+        body = body.child(
+            ui::line_btn(t, "computer-setup", 30.)
+                .aria_label("Preview shared setup")
+                .child("Preview shared setup")
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.shared.setup = Some(target.clone());
+                    this.go(Section::SharedFiles, cx);
+                })),
+        );
         // Install, Update, Sign in
         body = body.children(self.agents_group(t, &name, cx));
         body = body.children(self.subs_group(t, &m, cx));
@@ -2703,6 +2723,7 @@ impl SettingsView {
                                 ui::line_btn(t, "st-root-pick", 30.)
                                     .px(px(12.))
                                     .text_size(ui::font(13.))
+                                    .aria_label("Choose")
                                     .child("Choose")
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         this.browse(n2.clone(), String::new(), cx)
@@ -2869,6 +2890,7 @@ impl SettingsView {
                         ui::primary_btn(t, "st-pick-use", 30.)
                             .px(px(12.))
                             .text_size(ui::font(13.))
+                            .aria_label("Use this folder")
                             .child("Use this folder")
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.use_folder(m3.clone(), pick2.clone(), cx)
@@ -3039,6 +3061,7 @@ impl SettingsView {
                     ui::line_btn(t, "st-extra-add", 32.)
                         .px(px(12.))
                         .text_size(ui::font(13.))
+                        .aria_label("Add capability")
                         .child("Add capability")
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_extra(window, cx))),
                 ),
@@ -3212,7 +3235,7 @@ impl SettingsView {
         let app = self.app.read(cx);
         let model = app.prefs.as_ref().map(|p| p.summary_model.as_deref().unwrap_or("opus"));
         let presets = app.prefs.as_ref().map(|p| p.presets.as_slice()).unwrap_or_default();
-        let mut seg = ui::seg_box(t);
+        let mut seg = ui::seg_box(t).max_w_full().flex_wrap();
         // The server takes these two (server.py SUMMARY_MODELS); each shows while the machines' Claude Code offers it,
         // by the name of the version it points at today ("Opus 5.5").
         let menu = app.model_menu();
@@ -3226,8 +3249,10 @@ impl SettingsView {
             .collect();
         for (i, (v, l)) in offered.into_iter().enumerate() {
             let about = menu.iter().find(|m| m.id == v).and_then(|m| m.about.as_ref());
-            let btn = ui::seg_btn(t, ("st-sum", i), model == Some(v), false).child(l.clone()).on_click(cx.listener(
-                move |this, _: &ClickEvent, _, cx| {
+            let btn = ui::seg_btn(t, ("st-sum", i), model == Some(v), false)
+                .aria_label(l.clone())
+                .child(l.clone())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.save_field(
                         serde_json::json!({"summary_model": v}),
                         Some(v.to_string()),
@@ -3235,8 +3260,7 @@ impl SettingsView {
                         Some("Saved"),
                         cx,
                     )
-                },
-            ));
+                }));
             seg = seg.child(crate::modelcard::with_card(
                 btn,
                 ("st-sum-card", i),
@@ -3636,6 +3660,13 @@ impl SettingsView {
         busy: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let name = match id {
+            "bud-daily" => "daily budget",
+            "bud-five" => "5-hour cap",
+            "bud-hdaily" => "daily hard limit",
+            "bud-hfive" => "5-hour hard limit",
+            _ => "budget",
+        };
         let send = move |this: &mut Self, nv: Option<f64>, cx: &mut Context<Self>| {
             this.app.update(cx, |s, cx| s.budget_op(mk(nv), cx))
         };
@@ -3644,7 +3675,10 @@ impl SettingsView {
             let (dn, up) = pct_steps(x, step);
             let btn = |sfx: &str, label: &'static str, off: bool| {
                 ui::seg_btn(t, SharedString::from(format!("{id}-{sfx}")), false, off || busy)
-                    .w(px(28.))
+                    .aria_label(format!("{} {name}", if sfx == "dn" { "Decrease" } else { "Increase" }))
+                    .role(gpui::Role::Button)
+                    .px(px(0.))
+                    .w(ui::font(28.))
                     .justify_center()
                     .text_size(ui::font(15.))
                     .child(label)
@@ -3657,7 +3691,7 @@ impl SettingsView {
                     )
                     .child(
                         div()
-                            .w(px(58.))
+                            .w(ui::font(58.))
                             .text_center()
                             .text_size(ui::font(13.))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -3676,7 +3710,7 @@ impl SettingsView {
         let on = v.is_some();
         row.child(
             ui::switch(t, SharedString::from(format!("{id}-sw")), on, busy)
-                .aria_label(format!("Enable {id}"))
+                .aria_label(format!("Enable {name}"))
                 .on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| send(this, if on { None } else { Some(def) }, cx)),
                 ),
@@ -3764,6 +3798,7 @@ impl SettingsView {
                         ui::line_btn(t, "bud-unlift", 30.)
                             .px(px(12.))
                             .text_size(ui::font(13.))
+                            .aria_label("Restore hard limit")
                             .child("Restore hard limit")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.app.update(cx, |s, cx| s.budget_op(serde_json::json!({"op": "unlift"}), cx))
@@ -3816,6 +3851,7 @@ impl SettingsView {
                         ui::primary_btn(t, "bud-lift", 32.)
                             .px(px(14.))
                             .text_size(ui::font(13.))
+                            .aria_label("Lift hard limit until midnight")
                             .child("Lift hard limit until midnight")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.app.update(cx, |s, cx| s.budget_op(serde_json::json!({"op": "lift"}), cx))
@@ -4088,6 +4124,94 @@ impl SettingsView {
     }
 
     #[cfg(unix)]
+    fn check_helper_removal(&mut self, plan: crate::removal::Review, cx: &mut Context<Self>) {
+        use crate::removal::{HelperCheck, check_helpers, needs_helpers, remove_helpers};
+        let app = self.app.read(cx);
+        let core = app.core.clone();
+        let home = app.chat_home();
+        let local = app.keys.node.as_ref().and_then(|n| n.machine.clone());
+        self.removal.busy = true;
+        self.removal.note = "Checking helpers and waiting work…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let saved = plan.clone();
+            let machine = local.clone();
+            let (prepared, board) = cx
+                .background_executor()
+                .spawn(async move {
+                    let prepared = check_helpers(&saved);
+                    let board = if prepared.is_ok() { core.removal_board(machine.as_deref()).ok() } else { None };
+                    (prepared, board)
+                })
+                .await;
+            let proceed = this.update(cx, |v, cx| {
+                cx.notify();
+                let app = v.app.read(cx);
+                let r = &mut v.removal;
+                let previous = r.confirmation.take();
+                r.busy = false;
+                let (_, settings) = match &prepared {
+                    Ok(pair) => pair,
+                    Err(note) => {
+                        r.note = note.clone();
+                        r.plan = None;
+                        return false;
+                    }
+                };
+                let name = local.as_deref();
+                let unchecked = !board.as_ref().is_some_and(|(_, complete)| *complete);
+                let check = HelperCheck { home, local: local.clone(), settings: settings.clone(), unchecked };
+                if app.chat_home() != check.home
+                    || app.keys.node.as_ref().and_then(|n| n.machine.as_deref()) != name
+                    || r.plan.as_ref() != Some(&plan)
+                    || previous.as_ref().is_some_and(|old| {
+                        old.home != check.home || old.local != local || old.settings != check.settings
+                    })
+                {
+                    r.note = "The home or settings changed, so review removal again.".into();
+                    r.plan = None;
+                } else if !app.delivering.is_empty()
+                    || app.jobs.iter().any(|j| !j.state.finished())
+                    || app.settings.unsent.iter().any(|message| message.why.is_none())
+                    || board.as_ref().is_some_and(|(b, _)| needs_helpers(b, name))
+                    || needs_helpers(&app.snap, name)
+                {
+                    r.note = "Check active chats, waiting work and unsent messages before reviewing removal again.".into();
+                    r.plan = None;
+                } else if previous.is_none_or(|old| unchecked && !old.unchecked) {
+                    r.note = if unchecked {
+                        "Couldn’t verify waiting work for this computer at home. Remove helpers using local checks only?"
+                    } else {
+                        "Check that no other device is starting work here before you confirm."
+                    }.into();
+                    r.confirmation = Some(check);
+                } else {
+                    r.busy = true;
+                    r.note = "Removing helpers…".into();
+                    return true;
+                }
+                false
+            });
+            if !matches!(proceed, Ok(true)) {
+                return;
+            }
+            let result = cx
+                .background_executor()
+                .spawn(async move { prepared.and_then(|ready| remove_helpers(&plan, ready)) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.removal.busy = false;
+                v.removal.plan = None;
+                v.removal.note = result.err().unwrap_or_else(|| {
+                    "Helper removal finished. Review the remaining files before removing the app.".into()
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(unix)]
     fn removal_panel(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
         let r = &self.removal;
         let mut box_ = div().mt(px(18.)).flex().flex_col().items_start().gap(px(10.)).text_color(t.ink);
@@ -4130,7 +4254,46 @@ impl SettingsView {
             box_ = box_.child(ui::wrap(line.clone()).text_size(ui::font(13.)));
         }
         for item in &plan.files.keep {
-            box_ = box_.child(ui::wrap(item.path.display().to_string()).text_size(ui::font(13.)));
+            let line = format!("{}\n{}", item.what.label(), item.path.display());
+            box_ = box_.child(ui::wrap(line).text_size(ui::font(13.)));
+        }
+        for (index, folder) in crate::removal::kept_folders(plan).into_iter().enumerate() {
+            let title = format!("Open {}", folder.display());
+            box_ = box_.child(
+                ui::line_btn(t, SharedString::from(format!("kept-folder-{index}")), 32.)
+                    .aria_label(title.clone())
+                    .child(title)
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        if !cfg!(any(test, feature = "shots")) && folder.is_dir() {
+                            cx.open_with_system(&folder);
+                        }
+                    })),
+            );
+        }
+        if let Some(parts) = &plan.helpers {
+            let confirmation = r.confirmation.clone();
+            let confirm = confirmation.is_some();
+            let label = match &r.confirmation {
+                Some(check) if check.unchecked => "Remove after local checks only",
+                Some(_) => "Confirm helper removal",
+                None => "Remove matching helpers",
+            };
+            let reviewed = plan.clone();
+            box_ = box_
+                .child(ui::wrap("Optional step before moving the app to the Trash"))
+                .child(ui::wrap(parts.description()))
+                .child(ui::line_btn(t, "remove-helpers", 34.).aria_label(label).child(label).on_click(cx.listener(
+                    move |v, _: &ClickEvent, _, cx| {
+                        let r = &mut v.removal;
+                        if r.busy || r.plan.as_ref() != Some(&reviewed) || r.confirmation != confirmation {
+                            return;
+                        }
+                        v.check_helper_removal(reviewed.clone(), cx);
+                    },
+                )));
+            if confirm {
+                return box_.child(choose("keep", "Cancel")).into_any_element();
+            }
         }
         let plan = plan.clone();
         box_.child(choose("keep", "Cancel"))
@@ -4139,7 +4302,8 @@ impl SettingsView {
                     .aria_label("Move app to Trash and quit")
                     .child("Move app to Trash and quit")
                     .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
-                        if v.removal.busy || v.removal.plan.as_ref() != Some(&plan) {
+                        if v.removal.busy || v.removal.confirmation.is_some() || v.removal.plan.as_ref() != Some(&plan)
+                        {
                             return;
                         }
                         v.removal.busy = true;
@@ -4201,6 +4365,7 @@ impl SettingsView {
                     ui::line_btn(t, "st-upd-retry", 32.)
                         .px(px(12.))
                         .text_size(ui::font(13.))
+                        .aria_label("Offer this version again")
                         .child("Offer this version again")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.app.update(cx, |s, cx| s.retry_rolled_back(cx))

@@ -703,14 +703,16 @@ impl BoardView {
                     .flex_col()
                     .gap(px(12.))
                     .child(ui::wrap(e.clone()).text_size(crate::ui::font(13.)).text_color(t.bad))
-                    .child(ui::line_btn(&t, "fl-retry", 30.).child("Reload flags").on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
-                            if let Some(d) = this.flags.as_mut() {
-                                d.stage = Stage::Load;
-                            }
-                            this.flags_load(false, cx);
-                        },
-                    ))),
+                    .child(
+                        ui::line_btn(&t, "fl-retry", 30.).aria_label("Reload flags").child("Reload flags").on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                if let Some(d) = this.flags.as_mut() {
+                                    d.stage = Stage::Load;
+                                }
+                                this.flags_load(false, cx);
+                            }),
+                        ),
+                    ),
                 _ => ui::loading(&t, "fl-load", "Reading what it runs with").p(px(20.)),
             };
             return div().size_full().flex().flex_col().child(head).child(body).into_any_element();
@@ -1202,7 +1204,7 @@ impl BoardView {
         let primary = |id: &'static str, label: String| {
             ui::primary_btn(&t, id, 34.).px(px(14.)).text_size(crate::ui::font(13.)).child(label)
         };
-        let back = ui::line_btn(&t, "fl-back", 34.).px(px(14.)).child("Back").on_click(cx.listener(
+        let back = ui::line_btn(&t, "fl-back", 34.).px(px(14.)).aria_label("Back").child("Back").on_click(cx.listener(
             |this, _: &ClickEvent, _, cx| {
                 if let Some(d) = this.flags.as_mut() {
                     d.stage = Stage::Edit;
@@ -1230,12 +1232,12 @@ impl BoardView {
                     t.ink2,
                 ))
                 .child(div().flex().justify_end().child(
-                    ui::line_btn(&t, "fl-done", 34.).px(px(14.)).child("Close").on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
+                    ui::line_btn(&t, "fl-done", 34.).px(px(14.)).aria_label("Close").child("Close").on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.flags = None;
                             cx.notify();
-                        },
-                    )),
+                        }),
+                    ),
                 )),
             Stage::Cmd { cmd, err } => {
                 let cmd2 = cmd.clone();
@@ -1275,10 +1277,13 @@ impl BoardView {
                 .child(div().flex().justify_end().child(back)),
             Stage::Error(e) => foot.child(note(e.clone(), t.bad)).child(div().flex().justify_end().child(back)),
             Stage::Load | Stage::Edit if n == 0 => foot.child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .child(ui::line_btn(&t, "fl-none", 34.).px(px(14.)).opacity(0.6).child("No changes to apply")),
+                div().flex().justify_end().child(
+                    ui::line_btn(&t, "fl-none", 34.)
+                        .px(px(14.))
+                        .opacity(0.6)
+                        .aria_label("No changes to apply")
+                        .child("No changes to apply"),
+                ),
             ),
             Stage::Load | Stage::Edit => {
                 let p = plan.cloned().unwrap_or_default();

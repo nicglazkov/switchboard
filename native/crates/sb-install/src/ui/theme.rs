@@ -14,6 +14,7 @@ pub const R_CTRL: f32 = 7.;
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     pub dark: bool,
+    pub still: bool,
     pub bg: Hsla,
     pub panel: Hsla,
     pub panel3: Hsla,
@@ -46,6 +47,7 @@ fn ca(hex: u32) -> Hsla {
 impl Theme {
     pub fn dark() -> Theme {
         Theme {
+            still: false,
             dark: true,
             bg: c(0x121416),
             panel: c(0x1D2125),
@@ -72,6 +74,7 @@ impl Theme {
 
     pub fn light() -> Theme {
         Theme {
+            still: false,
             dark: false,
             bg: c(0xF4F5F5),
             panel: c(0xFFFFFF),

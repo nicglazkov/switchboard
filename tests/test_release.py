@@ -724,12 +724,18 @@ if '--snapshot' in sys.argv:
         finally:
             signal.signal(signal.SIGHUP, was_hup)
         self.addCleanup(lambda: (self.end(p), p.wait(), p.stderr.close()))
-        until = time.time() + 90
-        while not (waits.exists() and waits.read_text().endswith('\n')):
-            self.assertTrue(p.poll() is None and time.time() < until, 'it never got there')
+        until = time.monotonic() + 90
+        while True:
+            try:
+                record = waits.read_text()
+            except FileNotFoundError:
+                record = ''
+            if record.endswith('\n'):
+                break
+            self.assertTrue(p.poll() is None and time.monotonic() < until, 'it never got there')
             time.sleep(0.05)
         self.fail.unlink()
-        return p, [int(x) for x in waits.read_text().split()]
+        return p, [int(x) for x in record.split()]
 
     def end(self, p):
         try:
@@ -757,8 +763,8 @@ if '--snapshot' in sys.argv:
                     continue
                 self.assertEqual(p.returncode, 1)
                 self.assertIn('Run the same command again', p.stderr.read())
-                until = time.time() + 10
-                while any(self.runs(x) for x in programs) and time.time() < until:
+                until = time.monotonic() + 10
+                while any(self.runs(x) for x in programs) and time.monotonic() < until:
                     time.sleep(0.05)
                 self.assertEqual([x for x in programs if self.runs(x)], [])  # what it started has ended too
                 self.assertFalse((self.there / 'src/switchboard-release.lock').exists())

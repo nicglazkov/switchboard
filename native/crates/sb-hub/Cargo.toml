@@ -29,4 +29,5 @@ alacritty_terminal.workspace = true
 futures-util = "=0.3.34"
 
 [dev-dependencies]
+tokio = { version = "=1.53.3", features = ["test-util", "io-util"] }
 tokio-tungstenite = "=0.29.0"

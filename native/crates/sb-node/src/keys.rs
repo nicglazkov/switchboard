@@ -836,7 +836,7 @@ fn inside<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// How often a port to the home computer that another program has is tried again.
-const PORT_AGAIN: Duration = Duration::from_secs(5);
+const PORT_AGAIN: Duration = if cfg!(test) { Duration::from_millis(250) } else { Duration::from_secs(5) };
 
 /// How often a computer that is not home asks the home computer for its list of devices.
 fn pull_due(generation: u64, attempted: u64, elapsed: Option<Duration>, every: Duration) -> bool {
@@ -871,7 +871,7 @@ const REDATE_AFTER: Duration = Duration::from_secs(600);
 const REDATE_AFTER: Duration = Duration::from_secs(2);
 
 /// How often home asks the hub again to forget a computer that was removed.
-const FORGET_EVERY: Duration = Duration::from_secs(5);
+const FORGET_EVERY: Duration = if cfg!(test) { Duration::from_millis(250) } else { Duration::from_secs(5) };
 
 fn print_of(role: &Role, relay: &Option<String>) -> String {
     match role {
@@ -1539,7 +1539,8 @@ impl Shared {
                             first_look.send_replace(true);
                         }
                         if round == 0 {
-                            tokio::time::sleep(Duration::from_secs(3)).await; // (the computers link again first)
+                            let pause = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(3) };
+                            tokio::time::sleep(pause).await; // (the computers link again first)
                         }
                         round = round.wrapping_add(1);
                         me.walk(&r).await;
@@ -2780,9 +2781,19 @@ impl Shared {
                  (the home computer's status shows it).",
             );
         }
-        let ep = LinkEndpoint::bind(&key, self.options(&peer.relay, false, false), Arc::new(Nobody))
-            .await
-            .map_err(|e| Refusal::new("endpoint", format!("The endpoint couldn't start ({e}).")))?;
+        // (a program started a moment ago holds a copy of the old endpoint's socket until it runs, so the port can
+        // stay taken for some milliseconds after that endpoint closed)
+        let mut tries = 0;
+        let ep = loop {
+            match LinkEndpoint::bind(&key, self.options(&peer.relay, false, false), Arc::new(Nobody)).await {
+                Ok(ep) => break ep,
+                Err(_) if tries < 10 => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => return no("endpoint", &format!("The endpoint couldn't start ({e}).")),
+            }
+        };
         let about = About {
             name: name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
                 let h = crate::hostname_label();

@@ -45,11 +45,11 @@ case "$*" in  # looking changes nothing, and neither does a start that launchd r
   print*|"--user show"*) n=none ;;
   bootstrap*) ! grep -q leaving "$FAKE_RUN/$(basename "$3" .plist)" || n=none ;;
 esac
-[ -n "$n" ] || { n=$(($(cat "$FAKE_RUN/step" 2>/dev/null) + 1)); echo "$n" > "$FAKE_RUN/step"; }
-lead=$(ps -o pgid= -p $$ | tr -d ' ')
+[ -n "$n" ] || { read -r n 2>/dev/null < "$FAKE_RUN/step" || :; n=$((n + 1)); echo "$n" > "$FAKE_RUN/step"; }
 if [ "$n" = "$KILL_AT" ]; then
+  lead=$(ps -o pgid= -p $$ | tr -d ' ')
   case "$(ps -o args= -p "$lead")" in *install-server.sh*)
-    echo "$(basename "$0") $*" > "$FAKE_RUN/killed"
+    echo "${0##*/} $*" > "$FAKE_RUN/killed"
     kill -9 "$lead"
     %s ;;
   esac
@@ -57,7 +57,7 @@ fi
 now() { echo "up $(cat "$HOME/.local/share/switchboard/app/VERSION" 2>/dev/null)"; }
 """
 STEP_FILE = STEP % 'exit 1' + '''case "${FAKE_FAIL:+$*}" in *"$FAKE_FAIL") [ -z "$FAKE_FAIL" ] || { echo "No space left on device" >&2; exit 1; } ;; esac
-PATH=/usr/bin:/bin; exec "$(basename "$0")" "$@"
+PATH=/usr/bin:/bin; exec "${0##*/}" "$@"
 '''
 STEP_SYSTEMCTL = STEP % ':' + """[ "$FAKE_MODE" = systemd ] || exit 1
 f="$FAKE_RUN/${3:-}"
@@ -71,7 +71,7 @@ exit 0
 """
 # A stopped part takes 25 looks to go, more than `switchboard start` waits and less than `start --missing` does (as launchd's
 # 20 seconds), and launchd refuses it until then.
-STEP_LAUNCHCTL = STEP % ':' + """n=$(basename "${3:-$2}" .plist); [ "$1" != kickstart ] || n=$(basename "$3")
+STEP_LAUNCHCTL = STEP % ':' + """n=${3:-$2}; n=${n##*/}; [ "$1" = kickstart ] || n=${n%.plist}
 f="$FAKE_RUN/$n"; read -r is left < "$f"
 gone() {
   [ "$is" = leaving ] || return
@@ -89,6 +89,11 @@ case "$1" in
   kickstart) [ "$is" = up ] || exit 3 ;;
 esac
 exit 0
+"""
+# Mock services advance one step per status call. Honor zero retry sleeps there.
+STEP_SLEEP = """#!/bin/sh
+case "$FAKE_MODE:$1" in launchd:0|systemd:0) exit 0 ;; esac
+exec /bin/sleep 0.02
 """
 WAITING_SERVER = """import os, time
 open(os.path.join(os.environ['FAKE_RUN'], 'server'), 'w').write('up ' + VERSION)
@@ -113,7 +118,7 @@ class KilledInstallerTest(scripts.Scripts):
             self.shim(name, STEP_FILE)
         self.shim('systemctl', STEP_SYSTEMCTL)
         self.shim('launchctl', STEP_LAUNCHCTL)
-        self.shim('sleep', '#!/bin/sh\nPATH=/usr/bin:/bin; exec sleep 0.02\n')
+        self.shim('sleep', STEP_SLEEP)
         self.old = self.kit('1.0.0', WAITING_SERVER).parents[2]
         new = self.kit('2.0.0', WAITING_SERVER).parents[2]
         (new / 'native' / 'dist').mkdir()
@@ -126,6 +131,7 @@ class KilledInstallerTest(scripts.Scripts):
             t.add(new, 'kit')
         self.tool = self.tmp / 'updater.py'
         self.tool.write_text(UPDATER)
+        (self.tmp / 'answer').write_text('ok')
 
     def parts(self, home):
         """{pid: (parent's pid, command line)} of the processes that run from this home folder."""
@@ -150,7 +156,6 @@ class KilledInstallerTest(scripts.Scripts):
             (units / f'{n}{ext}').write_text('old')
             (run / n).write_text('up 1.0.0 (abc1234)\n')
         check = self.tmp / 'answer' if answers else self.tmp / 'none'
-        (self.tmp / 'answer').write_text('ok')
         ports = {f'SWITCHBOARD_{p}': str(self.port) for p in ('PORT', 'HUB_PORT', 'DOWNLOADS_PORT')}
         env = dict(self.env, HOME=str(home), FAKE_OS=system, FAKE_MODE=mode, FAKE_RUN=str(run), FAKE_UNITS=str(units),
                    FAKE_KIT=str(self.kit_file), KILL_AT='0', FAKE_FULL=full if full == 'full' else '',

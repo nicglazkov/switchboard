@@ -84,6 +84,19 @@ class BusyReportTest(unittest.TestCase):
         self.age(self.t, 3600)
         self.assertEqual(self.report(job)['pending'], ['background command'])
 
+    def test_same_output_id_in_two_job_folders_keeps_the_first_match(self):
+        base = Path(self.tmp) / 'tasks-root'
+        dirs = [base / 'c0ffee01-z', base / 'c0ffee01-a']
+        for d, age in zip(dirs, (5, 7200)):
+            path = d / 'tasks' / 'b1.output'
+            path.parent.mkdir(parents=True)
+            path.write_text('working')
+            self.age(path, age)
+        job = [dict(sessionId=SID, id='c0ffee01', kind='background', status='idle')]
+        roots = ([], [(base, *self.sb._task_index(dirs))])
+        with unittest.mock.patch.object(self.sb, '_task_roots', return_value=roots):
+            self.assertEqual(self.report(job)['commands'], ['background command'])
+
     def test_the_folders_are_listed_once_for_many_chats(self):
         # 2026-11-25: a temp folder with 109,000 entries was read twice per chat, 11 to 15 s for a list of 16
         self.sub('a1', 30)
@@ -391,6 +404,15 @@ class StopIfIdleTest(unittest.TestCase):
             self.age(f, age)
             r = self.stop()
             self.assertEqual((r['ok'], r['error']), (False, '1 subagent is still running.'), age)
+        self.assertEqual(self.stopped, [])
+
+    def test_cleanup_keeps_a_schedule_without_its_final_newline(self):
+        self.write(self.rows)
+        with open(self.t, 'a') as f:
+            f.write(json.dumps(self.tool('CronCreate')))
+        self.age(self.t, 3600)
+        self.assertTrue(self.sb.has_schedule(self.t))
+        self.assertFalse(self.stop()['ok'])
         self.assertEqual(self.stopped, [])
 
     def test_a_scheduled_task_keeps_it_until_it_is_taken_back(self):

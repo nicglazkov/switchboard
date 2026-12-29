@@ -220,6 +220,16 @@ class DaemonTest(SightBase):
             self.assertEqual(self.sb.launcher_daemon(me=me, sleep=sleep), 0)
         return slept
 
+    def test_idle_exit_removes_own_beat_on_each_platform_path(self):
+        for mac, win in ((True, False), (False, True), (False, False)):
+            with self.subTest(mac=mac, win=win), mock.patch.object(self.sb, 'IS_MAC', mac), mock.patch.object(self.sb, 'IS_WIN', win):
+                clock = [0.]
+                def drain():
+                    clock[0] += self.sb.LAUNCHER_IDLE_S // 2
+                with mock.patch.object(self.sb.time, 'monotonic', lambda: clock[0]):
+                    self.assertEqual(self.daemon(drain, ticks=4), [1])
+                self.assertFalse((self.q() / '.launcher').exists())
+
     def test_pending_question_keeps_the_same_launcher_until_clear(self):
         asks = self.q().parent / 'test-asks'
         asks.mkdir()

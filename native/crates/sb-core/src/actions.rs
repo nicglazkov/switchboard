@@ -354,7 +354,12 @@ pub fn for_session(s: &Session, snap: &Snapshot, now: f64) -> Vec<Action> {
             });
         } else if s.is_codex() {
             // Legacy fallback for helpers older than #173 that do not send `agent_features`.
-            items.retain(|x| !matches!(x.id, Fresh | Handoff | Attach | Keep | Open) && (move_ok || x.id != Continue));
+            items.retain(|x| match x.id {
+                Fresh => snap.can_start_fresh(s),
+                Handoff | Attach | Keep | Open => false,
+                Continue => move_ok,
+                _ => true,
+            });
             if !snap.can_fork_chat(s) {
                 items.retain(|x| x.id != Fork);
             }

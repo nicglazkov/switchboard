@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Harbor preview · @count chats</title>
+<style>
+body{font:1rem/1.5 system-ui;margin:auto;max-width:70rem;padding:1rem;color:#153249;background:#f4f9fd}
+nav{display:flex;gap:1rem;flex-wrap:wrap;align-items:center}
+a{color:#075799;padding:.5rem}
+#view{position:relative}
+img{width:100%;display:block;border-radius:1rem}
+#view a{position:absolute;transform:translate(-50%,-50%);padding:0;border-radius:50%}
+#view a:is(:hover,:focus-visible){outline:3px solid white;box-shadow:0 0 0 6px #07407c;z-index:1}
+#view a:is(:hover,:focus-visible)::after{content:attr(aria-label);position:absolute;bottom:110%;background:#153249;color:white;padding:.45rem;border-radius:.6rem;width:max-content;max-width:11rem}
+li{padding:.75rem;list-style:none;border-bottom:1px solid #abc}
+li:target{background:#ffedb2}
+ul{padding:0}
+</style>
+<nav aria-label="Sample fleet"><strong>Harbor preview</strong>
+<a href="harbor-preview-0.html">Empty</a><a href="harbor-preview-3.html">3 chats</a>
+<a href="harbor-preview-20.html">20 chats</a><a href="harbor-preview-100.html">100 chats</a></nav>
+<p>These are sample chats. Pick a ship or <a href="#list">go to the list</a> to see its status.</p>
+<div id="view" tabindex="-1"><img src="@image.png" alt="Harbor with @count sample chats">@pins</div>
+<h2 id="list" tabindex="-1">All chats (@count)</h2><ul>@rows</ul>
+</html>

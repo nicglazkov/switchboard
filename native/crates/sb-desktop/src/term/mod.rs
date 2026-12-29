@@ -1633,7 +1633,6 @@ impl TermTab {
         if epoch != self.epoch {
             return false;
         }
-        #[cfg(windows)]
         if let Some(notice) = self.pty.as_ref().and_then(local::Pty::take_interrupt_notice) {
             self.pending.push_back(notice);
         }
@@ -3710,7 +3709,7 @@ impl TermTab {
                     .id("term-colors-pop")
                     .absolute()
                     .right(px(10.))
-                    .bottom(px(ui::FOOTER + 6.))
+                    .bottom(ui::font(ui::FOOTER + 6.))
                     .w(px(440.))
                     .pb(px(8.))
                     .flex()
@@ -3758,10 +3757,10 @@ impl TermTab {
                     .child(line(
                         "Blink",
                         ui::seg_box(t)
-                            .child(ui::seg_btn(t, "blink-on", blink, false).child("On").on_click(cx.listener(|_, _: &gpui::ClickEvent, _, cx| {
+                            .child(ui::seg_btn(t, "blink-on", blink, false).aria_label("On").child("On").on_click(cx.listener(|_, _: &gpui::ClickEvent, _, cx| {
                                 crate::theme::save_look(cx, |s| s.term_blink = Some(true))
                             })))
-                            .child(ui::seg_btn(t, "blink-off", !blink, false).child("Off").on_click(cx.listener(|_, _: &gpui::ClickEvent, _, cx| {
+                            .child(ui::seg_btn(t, "blink-off", !blink, false).aria_label("Off").child("Off").on_click(cx.listener(|_, _: &gpui::ClickEvent, _, cx| {
                                 crate::theme::save_look(cx, |s| s.term_blink = Some(false))
                             })))
                             .into_any_element(),
@@ -3936,7 +3935,7 @@ impl TermTab {
         };
         div()
             .flex_none()
-            .h(px(ui::FOOTER))
+            .h(ui::font(ui::FOOTER))
             .flex()
             .items_center()
             .gap(px(12.))
@@ -3957,20 +3956,24 @@ impl TermTab {
                 // A local shell: this computer, and the program it runs.
                 Some(p) => d
                     .child(ui::icon("term", 14., t.dim))
-                    .child(div().flex_none().text_color(t.dim).child(label))
-                    .child(ui::num(p.program.clone(), 12., t.faint)),
+                    .child(ui::line(label).max_w(gpui::relative(0.22)).text_color(t.dim))
+                    .child(ui::num(p.program.clone(), 12., t.faint).flex_shrink(1.).min_w_0().truncate()),
                 None => d
                     .child(ui::machine_icon(&self.machine, 14., t.dim))
-                    .child(div().flex_none().text_color(t.dim).child(label)),
+                    .child(ui::line(label).max_w(gpui::relative(0.22)).text_color(t.dim)),
             })
             // The attach command and the grid size only mean something once it has been attached.
             .when(attached, |d| {
                 // (a Codex chat is attached through Switchboard's own tmux: there is no short command to show)
                 let codex = self.is_codex(cx);
-                d.when(codex, |d| d.child(ui::num("codex".to_string(), 12., t.faint)))
-                    .when_some(self.bg.clone().filter(|_| !codex), |d, b| {
-                        d.child(ui::num(format!("claude attach {b}"), 12., t.faint))
-                    })
+                d.when(codex, |d| d.child(ui::num("codex".to_string(), 12., t.faint))).when_some(
+                    self.bg.clone().filter(|_| !codex),
+                    |d, b| {
+                        d.child(
+                            ui::num(format!("claude attach {b}"), 12., t.faint).flex_shrink(1.).min_w_0().truncate(),
+                        )
+                    },
+                )
             })
             .child(ui::spacer())
             .children(self.size_chip(t, cx))
@@ -4151,6 +4154,7 @@ impl TermTab {
         };
         Some(
             div()
+                .id("chat-view-tabs")
                 .flex_none()
                 .flex()
                 .items_center()
@@ -4158,6 +4162,8 @@ impl TermTab {
                 .px(px(12.))
                 .py(px(4.))
                 .bg(t.bg)
+                .role(gpui::Role::TabList)
+                .aria_label("Chat view")
                 .child(button("Chat", true))
                 .child(button("Terminal", false))
                 .into_any_element(),
@@ -4174,6 +4180,13 @@ impl TermTab {
         } else {
             None
         }
+    }
+
+    pub(crate) fn owns_input(&self, owner: (gpui::EntityId, Option<u64>, sb_core::accounts::Agent), cx: &App) -> bool {
+        let (page, epoch, agent) = owner;
+        epoch == Some(self.epoch)
+            && self.visible_page().is_some_and(|p| p.entity_id() == page)
+            && self.is_codex(cx) == (agent == sb_core::accounts::Agent::Codex)
     }
 
     /// Recheck identity, input ownership and the actual screen after the asynchronous question check.
@@ -4241,8 +4254,16 @@ impl Render for TermTab {
             let question = self.question(&Theme::get(cx), cx);
             let source = self.find_source(cx);
             self.show_changes(None, cx);
-            let wait = self.conversation.as_ref().and_then(|_| self.chat_wait());
+            let wait = self.conversation.as_ref().and_then(|_| {
+                let codex = page.read(cx).agent == sb_core::accounts::Agent::Codex;
+                if self.chat(cx).is_some_and(|s| s.is_codex() != codex) {
+                    Some("The agent changed. Reopen the chat before sending.")
+                } else {
+                    self.chat_wait()
+                }
+            });
             page.update(cx, |p, _| {
+                p.terminal_epoch = Some(self.epoch);
                 p.terminal_wait = wait;
                 p.find = Some((self.find.clone(), source, 0.));
                 p.changes = Some(self.changes.clone());
@@ -4281,7 +4302,8 @@ impl Render for TermTab {
                 self.send(if focused { b"\x1b[I".to_vec() } else { b"\x1b[O".to_vec() });
             }
         }
-        let wide = f32::from(window.viewport_size().width) >= 1100.;
+        let wide =
+            f32::from(window.viewport_size().width) >= 1100. * ui::text_scale(self.app.read(cx).settings.ui_text_scale);
         let mouse_mode = self.phase == Phase::Open && self.term.mode().intersects(TermMode::MOUSE_MODE);
         if let Some((l, f)) = &self.hover
             && self.link_at(*l, f.start).as_ref() != Some(f)
@@ -4365,7 +4387,7 @@ impl Render for TermTab {
             let fresh_key = snap_s
                 .as_ref()
                 .filter(|s| {
-                    !s.is_codex()
+                    self.app.read(cx).snap.can_start_fresh(s)
                         && s.ctx > 0
                         && !l.working()
                         && !s.works_on()
@@ -4428,7 +4450,7 @@ impl Render for TermTab {
                     d.child(crate::chrome::cache_chip(&ct, &tag, big, l.stale.is_some()).id("term-cache"))
                 })
                 // Start fresh, one click, beside the cache: a summary of this chat, then this tab opens the new chat.
-                // Not while Claude works (Start fresh would stop it), and not before there is anything to summarize.
+                // Not while the chat works (Start fresh would stop it), and not before there is anything to summarize.
                 .when_some(fresh_key.clone(), |d, k| {
                     let busy = self.app.read(cx).busy.contains(&format!("{k}:fresh"));
                     let hover = ct.hover;
@@ -5604,6 +5626,28 @@ mod held_paste_tests {
         sent(&rx);
         cx.simulate_keystrokes("b");
         assert_eq!(sent(&rx), "b");
+    }
+
+    #[gpui::test]
+    fn a_saved_send_belongs_to_the_original_page_provider_and_link(cx: &mut TestAppContext) {
+        let (tab, rx) = attached_chat(cx);
+        tab.update(cx, |t, cx| {
+            t.view_choice = Some((t.key.clone().unwrap(), true));
+            t.sync_conversation(cx);
+            let page = t.visible_page().unwrap();
+            let owner = (page.entity_id(), Some(t.epoch), page.read(cx).agent);
+            assert!(t.owns_input(owner, cx));
+            t.conversation = None;
+            t.sync_conversation(cx);
+            assert!(!t.owns_input(owner, cx));
+            t.conversation = Some(page);
+            t.app.update(cx, |a, _| a.snap.machines[0].sessions[0].agent = Some("codex".into()));
+            assert!(!t.owns_input(owner, cx));
+            t.app.update(cx, |a, _| a.snap.machines[0].sessions[0].agent = None);
+            t.detach();
+            assert!(!t.owns_input(owner, cx));
+        });
+        assert!(sent(&rx).is_empty());
     }
 
     #[gpui::test]

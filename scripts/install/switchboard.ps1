@@ -541,15 +541,25 @@ switch ($Verb) {
     'start' { Start-Parts; Start-Sleep 3; Status }
     'stop-setup' {
         if (-not $IsRealBase) { exit 1 }
-        foreach ($t in $Tasks) {
-            if (-not (Test-Path (Join-Path $Base "$t.vbs"))) { continue }
-            $action = Task-Runs $t
-            if ($action) {
-                if ($action -ne ('wscript.exe"' + (Join-Path $Base "$t.vbs") + '"')) { exit 1 }
-                Run-Out 'schtasks' @('/Delete', '/TN', $t, '/F') | Out-Null
+        function Check-SetupTask([string]$name) {
+            $action = Task-Runs $name
+            if (-not $action) {
+                if (Task-Left $name $true) { exit 1 }
+                return $false
             }
-            if (Task-Left $t $true) { exit 1 }
+            if ($action -ne ('wscript.exe"' + (Join-Path $Base "$name.vbs") + '"')) { exit 1 }
+            $expected = [Environment]::GetEnvironmentVariable("SB_SETUP_$name")
+            if (-not $expected -or $expected -eq 'none') { exit 1 }
+            $scheduler = New-Object -ComObject Schedule.Service
+            $scheduler.Connect()
+            $xml = [string]$scheduler.GetFolder('\').GetTask($name).Xml
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $actual = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($xml))) }
+            finally { $sha.Dispose() }
+            if ($actual -cne $expected) { exit 1 }
+            return $true
         }
+        $owned = @($Tasks | Where-Object { Check-SetupTask $_ })
         function Setup-Processes {
             $server = [regex]::Escape("$App\server\server.py")
             $downloads = [regex]::Escape("$App\server\downloads.py")
@@ -567,6 +577,12 @@ switch ($Verb) {
             $d = $_
             @($parts | Where-Object { $d.ParentProcessId -eq $_.ProcessId -and $_.CreationDate -and $d.CreationDate -gt $_.CreationDate }).Count
         })
+        foreach ($t in $owned) {
+            if (Check-SetupTask $t) {
+                Run-Out 'schtasks' @('/Delete', '/TN', $t, '/F') | Out-Null
+                if (Task-Left $t $true) { exit 1 }
+            }
+        }
         $parts + $children | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
         if (@(Setup-Processes).Count) { exit 1 }
     }

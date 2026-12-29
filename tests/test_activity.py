@@ -159,6 +159,19 @@ class ActivityTest(unittest.TestCase):
                          [('sent', 'Docs', False), ('sent', 'Audit', True), ('ask', 'Fix build', False)])
         self.assertEqual(v['items'][1]['at'], self.app.now + activity_mod.KEEP_MAX + 19)
 
+    def test_ninety_days_of_home_activity_levels_off_across_restarts(self):
+        sizes = []
+        for day in range(90):
+            self.app.now += 86400
+            self.act.record('done', f'Day {day:02}', 'Finished', machine='studio', at=self.app.now)
+            sizes.append(self.act.path.stat().st_size)
+            if day in (30, 60):
+                self.act = activity_mod.Activity(self.app, HttpError)
+        rows = self.act.view()['items']
+        self.assertEqual(len(rows), self.act.keep_days + 1)
+        self.assertEqual(rows[0]['title'], 'Day 89')
+        self.assertLessEqual(max(sizes[60:]), max(sizes[30:60]) + 128)
+
     def test_old_entries_expire_after_keep_days(self):
         sid = 'cccccccc-cccc-cccc-cccc-cccccccccccc'
         self.act.record('done', 'Old', 'Happened earlier', machine='studio', sid=sid, at=self.app.now)

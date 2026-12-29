@@ -1,5 +1,5 @@
 """Antigravity through the server: the setting, what the apps get, starting, sending, installing and signing in. The computer is made up."""
-import threading, time, unittest
+import threading, unittest
 from tests.test_server import sess
 from tests import test_server_jobs as jobs
 from tests.test_server_jobs import Machine, SID
@@ -353,8 +353,30 @@ class AgyServerTest(unittest.TestCase):
         self.assertIn("wasn't sent", j['error'])
         self.assertEqual(self.wait(app, self.send(app))['state'], 'done')  # sent again by the person, it goes
 
+    def test_a_model_change_can_fail_after_the_computer_accepts_it(self):
+        app = self.pickable()
+        accepted, release, waiting = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def watch(*args, **kwargs):
+            accepted.set()
+            release.wait(30)
+            return {'state': 'error', 'error': 'model unavailable'}
+
+        app._watch = watch
+        app.sleep = lambda _: (waiting.set(), release.wait(30))
+        first = app.post('/api/relaunch', {'machine': 'desk', 'sid': SID, 'model': 'gemini-4-neon'})['job']
+        self.assertTrue(accepted.wait(10))
+        second = self.send(app)
+        self.assertTrue(waiting.wait(10))
+        release.set()
+        self.assertEqual(self.wait(app, first)['state'], 'error')
+        self.assertEqual((self.wait(app, second)['state'], self.m.got('say')), ('error', []))
+
     def test_a_message_that_gets_going_after_the_change_failed_is_not_sent_either(self):
         app = self.pickable()
+        now = app.clock()
+        app.clock = lambda: now  # failure, submission and the deliberate retry all have the same timestamp
         gate, late, real, turn = threading.Event(), threading.Event(), app._call, app._in_turn
         self.addCleanup(gate.set)
         self.addCleanup(late.set)
@@ -370,12 +392,10 @@ class AgyServerTest(unittest.TestCase):
         app._call, app._in_turn = call, in_turn
         first = app.post('/api/relaunch', {'machine': 'desk', 'sid': SID, 'model': 'gemini-4-neon'})['job']
         second = self.send(app)
-        time.sleep(0.05)
         gate.set()
         self.assertEqual(self.wait(app, first)['state'], 'error')
         late.set()
         self.assertEqual((self.wait(app, second)['state'], self.m.got('say')), ('error', []))
-        time.sleep(0.05)
         self.assertEqual(self.wait(app, self.send(app))['state'], 'done')
 
     def test_a_message_with_a_new_model_waits_for_an_open_question(self):
@@ -546,7 +566,7 @@ class AgyServerTest(unittest.TestCase):
             app.fleet.poll()
             app.fleet.state['desk']['online'] = False
             lists = len(self.m.got('list'))
-            self.fails(app, 404, '/api/message', **dict(body, id='message-10'))
+            self.fails(app, 409, '/api/message', **dict(body, id='message-10'))  # (off: nobody can say the chat is gone)
             self.assertEqual(len(self.m.got('list')), lists, 'one that is off is not waited for')
 
     def test_an_update_under_a_running_chat_asks_first(self):

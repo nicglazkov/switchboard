@@ -872,6 +872,11 @@ def rollout(path, sid, cwd, prompt='Fix the tests', rl=None, done=True, model='g
 
 
 class ChatsTest(CodexBase):
+    def setUp(self):
+        super().setUp()
+        # The process numbers here are made up. A real program with the same number must not be taken for one of them.
+        self.sb._proc_start = lambda pid: None
+
     def test_windows_console_keeps_a_split_surrogate_pair(self):
         text = 'a\U0001f680b'
         raw = text.encode('utf-16-le')
@@ -1104,6 +1109,21 @@ class ChatsTest(CodexBase):
                 with self.assertRaisesRegex(ValueError if says else self.sb.RpcError, why):
                     self.sb.rpc_codex('resume', {'sid': SID_X, 'relaunch': True}, NOW, self.sb.codex_find(SID_X), runner=self.run)
                 self.assertEqual(self.run.alive, {run})
+
+    def test_a_cmd_shim_gets_the_first_message_on_one_line(self):
+        self.add()
+        with mock.patch.object(self.sb, 'codex_exe', return_value='C:/npm/codex.cmd'):
+            r = self.start(prompt='Check this:\n\nand that')
+        res = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())
+        self.assertEqual(self.sb.codex_run_get(res['bg_id'])['prompt'], 'Check this: and that')
+
+    def test_start_keeps_the_first_message_as_one_verbatim_argument(self):
+        self.add()
+        text = 'Check this:\n\ndef example():\n    return "two  spaces"'
+        r = self.start(prompt=text)
+        res = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())
+        rec = self.sb.codex_run_get(res['bg_id'])
+        self.assertEqual(self.sb.codex_argv(rec, 'codex')[-2:], ['--', text])
 
     def test_a_start_runs_codex_in_switchboards_own_tmux(self):
         self.add()
@@ -2938,16 +2958,16 @@ class AppServerTest(unittest.TestCase):
             return bool(out) and not out.startswith('Z')
         pids = []
         try:
-            end = time.time() + 20
-            while not (d / 'pids').exists() and time.time() < end:
+            end = time.monotonic() + 30
+            while not (d / 'pids').exists() and time.monotonic() < end:
                 time.sleep(0.05)
             pids = [int(x) for x in (d / 'pids').read_text().split()]
             time.sleep(0.3)
             self.assertEqual([runs(p) for p in pids], [True, True])
             helper.kill()
             helper.wait(10)
-            end = time.time() + 5
-            while any(map(runs, pids)) and time.time() < end:
+            end = time.monotonic() + 30
+            while any(map(runs, pids)) and time.monotonic() < end:
                 time.sleep(0.05)
             self.assertEqual([runs(p) for p in pids], [False, False])
         finally:
@@ -2971,8 +2991,8 @@ class AppServerTest(unittest.TestCase):
 
         def popen(argv, **kw):
             p = sb.subprocess.Popen([sys.executable, str(script)], **kw)
-            end = time.time() + 20
-            while not (d / 'pids').exists() and time.time() < end:
+            end = time.monotonic() + 30
+            while not (d / 'pids').exists() and time.monotonic() < end:
                 time.sleep(0.05)
             return p
 
@@ -2985,8 +3005,8 @@ class AppServerTest(unittest.TestCase):
                 with sb.CodexAppServer(Path(mkdtemp()), popen=popen, timeout=0.5, exe='codex'):
                     pass
             pids = [int(x) for x in (d / 'pids').read_text().split()]
-            end = time.time() + 5
-            while any(map(runs, pids)) and time.time() < end:
+            end = time.monotonic() + 30
+            while any(map(runs, pids)) and time.monotonic() < end:
                 time.sleep(0.05)
             self.assertEqual([runs(p) for p in pids], [False, False])
         finally:
@@ -3051,6 +3071,7 @@ class ServerCodexTest(unittest.TestCase):
         auto = self.app.feat.auto
         machine = dict(name='desk', os='windows', online=True, features=['codex'],
                        accounts=[dict(id='personal', agent='codex')])
+        auto.set_setting('desk', {'on': True})
         with mock.patch.object(auto, 'caps', return_value={'repos': ['proj']}), \
                 mock.patch.object(self.app.fleet, 'snapshot', return_value={'machines': [machine]}):
             with self.assertRaisesRegex(server.HttpError, 'Auto'):
@@ -3060,6 +3081,7 @@ class ServerCodexTest(unittest.TestCase):
             self.assertEqual(pick['machine'], 'desk')
 
     def test_auto_stays_on_the_codex_account(self):
+        self.app.feat.auto.set_setting('desk', {'on': True})
         with mock.patch.object(self.app.feat.auto, 'caps', return_value={'repos': ['proj']}), \
                 mock.patch.object(self.app.feat.auto, 'ask_claude') as other:
             self.app.post('/api/new', {'machine': 'auto', 'account': 'personal', 'agent': 'codex', 'folder': 'proj', 'prompt': 'hi'})

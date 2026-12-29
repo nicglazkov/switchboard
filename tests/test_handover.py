@@ -1339,6 +1339,7 @@ class RecordTest(Old, ChatBase):
         mine.write_text(json.dumps({'permissions': {'allow': ['command(git status)']}}))
         sid = self.over('look it up', asks=True)
         self.assertEqual(self.sent(), [])
+        until(lambda: 'Not sent: ' in ' '.join(self.lines(sid)), 'the chat says that nothing was sent')
         said = ' '.join(self.lines(sid))
         self.assertIn(self.sb.AGY_OWN_SUB, said)
         self.assertIn('Not sent: ', said)
@@ -2024,7 +2025,8 @@ class MoveWholeAgentTest(Old, Chats):
         self.assertFalse(r2['native_ok'])
 
     def test_export_and_import_native_claude_jsonl_rewrites_sid_and_cwd_and_is_idempotent(self):
-        self.claude_chat()
+        original = Path(self.claude_chat())
+        before = original.read_bytes()
         dst_dir = self.root / 'destproj'
         dst_dir.mkdir(parents=True, exist_ok=True)
         # Export in small chunks to verify chunking works end-to-end
@@ -2056,6 +2058,8 @@ class MoveWholeAgentTest(Old, Chats):
                         src_sid=exp1['src_sid'], src_cwd=exp1['src_cwd'], topic='Lights')
         self.assertEqual(imp2['job'], 'abcdef012345')
         self.assertEqual(len(list((self.cdir / 'projects').rglob('*.jsonl'))), len(before_files))
+        self.assertEqual(original.read_bytes(), before)
+        self.assertIn('Fix the total.', new_tp.read_text(encoding='utf-8'))
 
     def test_whole_export_preserves_middle_and_masks_it(self):
         import base64, gzip
@@ -2139,6 +2143,7 @@ class MoveWholeAgentTest(Old, Chats):
         rollout.write_text('\n'.join(json.dumps(x) for x in (
             meta(SID_X, cwd), msg('user', 'Check the build'), msg('assistant', 'Build is green.')
         )) + '\n', encoding='utf-8')
+        before = rollout.read_bytes()
         exp = self.ask('export_chat', sid=SID_X, kind='native', offset=0)
         self.assertEqual(exp['agent'], 'codex')
         self.assertTrue(exp['done'])
@@ -2160,6 +2165,8 @@ class MoveWholeAgentTest(Old, Chats):
         first_line = json.loads(found[0].read_text(encoding='utf-8').splitlines()[0])
         self.assertEqual(first_line['payload']['id'], new_sid)
         self.assertEqual(first_line['payload']['cwd'], str(dst_dir))
+        self.assertEqual(rollout.read_bytes(), before)
+        self.assertIn('Build is green.', found[0].read_text(encoding='utf-8'))
 
     def test_import_chat_gzip_cap_and_corrupt_streams(self):
         import base64, gzip
@@ -2204,7 +2211,9 @@ class MoveWholeAgentTest(Old, Chats):
         parts = [base64.b64decode(exp1['data'])]
         cur = exp1
         while not cur['done']:
-            cur = self.ask('export_chat', export_id=eid, offset=cur['next_offset'], chunk_size=65536)
+            offset = cur['next_offset']
+            cur = self.ask('export_chat', export_id=eid, offset=offset, chunk_size=65536)
+            self.assertTrue(offset < cur['next_offset'] <= exp1['total_bytes'])
             parts.append(base64.b64decode(cur['data']))
         raw = gzip.decompress(b''.join(parts))
         self.assertEqual(hashlib.sha256(raw).hexdigest(), exp1['sha256'])

@@ -129,10 +129,7 @@ class ServerChangesTest(unittest.TestCase):
         self.ch.clock = lambda: now + changes.PR_RUNNING + 5
         self.t.pr = dict(self.t.pr, pr=dict(PR, state='merged'))
         self.ch.after_poll()
-        for _ in range(100):
-            if self.row()['git']['pr']['state'] == 'merged' and not self.ch.looking:
-                break
-            time.sleep(0.02)
+        until(lambda: self.row()['git']['pr']['state'] == 'merged' and not self.ch.looking, 'pull request refresh')
         self.assertEqual(self.row()['git']['pr']['state'], 'merged')
         self.assertEqual(self.t.calls[-1], {'verb': 'pr_again', 'sid': A, 'github': 'acme/shop', 'number': 7}, 'nothing in the folder is opened for it')
         self.assertEqual(self.ch.due(now + 90_000), [])

@@ -36,6 +36,8 @@ struct Open {
     chat: Chat,
     hit: Hit,
     page: Page,
+    focus: Option<usize>,
+    marks: Vec<Range<usize>>,
     /// There is more after what is here.
     newer: bool,
     going: Option<Way>,
@@ -257,6 +259,8 @@ impl SaidView {
             chat,
             hit,
             page: Page::default(),
+            focus: None,
+            marks: Vec::new(),
             newer: false,
             going: None,
             error: None,
@@ -321,6 +325,8 @@ impl SaidView {
                 }
                 let (lines, hit) = said::lines(&o.page, o.hit.o);
                 let hit = said::line_of(&o.hit, &lines, hit);
+                o.focus = hit;
+                o.marks = hit.map(|n| o.hit.marks(lines[n].text())).unwrap_or_default();
                 // (the first child is the button for what came before)
                 let first = usize::from(o.page.before().is_some());
                 match way {
@@ -351,7 +357,9 @@ impl SaidView {
         let text = match self.here {
             _ if !self.found.chats.is_empty() => return None,
             true => "No matching messages. Try fewer words. Each message must contain every word you enter.",
-            false => "Search messages you and your agents wrote in Claude Code and Codex chats.",
+            false => {
+                "Search messages you and your agents wrote. Older helpers search only Claude Code and Codex chats."
+            }
         };
         Some((text.into(), false))
     }
@@ -360,12 +368,12 @@ impl SaidView {
 
     fn hit(&self, t: &Theme, chat: &Chat, n: usize, h: &Hit, now: f64, cx: &Context<Self>) -> AnyElement {
         let key = chat.key();
-        let on = self.open.as_ref().is_some_and(|o| o.hit.o == h.o && o.chat.key() == key);
+        let on = self.open.as_ref().is_some_and(|o| &o.hit == h && o.chat.key() == key);
         let (text, marks) = h.line();
         let who = if h.yours() { "You" } else { chat.agent_name() };
         let hover = t.hover;
         let (c2, h2) = (chat.clone(), h.clone());
-        ui::focusable(div().id(SharedString::from(format!("said-{key}-{}", h.o))), t)
+        ui::focusable(div().id(SharedString::from(format!("said-{key}-{n}-{}", h.o))), t)
             .debug_selector(move || format!("said-hit-{n}"))
             .role(Role::Button)
             .aria_label(format!("{who}: {text}"))
@@ -482,6 +490,11 @@ impl SaidView {
             agent: o.chat.agent.clone(),
             ..Default::default()
         };
+        let action = if sb_core::accounts::Agent::known(row.agent.as_deref()).is_some_and(|a| a.is_acp()) {
+            "Open chat"
+        } else {
+            "Open terminal"
+        };
         let mut sub = place(&o.chat);
         if let Some(ts) = o.hit.ts {
             sub.push_str(&format!(" · {}, {}", fmt::md(ts), fmt::time(ts)));
@@ -517,12 +530,13 @@ impl SaidView {
                     .px(px(12.))
                     .text_size(crate::ui::font(12.5))
                     .child(ui::icon("term", 13., t.dim))
-                    .child("Open terminal")
+                    .aria_label(action)
+                    .child(action)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         crate::browser::open_chat(&this.app.clone(), &row, cx)
                     })),
             );
-        let (lines, at) = said::lines(&o.page, o.hit.o);
+        let (lines, _) = said::lines(&o.page, o.hit.o);
         let step = |id: &'static str, label: &'static str, way: Way| {
             let label = if o.going == Some(way) { "Loading" } else { label };
             let error = o.error.as_ref().filter(|(w, _)| *w == way).map(|(_, e)| beside(t, id, e));
@@ -546,9 +560,9 @@ impl SaidView {
         }
         let none = lines.is_empty();
         for (n, line) in lines.into_iter().enumerate() {
-            let on = at.contains(&n);
+            let on = o.focus == Some(n);
             let text = |s: String| {
-                let marks = if on { o.hit.marks(&s) } else { Vec::new() };
+                let marks = if on { o.marks.clone() } else { Vec::new() };
                 marked(t, s, marks)
             };
             // The message that was found: a line down its side.
@@ -567,7 +581,7 @@ impl SaidView {
                         .child(text(s)),
                 ),
                 Line::Pasted { o: from, text } => {
-                    let marks = if on { o.hit.marks(&text) } else { Vec::new() };
+                    let marks = if on { o.marks.clone() } else { Vec::new() };
                     let whole = o.whole.contains(&from);
                     let cut = said::short(&text, &marks);
                     let button = cut.is_some().then(|| {
@@ -709,7 +723,7 @@ impl Render for SaidView {
         let t = Theme::get(cx);
         let words = self.words().map(|(text, bad)| {
             if self.loading && !bad {
-                ui::loading(&t, "said-load", "Searching your Claude Code and Codex chats").px(px(10.)).py(px(18.))
+                ui::loading(&t, "said-load", "Searching chat messages").px(px(10.)).py(px(18.))
             } else {
                 note(&t, text, bad)
             }
@@ -860,6 +874,8 @@ mod tests {
                 lines,
                 [Line::Agent("Hello".into()), Line::You("the header".into()), Line::Agent("Done".into())]
             );
+            assert_eq!(o.focus, Some(1));
+            assert_eq!(o.marks, vec![4..10]);
             assert_eq!((at, o.newer, o.page.before()), (1..2, false, None));
         });
         cx.run_until_parked();

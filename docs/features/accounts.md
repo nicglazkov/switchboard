@@ -15,6 +15,10 @@ shown below.
 
 ## In the apps
 
+### Check usage on Android
+
+Open **Usage** and look under **Accounts**. The list shows where you’re signed in and any limits and reset times the provider reports. If no usage is available, the amount left is unknown. To add an account or sign in, open **Accounts** on desktop.
+
 ### The usage chip
 
 The chip at the top right of the Mac app names the account the chat in front runs on, such as Personal Max,

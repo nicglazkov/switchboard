@@ -41,18 +41,20 @@ def other(test, folder, says='Else', name='app.py'):
     """(process, port) of another program that listens here."""
     f = Path(folder) / name
     f.write_text(OTHER)
-    port = free_port()
+    port = free_port(lease=test.addCleanup)
     p = subprocess.Popen([sys.executable, str(f), str(port), says], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     test.addCleanup(p.wait)
     test.addCleanup(p.kill)
-    for _ in range(100):
+    end = time.monotonic() + 30
+    while True:
         try:
             socket.create_connection(('127.0.0.1', port), timeout=0.2).close()
             return p, port
         except OSError:
             test.assertIsNone(p.poll())
-            time.sleep(0.1)
-    raise AssertionError('the other program did not start')
+            if time.monotonic() >= end:
+                raise AssertionError('the other program did not start')
+            time.sleep(0.01)
 
 
 class Which(unittest.TestCase):
@@ -386,8 +388,8 @@ class TakenPort(Installs):
                              stdin=its, stdout=its, stderr=its, start_new_session=True)
         os.close(its)
         self.addCleanup(p.kill)
-        out, said, end = b'', False, time.time() + 90
-        while time.time() < end:
+        out, said, end = b'', False, time.monotonic() + 90
+        while time.monotonic() < end:
             if select.select([mine], [], [], 0.2)[0]:
                 try:
                     got = os.read(mine, 65536)
@@ -456,7 +458,7 @@ class MovedPorts(Installs):
         del self.env['SWITCHBOARD_INSTALL_CHECK_URL']
         self.new = []
         while len(self.new) < 3:
-            p = free_port()
+            p = free_port(lease=self.addCleanup)
             if p not in self.was + self.new:
                 self.new.append(p)
         self.cfg = self.home / '.config' / 'switchboard'

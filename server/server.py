@@ -5,6 +5,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from concurrent.futures import Future
 import urllib.error
+from concurrent.futures import Future
 from urllib.request import urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -590,6 +591,7 @@ class App:
         self.page_rates = {}
         self.page_instance = uuid.uuid4().hex
         self.jobs, self.jobs_lock = {}, threading.Lock()
+        self._start_polls = {}  # (computer, helper ticket) -> next shared reading, or None
         self._move_asks = {}
         # no copy is kept beside it: a copy is a step behind, and a launch that has since reached its computer would be
         # reported as one that never did
@@ -854,6 +856,7 @@ class App:
         asked, limits, usage), and every account once, with the machines that have it and, in `attention`, each one
         where it needs something (_account_need): signed in on one computer says nothing of the others."""
         snap = self.fleet.account_snapshot()
+        fleet_mod.usage_cards(snap, self.clock())
         machines, merged, made_up = [], {}, set()
         keys = ('id', 'name', 'color', 'agent', 'default')
         for m in snap:
@@ -1019,7 +1022,7 @@ class App:
             if not isinstance(body.get(k), (str, type(None))):
                 raise HttpError(400, f'{k} must be text')
         try:
-            snap = self.fleet.snapshot()['machines'] if auto else [m for m in self.fleet.snapshot()['machines'] if m['name'] == name]
+            snap = [m for m in self.fleet._machine_snap() if auto or m['name'] == name]
             acct = body.get('account') if isinstance(body.get('account'), str) else None
             # a model or effort the machine's Codex listed is taken as it is (model/list), whatever it is called
             opts = flags_mod.parse_codex(body.get('codex'), body.get('model') or None,
@@ -1065,7 +1068,7 @@ class App:
                                           'tools': None, 'by': by, **self.feat.subs.person(body)}, when)
 
     def _os(self, name):
-        return next((m.get('os') for m in self.fleet.snapshot()['machines'] if m['name'] == name), None)
+        return next((m.get('os') for m in self.fleet._machine_snap() if m['name'] == name), None)
 
     def _sure_acp(self, name, agent):
         """HttpError unless this computer's helper says it can run that agent. A helper from before it would start Claude Code instead."""
@@ -1247,14 +1250,18 @@ class App:
                      ('name', body.get('name')), ('chrome_machine', body.get('chrome_machine'))):
             if not isinstance(v, (str, type(None))):  # a client's slip is a 400 that says so, not a server error
                 raise HttpError(400, f'{k} must be text')
-        if not self.model_ok(model, body.get('account') if isinstance(body.get('account'), str) else None):
+        reports = self._model_reports()
+        names, levels = models_mod.reported_names(reports), models_mod.reported_efforts(reports)
+        account = body.get('account')
+        extra = models_mod.account_ids(reports, account) if isinstance(account, str) and account else []
+        if model is not None and not flags_mod.model_ok(model, names + extra):
             raise HttpError(400, 'unknown model')
         if mode not in MODES:
             raise HttpError(400, 'unknown mode')
-        if not self.effort_ok(effort):
+        if effort not in EFFORTS and effort not in levels:
             raise HttpError(400, 'unknown effort')
         try:  # the chips and Other flags (flags.py); the machine checks them again against its own Claude Code
-            fl = flags_mod.parse(body.get('flags'), body.get('other'), *self.reported())
+            fl = flags_mod.parse(body.get('flags'), body.get('other'), names, levels)
         except flags_mod.FlagError as e:
             raise HttpError(400, str(e))
         for k, v in (('model', model), ('effort', effort)):
@@ -1518,6 +1525,7 @@ class App:
         except Exception:
             log('started failed: ' + traceback.format_exc())
         snap['summary'] = self.fleet.summary(snap['machines'])
+        fleet_mod.usage_cards(snap['machines'], self.clock())
         matches = fleet_mod.matching_permissions(snap['machines'])
         if matches:
             snap['summary']['matching'] = matches
@@ -1575,6 +1583,11 @@ class App:
             self.fleet.look(name)
             m, s = find()
         if s is None:
+            state = self.fleet.state.get(name) or {}
+            if not state.get('online'):
+                raise HttpError(409, "Couldn’t check this chat because its computer isn’t connected.")
+            if state.get('agents_ok') is False:
+                raise HttpError(409, "Couldn’t check this chat. Its computer couldn’t list every chat. Try again in a moment.")
             raise HttpError(404, "That chat isn't on the list anymore.")
         return m, s
 
@@ -1855,15 +1868,20 @@ class App:
         name, sid = self._machine(body), body.get('sid')
         if not isinstance(sid, str) or not SID_RE.fullmatch(sid):
             raise HttpError(400, 'bad session id')
-        if 'answer' not in ((self.fleet.state.get(name) or {}).get('features') or []):
-            raise HttpError(409, f'Update Switchboard on {self._label(name)} to answer its chats from here.')
         if asleep_ok:
+            if 'answer' not in ((self.fleet.state.get(name) or {}).get('features') or []):
+                raise HttpError(409, f'Update Switchboard on {self._label(name)} to answer its chats from here.')
             return name, sid
-        m = next((m for m in self.fleet.snapshot()['machines'] if m['name'] == name), None)
-        chat = next((s for s in (m or {}).get('sessions') or [] if s.get('sid') == sid), None)
-        if chat:
-            agent = chat.get('agent') or 'claude'
-            if not fleet_mod.allows_control(self.fleet.state.get(name) or {}, agent, control):
+        with self.fleet.lock:
+            state = self.fleet.state.get(name) or {}
+            if 'answer' not in (state.get('features') or []):
+                raise HttpError(409, f'Update Switchboard on {self._label(name)} to answer its chats from here.')
+            chat = next((s for s in state.get('sessions') or [] if s.get('sid') == sid), None)
+            if chat:
+                chat = self.fleet._live(name, chat, self.fleet.clock())
+                agent = chat.get('agent') or 'claude'
+                if fleet_mod.allows_control(state, agent, control):
+                    return name, sid
                 if agent == 'codex':
                     raise HttpError(409, "Open Terminal to answer or interrupt this Codex chat.")
                 raise HttpError(409, "This agent can't do that here. Open the chat on its computer.")
@@ -1900,8 +1918,10 @@ class App:
                 machine = self.fleet.state.get(name) or {}
                 sessions = [s for s in machine.get('sessions') or [] if s.get('sid') == sid]
                 ask = fleet_mod.reviewable(sessions[0]) if len(sessions) == 1 else None
-                if (not machine.get('online') or not ask or ask['id'] != body['id']
-                        or ask['review'] != body['review']):
+                # The helper compares the question again, so a slow computer or a partly read list never costs a person's answer.
+                if not ask and (not machine.get('online') or machine.get('agents_ok') is False):
+                    raise HttpError(503, 'Could not check this question. Refresh the chat before answering.')
+                if not machine.get('online') or not ask or ask['id'] != body['id'] or ask['review'] != body['review']:
                     raise HttpError(409, 'The question changed. Review it again.')
             req['review'] = body['review']
         try:
@@ -2705,10 +2725,16 @@ class App:
                 return 'Waiting for you to answer the question.'
         if row.get('status') == 'waiting' or any(row.get(k) for k in ('ask', 'asks', 'waiting')):
             return 'Waiting for you to answer the question.'
-        if row.get('agent') in fleet_mod.ACP and 'acp_wait_awake' not in (machine.get('features') or []):
+        features = machine.get('features') or []
+        if 'wait_awake' not in features or (row.get('agent') in fleet_mod.ACP and 'acp_wait_awake' not in features):
             return 'Waiting for a helper update so the message cannot wake the chat.'
-        if (machine.get('agents_ok') is False or row.get('status') != 'idle' or row.get('working')
-                or row.get('kind') == 'interactive' or row.get('unsent')):
+        if not row or machine.get('agents_ok') is False:
+            return 'Waiting for a complete chat list from this computer.'
+        if row.get('status') in (None, 'stopped'):
+            return 'Waiting for you to start this chat. This message won’t wake it.'
+        if row.get('kind') == 'interactive':
+            return 'Waiting for you to close the chat in its terminal.'
+        if row.get('status') != 'idle' or row.get('working') or row.get('unsent') or row.get('state') in ('blocked', 'running'):
             return 'Waiting for the chat to be awake and idle.'
         return None
 
@@ -3635,21 +3661,26 @@ class App:
         log('options: ' + ('this server ran before this change, so every opt-in setting stays on' if existing
                            else 'a new server, or one that lost prefs.json: every opt-in setting starts off'))
 
+    def _model_reports(self):
+        with self.fleet.lock:
+            return [dict(models=self.fleet.state[n].get('models'), accounts=self.fleet.state[n].get('accounts'))
+                    for n in self.fleet.order]
+
     def model_ok(self, m, account=None):
         """No model (the machine's default), an alias or a full model id, or any model a machine's Claude Code
         reports (its help, its model catalog, availableModels: flags.model_ok, models.py), so a model or family that
         ships later is taken with no change here. On an endpoint account (Silk Compute), also a model its API lists."""
-        snap = self.fleet.snapshot()['machines']
+        snap = self._model_reports()
         more = models_mod.reported_names(snap) + (models_mod.account_ids(snap, account) if account else [])
         return m is None or flags_mod.model_ok(m, more)
 
     def effort_ok(self, e):
         """No effort, a known level, or a level a machine's Claude Code catalog names for a model."""
-        return e in EFFORTS or (isinstance(e, str) and e in models_mod.reported_efforts(self.fleet.snapshot()['machines']))
+        return e in EFFORTS or (isinstance(e, str) and e in models_mod.reported_efforts(self._model_reports()))
 
     def reported(self):
         """(model names, effort levels) the machines' Claude Code reports, for flags.parse and flags.plan."""
-        snap = self.fleet.snapshot()['machines']
+        snap = self._model_reports()
         return models_mod.reported_names(snap), models_mod.reported_efforts(snap)
 
     def flag_set(self, d):
@@ -4266,6 +4297,12 @@ class App:
                             j['go'] = True
                             self._save_edit(j, before)
                         return {'ok': True, 'job': other, 'machine': 'server'}
+            if (plan or {}).get('in_turn') and req.get('verb') == 'say':
+                # Record dependencies while the queue is locked. The clock can repeat or go backwards.
+                plan['after_changes'] = [key for key, other in self.jobs.items()
+                                         if other.get('state') not in ('done', 'error') and (other.get('plan') or {}).get('in_turn')
+                                         and other['plan']['req']['verb'] == 'resume'
+                                         and self._chat_of(other['kind'], other['machine'], other['plan']) == (machine, req['sid'])]
             self.feat.library.plan_tools(kind, machine, plan)  # the tools the chat starts with
             self.jobs[jid] = {'kind': kind, 'machine': machine, 'plan': plan, 'title': title, 'state': 'queued',
                               'step': 'sent', 'created': now, 'watched': 0 if start_id else now, 'out': None}
@@ -4426,22 +4463,23 @@ class App:
             me = self.jobs[jid]
             chat = self._chat_of(me['kind'], me['machine'], me['plan'])
             before = []
+            changes = me['plan'].get('after_changes', [])
+            if any(k not in self.jobs for k in changes):
+                raise HttpError(409, "Couldn't check the model change. Your message wasn't sent. Check the chat and try again.")
             for k, j in self.jobs.items():
                 if k == jid:
                     break
                 p = j.get('plan') or {}
-                # one that failed after this was asked still counts, also when this job got going late
-                late = j.get('state') == 'error' and (j.get('finished') or 0) > me['created']
-                if p.get('in_turn') and (j.get('state') not in ('done', 'error') or late) \
+                if p.get('in_turn') and (j.get('state') not in ('done', 'error') or k in changes) \
                         and self._chat_of(j['kind'], j['machine'], p) == chat:
                     before.append(k)
         for k in before:
             while True:
                 with self.jobs_lock:
-                    j = dict(self.jobs.get(k) or {'state': 'done'})
-                if j.get('state') == 'error' and me['plan']['req']['verb'] == 'say' and j['plan']['req']['verb'] == 'resume':
+                    j = dict(self.jobs.get(k) or {'state': 'error' if k in changes else 'done'})
+                if j.get('state') == 'error' and k in changes:
                     raise HttpError(409, "Couldn't change the model. Your message wasn't sent. Choose a model and try again.")
-                if j.get('inner') or j.get('state') in ('done', 'error'):  # (its computer has it)
+                if j.get('state') in ('done', 'error') or (j.get('inner') and k not in changes):
                     break
                 self.sleep(min(self.poll_every, QUICK_POLL))
 
@@ -4500,11 +4538,65 @@ class App:
                 self.sleep(wait)
 
     def _watch(self, jid, name, inner, step=None, voice=False):
+        key = (name, inner)
+        with self.jobs_lock:
+            share = self.jobs.get(jid, {}).get('kind') == 'start' and key not in self._start_polls
+            if share:
+                self._start_polls[key] = None
+        try:
+            return self._watch_loop(jid, name, inner, step, voice, share)
+        finally:
+            if share:
+                with self.jobs_lock:
+                    self._start_polls.pop(key, None)
+
+    def _read_start(self, name, inner):
+        """Return the status and when it arrived. Another watcher may read it while we sleep."""
+        # The first watcher reads the other outstanding tickets on this computer too. No gathering
+        # delay. Each watcher consumes its own answer once. Older helpers ignore the optional list.
+        key = (name, inner)
+        with self.jobs_lock:
+            pending = self._start_polls[key]
+            if pending is None:
+                others = {k: Future() for k, v in self._start_polls.items()
+                          if k != key and k[0] == name and v is None}
+                self._start_polls.update(others)
+                self._start_polls[key] = True  # this watcher is already reading its own ticket
+        try:
+            if pending is not None:
+                result = pending.result()
+                if result is not None:
+                    return result
+                return self._call(name, {'verb': 'job', 'id': inner}, timeout=30), self.clock()
+            req = {'verb': 'job', 'id': inner}
+            if others:
+                req['also'] = [k[1] for k in others]
+            rows, received = {}, None
+            try:
+                answer = self._call(name, req, timeout=30)
+                received = self.clock()
+                extra = answer.pop('also', None)
+                if isinstance(extra, dict):
+                    rows = extra
+                return answer, received
+            finally:
+                for (_, ticket), future in others.items():
+                    row = rows.get(ticket)
+                    future.set_result((row, received) if isinstance(row, dict) and row.get('ok') is True else None)
+        finally:
+            with self.jobs_lock:
+                self._start_polls[key] = None
+
+    def _watch_loop(self, jid, name, inner, step, voice, share):
         began = self.clock()
         deadline = began + WATCH_FOR
         while True:
+            received = None
             try:
-                r = self._call(name, {'verb': 'job', 'id': inner}, timeout=30)
+                if share:
+                    r, received = self._read_start(name, inner)
+                else:
+                    r = self._call(name, {'verb': 'job', 'id': inner}, timeout=30)
                 if r.get('state') in ('done', 'error'):
                     return r
                 self._set(jid, state='running' if r.get('state') == 'running' else 'queued',
@@ -4519,7 +4611,10 @@ class App:
                         'unclear': True}
             elapsed = self.clock() - began
             interval = 0.16 if voice and elapsed < 1 else QUICK_POLL
-            self.sleep(min(self.poll_every, interval) if elapsed < QUICK_FOR else self.poll_every)
+            delay = min(self.poll_every, interval) if elapsed < QUICK_FOR else self.poll_every
+            if received is not None:
+                delay = max(0, delay - max(0, self.clock() - received))
+            self.sleep(delay)
 
     def _drive(self, jid):
         with self.jobs_lock:
@@ -4847,6 +4942,15 @@ class App:
                 req['model'] = p.get('model') or carry['model']
             if same_agent and isinstance(carry.get('effort'), str):
                 req['effort'] = carry['effort']
+            if same_agent and p.get('src_agent') == src_agent:
+                # A model edit can join a move while it waits for the current reply.
+                for change in p.get('changes') or ():
+                    for key in ('model', 'effort'):
+                        if key in change:
+                            if change[key]:
+                                req[key] = change[key]
+                            else:
+                                req.pop(key, None)
         if p.get('said'):
             req['prompt'] = '\n\n'.join(x['text'].strip() for x in p['said'])
 
@@ -5036,7 +5140,10 @@ class App:
         elif isinstance(stopped, str) and (j.get('kind') == 'stop' or state == 'done' and not j['plan']['req'].get('fork')):
             # resumed or relaunched since: running again (a copy or a failed start leaves it asleep)
             self.fleet.mark_stopped(j['machine'], stopped, on=False)
-        self._refresh_soon(j['machine'], 0.5)
+        if j['kind'] == 'start':
+            self._poll_soon(j['machine'], 0.5)
+        else:
+            self._refresh_soon(j['machine'], 0.5)
         if watched or j.get('cancel'):  # the app is showing this job and says so itself, or the user called it off
             return
         self._tell(j)
@@ -5184,6 +5291,7 @@ class App:
         if path == '/api/summary':
             return self.summary()
         if path == '/api/usage':
+            self.fleet.usage_open_until = self.clock() + 660
             return self.usage((query or {}).get('account', [None])[0])
         if path == '/api/accounts/destinations':
             return self.destinations(query or {}, peer)
@@ -5604,7 +5712,7 @@ class App:
             return chatnames.titled_for_apps(self.sessions())
         if path == '/api/usage/refresh':  # Refresh on the usage page: Claude Code's own report, asked for now
             acct = self.feat.account_arg(body.get('account'))
-            asked = self.fleet.refresh_account() if acct == fleet_mod.ACCOUNT_DEFAULT else self.fleet.refresh_account(account=acct)
+            asked = self.fleet.refresh_usage(self.prefs().get('antigravity', False)) if acct == fleet_mod.ACCOUNT_DEFAULT else self.fleet.refresh_account(account=acct)
             return dict(self.usage(acct), asked=asked)
         if path == '/api/action':
             name, verb = self._machine(body), body.get('verb')
@@ -6147,6 +6255,10 @@ def make_handler(app):
                 # spoken text in the generic HTTP reply cache or reuse a lease renewal.
                 if path == '/api/voice_mode':
                     rid = self.headers.get('X-Request-Id')
+                    if body.get('op') == 'board' and body.get('counts') is True and body.get('text'):
+                        return app.once(rid, lambda: app.post(
+                            path, body, self.headers.get('User-Agent') or '', self.headers.get('Host') or '',
+                            self.client_address[0] if self.client_address else ''), 'voice-board', body)
                     if body.get('op') == 'next' and 'message_id' not in body and rid and REQUEST_RE.fullmatch(rid):
                         body['message_id'] = rid
                     return app.post(path, body, self.headers.get('User-Agent') or '', self.headers.get('Host') or '',

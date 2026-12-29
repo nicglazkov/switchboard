@@ -37,7 +37,8 @@ const TOUR: [(&str, &str, &str); 4] = [
 
 impl Render for Installer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme(window);
+        let mut t = self.theme(window);
+        t.still = super::still() || cx.reduce_motion() || !window.is_visible();
         let body = match self.screen.clone() {
             Screen::Welcome => self.welcome(&t, cx),
             Screen::Tour(i) => self.tour(&t, i),
@@ -94,6 +95,8 @@ impl Render for Installer {
             .flex()
             .flex_col()
             .bg(t.bg)
+            .on_action(|_: &super::FocusNext, window, cx| window.focus_next(cx))
+            .on_action(|_: &super::FocusPrev, window, cx| window.focus_prev(cx))
             .font_family(UI)
             .text_color(t.ink)
             .child(self.header(&t))
@@ -103,11 +106,54 @@ impl Render for Installer {
                     .min_h_0()
                     .px(px(44.))
                     .pt(px(24.))
-                    .child(enter(("body", self.nav), body.into_any_element()))
+                    .child(if t.still { body } else { enter(("body", self.nav), body) })
                     .overflow_hidden(),
             )
             .child(footer)
     }
+}
+
+trait Motion: Sized {
+    fn motion(
+        self,
+        still: bool,
+        id: impl Into<gpui::ElementId>,
+        animation: Animation,
+        draw: impl Fn(Self, f32) -> Self + 'static,
+    ) -> AnyElement;
+}
+
+impl Motion for Div {
+    fn motion(
+        self,
+        still: bool,
+        id: impl Into<gpui::ElementId>,
+        animation: Animation,
+        draw: impl Fn(Self, f32) -> Self + 'static,
+    ) -> AnyElement {
+        if still { self.into_any_element() } else { self.with_animation(id, animation, draw).into_any_element() }
+    }
+}
+
+fn progress(states: impl Iterator<Item = RowState>) -> f32 {
+    let mut total = 0;
+    let mut done = 0;
+    for state in states {
+        total += 1;
+        if state == RowState::Done {
+            done += 1;
+        }
+    }
+    done as f32 / total.max(1) as f32
+}
+
+#[test]
+fn progress_only_counts_completed_steps() {
+    use RowState::*;
+    assert_eq!(progress([].into_iter()), 0.);
+    assert_eq!(progress([Active, Waiting].into_iter()), 0.);
+    assert_eq!(progress([Done, Active].into_iter()), 0.5);
+    assert_eq!(progress([Done, Done].into_iter()), 1.);
 }
 
 /// The screen's content fades and rises into place.
@@ -139,7 +185,8 @@ fn mark(t: &Theme, size: f32, id: &'static str) -> Div {
         .size(px(size))
         .child(layer("mark-links", links))
         .child(layer("mark-nodes", nodes))
-        .child(div().absolute().top_0().left_0().size(px(size)).child(layer("mark-dot", t.accent)).with_animation(
+        .child(div().absolute().top_0().left_0().size(px(size)).child(layer("mark-dot", t.accent)).motion(
+            t.still,
             id,
             Animation::new(Duration::from_millis(2400)).repeat().with_easing(pulsating_between(0.55, 1.)),
             |d, k| d.opacity(k),
@@ -204,45 +251,62 @@ fn fact(t: &Theme, ic: &str, color: Hsla, line: String, more: Vec<String>) -> Di
 
 fn primary(t: &Theme, id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
     let hov = mix(t.accent, t.ink, 0.1);
-    button(id, 34.)
+    let label: SharedString = label.into();
+    button(t, id, 34.)
+        .aria_label(label.to_string())
         .px(px(18.))
         .bg(t.accent)
         .text_color(t.on_accent)
         .font_weight(FontWeight::SEMIBOLD)
         .hover(move |s| s.bg(hov))
-        .child(label.into())
+        .child(label)
 }
 
 fn danger(t: &Theme, id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
     let hov = mix(t.bad, t.ink, 0.1);
-    button(id, 34.)
+    let label: SharedString = label.into();
+    button(t, id, 34.)
+        .aria_label(label.to_string())
         .px(px(18.))
         .bg(t.bad)
         .text_color(gpui::white())
         .font_weight(FontWeight::SEMIBOLD)
         .hover(move |s| s.bg(hov))
-        .child(label.into())
+        .child(label)
 }
 
 fn secondary(t: &Theme, id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
     let (hover, press) = (t.hover, t.press);
-    button(id, 34.)
+    let label: SharedString = label.into();
+    button(t, id, 34.)
+        .aria_label(label.to_string())
         .px(px(14.))
         .shadow(vec![Theme::ring(t.line2)])
         .text_color(t.ink)
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(press))
-        .child(label.into())
+        .child(label)
 }
 
 fn quiet(t: &Theme, id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
     let hover = t.hover;
-    button(id, 34.).px(px(10.)).text_color(t.dim).hover(move |s| s.bg(hover)).child(label.into())
+    let label: SharedString = label.into();
+    button(t, id, 34.)
+        .aria_label(label.to_string())
+        .px(px(10.))
+        .text_color(t.dim)
+        .hover(move |s| s.bg(hover))
+        .child(label)
 }
 
-fn button(id: &'static str, h: f32) -> Stateful<Div> {
-    div()
-        .id(id)
+fn focusable(t: &Theme, el: Stateful<Div>) -> Stateful<Div> {
+    let color = t.ink;
+    el.tab_index(0).focus_visible(move |s| s.shadow(vec![Theme::ring(color)]))
+}
+
+fn button(t: &Theme, id: &'static str, h: f32) -> Stateful<Div> {
+    focusable(t, div().id(id))
+        .role(gpui::Role::Button)
         .flex_none()
         .h(px(h))
         .flex()
@@ -289,11 +353,13 @@ fn check(t: &Theme, on: bool) -> Div {
 }
 
 /// A setting row: icon, label and explanation, and a control on the right. The whole row toggles it.
-fn setting(t: &Theme, id: &'static str, ic: &str, label: &str, explain: &str, control: Div) -> Stateful<Div> {
+fn setting(t: &Theme, id: &'static str, ic: &str, label: &str, explain: &str, on: bool, control: Div) -> Stateful<Div> {
     let hover = t.hover;
     let still = super::still();
-    div()
-        .id(id)
+    focusable(t, div().id(id))
+        .role(gpui::Role::CheckBox)
+        .aria_label(format!("{label}. {explain}"))
+        .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
         .flex()
         .items_center()
         .gap(px(14.))
@@ -393,7 +459,7 @@ impl Installer {
                     }),
             );
         let from = self.header_from;
-        if (from - to).abs() < 0.5 {
+        if t.still || (from - to).abs() < 0.5 {
             return el.h(px(to)).into_any_element();
         }
         el.with_animation(
@@ -608,8 +674,9 @@ impl Installer {
             .gap(px(6.))
             .children((0..TOUR.len()).map(|i| {
                 let on = i == at;
-                div()
-                    .id(("dot", i))
+                focusable(t, div().id(("dot", i)))
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("Tour page {}. {}", i + 1, TOUR[i].1))
                     .h(px(8.))
                     .w(px(if on { 22. } else { 8. }))
                     .rounded_full()
@@ -741,7 +808,8 @@ impl Installer {
                         s
                     })
                     .child(img(shot).w(px(w)).h(px(h)).object_fit(ObjectFit::Cover))
-                    .with_animation(
+                    .motion(
+                        t.still,
                         ("shot", self.nav),
                         Animation::new(Duration::from_millis(450)).with_easing(ease_out_quint()),
                         |d, k| d.opacity(0.2 + 0.8 * k),
@@ -776,12 +844,12 @@ impl Installer {
                 Choice::DesktopShortcut => ("opt-desktop", "pin"),
             };
             let (label, explain) = self.p.choice_text(choice);
-            rows = rows.child(setting(t, id, ic, &label, &explain, switch(t, c.get(choice))).on_click(cx.listener(
-                move |v, _: &ClickEvent, _, cx| {
-                    v.choices.toggle(choice);
-                    cx.notify();
-                },
-            )));
+            let on = c.get(choice);
+            let row = setting(t, id, ic, &label, &explain, on, switch(t, on));
+            rows = rows.child(row.on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                v.choices.toggle(choice);
+                cx.notify();
+            })));
         }
         let place = match &s.why_dir {
             Some(why) => format!("{NAME} will be installed in {}. {why}", s.dir.label),
@@ -818,10 +886,7 @@ impl Installer {
                 Err(_) => format!("Installing {NAME}"),
             }
         };
-        let total = self.rows.len().max(1) as f32;
-        let done = self.rows.iter().filter(|r| r.state == RowState::Done).count() as f32;
-        let active = self.rows.iter().any(|r| r.state == RowState::Active);
-        let frac = ((done + if active { 0.5 } else { 0. }) / total).min(1.);
+        let frac = progress(self.rows.iter().map(|r| r.state));
         let bar = div()
             .w_full()
             .h(px(6.))
@@ -836,16 +901,12 @@ impl Installer {
                 RowState::Waiting => {
                     div().size(px(14.)).rounded_full().border_1().border_color(t.line2).into_any_element()
                 }
-                RowState::Active => div()
-                    .size(px(14.))
-                    .rounded_full()
-                    .bg(t.accent)
-                    .with_animation(
-                        ("active", i),
-                        Animation::new(Duration::from_millis(1100)).repeat().with_easing(pulsating_between(0.3, 1.)),
-                        |d, k| d.opacity(k),
-                    )
-                    .into_any_element(),
+                RowState::Active => div().size(px(14.)).rounded_full().bg(t.accent).motion(
+                    t.still,
+                    ("active", i),
+                    Animation::new(Duration::from_millis(1100)).repeat().with_easing(pulsating_between(0.3, 1.)),
+                    |d, k| d.opacity(k),
+                ),
                 RowState::Done => div()
                     .size(px(18.))
                     .rounded_full()
@@ -854,12 +915,12 @@ impl Installer {
                     .items_center()
                     .justify_center()
                     .child(icon("check", 12., t.on_accent))
-                    .with_animation(
+                    .motion(
+                        t.still,
                         ("done", i),
                         Animation::new(Duration::from_millis(300)).with_easing(ease_out_quint()),
                         |d, k| d.opacity(k),
-                    )
-                    .into_any_element(),
+                    ),
             };
             div()
                 .h(px(40.))
@@ -962,7 +1023,8 @@ impl Installer {
                 20.,
                 t.on_accent,
             )))
-            .with_animation(
+            .motion(
+                t.still,
                 ("badge", self.nav),
                 Animation::new(Duration::from_millis(520)).with_easing(ease_out_quint()),
                 |d, k| d.opacity(k).size(px(40. + 16. * k)),
@@ -976,6 +1038,7 @@ impl Installer {
                     "chev",
                     &format!("Open {NAME} when I finish"),
                     "This opens the app once without starting a chat.",
+                    self.open_after,
                     check(t, self.open_after),
                 )
                 .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
@@ -994,6 +1057,7 @@ impl Installer {
                         "Eject the disk image",
                         "After the installer closes, it will also move the downloaded disk image to the Trash if it can find it. \
                          This choice sends nothing to anyone and uses none of your plan.",
+                        self.eject_after,
                         check(t, self.eject_after),
                     )
                     .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
@@ -1095,6 +1159,7 @@ impl Installer {
                         "Also remove settings and the saved layout",
                         "If this computer has a Switchboard helper, this also removes its connection to the home computer. \
                          Leave this off to keep them. This choice sends no chat text to an agent and uses none of your plan.",
+                        self.remove_data,
                         switch(t, self.remove_data),
                     )
                     .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {

@@ -24,6 +24,11 @@ case "$state" in
 esac
 if [ -n "${SB_SHOT_SETTINGS:-}" ]; then
   printf '%s' "$SB_SHOT_SETTINGS" >"$O/settings.json"
+elif [ -n "${SB_SHOT_TEXT:-}" ]; then
+  case "$SB_SHOT_TEXT" in
+    100|115|130|150) printf '{"ui_text_scale":1.%s}' "${SB_SHOT_TEXT#1}" >"$O/settings.json" ;;
+    *) exit 2 ;;
+  esac
 fi
 if [ -n "$drive" ] && [ -f "$drive" ]; then
   SB_DRIVE="$(sed "s#\\\$O#$O#g" "$drive")"

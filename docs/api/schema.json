@@ -873,6 +873,9 @@
         "v": "int"
       },
       "observed": true,
+      "optional_response_fields": {
+        "machines[].sessions[].model_switch.revision": "str"
+      },
       "query": {
         "all": "int",
         "changes": "int"
@@ -1708,7 +1711,10 @@
       "response": {
         "ok": "bool"
       },
-      "observed": true
+      "observed": true,
+      "optional_body_fields": {
+        "revision": "str"
+      }
     },
     "POST /api/new": {
       "version": 1,
@@ -2837,6 +2843,7 @@
       "syncfiles.py"
     ],
     "/api/shared_files/note": [
+      "features.py",
       "syncfiles.py"
     ],
     "/api/shared_files/undo": [

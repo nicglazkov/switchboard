@@ -78,6 +78,23 @@ class StartJobTest(JobBase):
         self.assertNotIn('ANTHROPIC_API_KEY', l['env'])
         self.assertEqual(l['argv'][-1], 'hello')
 
+    def test_a_failed_start_does_not_take_another_receipt(self):
+        prompts = ['first', 'second', 'third']
+        jobs = [self.job(dict(verb='start', folder='proj', prompt=text)) for text in prompts]
+        seen = []
+        def launch(argv, cwd, env):
+            text = argv[-1]
+            seen.append(text)
+            if text == 'second':
+                raise TimeoutError('missing answer')
+            return 0, '  claude stop %08x    stop this session\n' % (100 + prompts.index(text))
+        with mock.patch.object(self.sb, 'JOBS_PARALLEL', 1):
+            self.drain(runner=launch)
+        self.assertCountEqual(seen, prompts)
+        results = [self.sb.rpc(dict(verb='job', id=jid), NOW + 6, agents=[]) for jid in jobs]
+        self.assertEqual([r['state'] for r in results], ['done', 'error', 'done'])
+        self.assertEqual([results[i]['bg_id'] for i in (0, 2)], ['00000064', '00000066'])
+
     def test_start_rejects_bad_input(self):
         for req in [{'verb': 'start', 'folder': '../x'}, {'verb': 'start', 'folder': 'nope'},
                     {'verb': 'start', 'folder': 'proj', 'model': 'gpt'}, {'verb': 'start', 'folder': 'proj', 'name': 'a\nb'}]:
@@ -662,15 +679,46 @@ class LaunchHealthTest(JobBase):
         self.assertIn(['stop', '22222222'], self.calls)
 
     def test_launch_reuses_only_a_ready_session_id(self):
-        for sid in (SID_A, None):
+        for sid in (SID_A, None, 'not-a-session'):
             jid = self.job({'verb': 'start', 'folder': 'proj', 'prompt': 'hello'})
             rows = [{'id': 'other', 'pid': 2, 'sessionId': SID_B},
                     {'id': '3022c163', 'pid': 9, 'sessionId': sid}]
             with mock.patch.object(self.sb, 'claude_agents', return_value=rows), \
                     mock.patch.object(self.sb, 'bg_session_id', return_value=SID_B) as lookup:
                 self.drain(live=self.sb.wait_live)
-            self.assertEqual(lookup.call_count, int(sid is None))
-            self.assertEqual(self.sb._jget(self.sb.paths_q()['queue'] / f'{jid}.result.json')['sid'], sid or SID_B)
+            self.assertEqual(lookup.call_count, int(sid != SID_A))
+            self.assertEqual(self.sb._jget(self.sb.paths_q()['queue'] / f'{jid}.result.json')['sid'], SID_A if sid == SID_A else SID_B)
+
+    def test_link_lookup_keeps_the_ready_id_without_listing_again(self):
+        with mock.patch.object(self.sb, 'run_claude_cmd', return_value=''), mock.patch.object(
+                self.sb, 'claude_dir', return_value=self.cdir) as dirs, mock.patch.object(self.sb, 'claude_agents') as agents:
+            self.assertIsNone(self.sb.find_url('abcd1234', wait=0, sid=SID_A))
+            dirs.assert_called_once()
+            agents.assert_not_called()
+
+    def test_launch_receipt_belongs_to_one_account(self):
+        bg = 'abcd1234'
+        rows = [dict(id=bg, account='default', pid=9, sessionId=SID_A)]
+        with self.sb.as_account('work'), mock.patch.object(self.sb, 'claude_agents', return_value=rows):
+            self.assertEqual(self.sb.wait_live(bg, wait=0), 'unknown')
+            self.assertIsNone(self.sb.bg_session_id(bg))
+            rows.append(dict(id=bg, account='work', pid=10, sessionId=SID_B))
+            ready = {}
+            self.assertEqual(self.sb.wait_live(bg, wait=0, ready=ready), 'ready')
+            self.assertEqual(ready['sessionId'], SID_B)
+            self.assertEqual(self.sb.bg_session_id(bg), SID_B)
+            self.assertNotIn('sid', self.sb._master_ticket(dict(bg_id=bg)))
+            self.assertEqual(self.sb._master_ticket(dict(bg_id=bg, account='work'))['sid'], SID_B)
+            rows.append(dict(id=bg, account='work', pid=11, sessionId=SID_A))
+            self.assertEqual(self.sb.wait_live(bg, wait=0), 'unknown')
+            self.assertIsNone(self.sb.bg_session_id(bg))
+
+    def test_background_row_without_id_is_not_a_confirmed_failed_launch(self):
+        rows = [dict(kind='background', sessionId=SID_A, status='busy')]
+        with mock.patch.object(self.sb, 'claude_agents', return_value=rows):
+            self.assertEqual(self.sb.wait_live('abcd1234', wait=0), 'unknown')
+            with mock.patch.object(self.sb, 'stop_bg', side_effect=OSError()), self.assertRaises(self.sb.RpcError):
+                self.sb.end_bg('abcd1234')
 
     def test_wait_live_reads_the_agent_pid(self):
         seen = iter([[{'id': 'abcd1234', 'state': 'blocked'}], [{'id': 'abcd1234', 'pid': 9, 'status': 'idle'}]])

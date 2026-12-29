@@ -18,6 +18,12 @@ On Mac, Windows and Linux, open a supported terminal chat. Choose **Chat** to re
 
 Choose the icon on a chat card to change it. The server shares the choice with other devices. **Settings > Appearance > Chat icons** hides the icons on this computer only.
 
+## Send when awake and idle
+
+Type a message without attachments. If the chat is busy, asleep or waiting for an answer, choose **Send when awake and idle**. On iPhone, tap the clock beside the message box. The option needs a connection to your home computer and support from both the server and the chat’s helper.
+
+The message won’t wake the chat or answer a question. Answer separately or wake the chat yourself when you’re ready. If the computer stays offline, the chat stays asleep or a question stays open, the wait ends after 15 minutes. Work already running in a sub-chat or background command can take up to four hours. If delivery is unclear, check the conversation before sending again.
+
 ## Talk to Switchboard
 
 Choose **Talk** in the title bar or press **F6**. On the board you talk to Switchboard, even if you’ve selected a row. Try “Which chats need me?” or “What’s running?” Say “Open Work” to talk to a chat named Work. To talk directly to a chat, open it and choose **Talk** or press **F6**. You can choose F7 or F8 in the panel.
@@ -52,7 +58,7 @@ In a separate terminal window, use **Ctrl+F6** to move between areas. Put the cu
 
 ## Local terminal input
 
-On Windows, if a local program stops reading a paste, Ctrl+C cuts off the remaining text and asks Windows to interrupt the program. Text it already read may still take effect. Closing the tab cancels pending input and ends the shell. Unsaved work may be lost.
+If a local program stops reading a paste, press Ctrl+C to cancel the rest and ask the program to stop. Text it already read may still take effect. Closing the tab cancels pending input and ends the shell. On Windows, this also closes programs Switchboard could track with the shell. Save your work before closing the tab.
 
 ## File names in Changes
 

@@ -1408,6 +1408,7 @@ impl SettingsView {
                     .child(self.devices_trouble(t, &format!("Couldn't load paired devices. {e}")))
                     .child(
                         ui::line_btn(t, "dev-retry", 30.)
+                            .aria_label("Try again")
                             .child("Try again")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.devices_load(cx))),
                     )
@@ -1523,22 +1524,24 @@ impl SettingsView {
                     .child(status)
                     .children(computer.clone().map(|machine| {
                         ui::line_btn(t, SharedString::from(format!("device-kind-{i}")), 30.)
+                            .aria_label("Change kind")
                             .child("Change kind")
                             .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.open_machine(machine.clone(), cx)))
                     }))
                     .when(r.phone || computer.is_some(), |row| {
                         let (id, name) = (r.id.clone(), r.edit_name.clone());
                         row.child(
-                            ui::line_btn(t, SharedString::from(format!("rename-{i}")), 30.).child("Rename").on_click(
-                                cx.listener(move |v, _: &ClickEvent, window, cx| {
+                            ui::line_btn(t, SharedString::from(format!("rename-{i}")), 30.)
+                                .aria_label("Rename")
+                                .child("Rename")
+                                .on_click(cx.listener(move |v, _: &ClickEvent, window, cx| {
                                     v.dev.editing = Some(id.clone());
                                     v.device_name.update(cx, |f, cx| {
                                         f.set_value(name.clone(), window, cx);
                                         f.focus(window, cx);
                                     });
                                     cx.notify();
-                                }),
-                            ),
+                                })),
                         )
                     })
                     // The button keeps its place while the row is open, so nothing moves under the pointer.
@@ -1551,15 +1554,16 @@ impl SettingsView {
                         .flex()
                         .gap(px(8.))
                         .child(div().flex_1().child(gpui_base::Input::new(&self.device_name)))
-                        .child(ui::primary_btn(t, "save-phone", 30.).child("Save name").on_click(cx.listener(
-                            move |v, _: &ClickEvent, _, cx| {
-                                let name = v.device_name.read(cx).value().to_string();
-                                let core = v.app.read(cx).core.clone();
-                                let id = id.clone();
-                                let machine = computer.clone();
-                                let base = v.dev.rename_base(core.server().as_deref());
-                                cx.spawn(async move |this, cx| {
-                                    let result = cx
+                        .child(
+                            ui::primary_btn(t, "save-phone", 30.).aria_label("Save name").child("Save name").on_click(
+                                cx.listener(move |v, _: &ClickEvent, _, cx| {
+                                    let name = v.device_name.read(cx).value().to_string();
+                                    let core = v.app.read(cx).core.clone();
+                                    let id = id.clone();
+                                    let machine = computer.clone();
+                                    let base = v.dev.rename_base(core.server().as_deref());
+                                    cx.spawn(async move |this, cx| {
+                                        let result = cx
                                         .background_executor()
                                         .spawn(async move {
                                             let Some(base) = base else {
@@ -1590,24 +1594,25 @@ impl SettingsView {
                                             }
                                         })
                                         .await;
-                                    let _ = this.update(cx, |v, cx| {
-                                        v.dev.error = result.err().map(|e| format!("Could not save the name. {e}"));
-                                        if v.dev.error.is_none() {
-                                            v.dev.editing = None;
-                                            v.devices_load(cx);
-                                        }
-                                        cx.notify();
-                                    });
-                                })
-                                .detach();
-                            },
-                        )))
-                        .child(ui::line_btn(t, "cancel-phone", 30.).child("Cancel").on_click(cx.listener(
-                            |v, _: &ClickEvent, _, cx| {
+                                        let _ = this.update(cx, |v, cx| {
+                                            v.dev.error = result.err().map(|e| format!("Could not save the name. {e}"));
+                                            if v.dev.error.is_none() {
+                                                v.dev.editing = None;
+                                                v.devices_load(cx);
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                }),
+                            ),
+                        )
+                        .child(ui::line_btn(t, "cancel-phone", 30.).aria_label("Cancel").child("Cancel").on_click(
+                            cx.listener(|v, _: &ClickEvent, _, cx| {
                                 v.dev.editing = None;
                                 cx.notify();
-                            },
-                        ))),
+                            }),
+                        )),
                 )
             })
             .when(open, |d| d.child(self.devices_confirm(t, r, i, cx)))
@@ -1715,21 +1720,23 @@ impl SettingsView {
                                 .gap(px(6.))
                                 .child(
                                     ui::line_btn(t, "dev-add-more", 30.)
+                                        .aria_label("Add another device")
                                         .child("Add another device")
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.devices_add(cx))),
                                 )
                                 .when(add.computer.is_some(), |row| {
                                     row.child(
-                                        ui::line_btn(t, "dev-share-setup", 30.).child("Preview shared setup").on_click(
-                                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        ui::line_btn(t, "dev-share-setup", 30.)
+                                            .aria_label("Preview shared setup")
+                                            .child("Preview shared setup")
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                                 if let Some(target) =
                                                     this.dev.add.as_ref().and_then(|card| card.computer.clone())
                                                 {
                                                     this.shared.setup = Some(target);
                                                     this.go(super::Section::SharedFiles, cx);
                                                 }
-                                            }),
-                                        ),
+                                            })),
                                     )
                                 })
                                 .child(done("Done")),

@@ -22,11 +22,16 @@ impl Audio {
     }
 
     pub fn start(&mut self, say: Option<&str>) -> Result<(), &'static str> {
+        self.start_at_rate(say, false)
+    }
+
+    pub fn start_at_rate(&mut self, say: Option<&str>, slower: bool) -> Result<(), &'static str> {
         unsafe {
             let class = SBVoiceClass();
             if let Some(text) = say {
                 let s = CString::new(text).map_err(|_| "I couldn’t read that aloud.")?;
-                let _: () = msg_send![class, speak: s.as_ptr()];
+                let slow = i32::from(slower);
+                let _: () = msg_send![class, speak: s.as_ptr() slower: slow];
             } else {
                 let _: () = msg_send![class, listen];
             }

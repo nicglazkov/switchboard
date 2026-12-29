@@ -5,7 +5,7 @@
 
 use sb_scene::camera::Camera;
 use sb_scene::gpu::Gpu;
-use sb_scene::harbor::Hand;
+use sb_scene::harbor::{Hand, Season};
 use sb_scene::islands::Islands;
 use sb_scene::stage::{Draw, Pass, Play, SOFT};
 use sb_scene::{
@@ -63,8 +63,10 @@ fn steps(view: View) -> Vec<(String, Setup, View)> {
         ("chat-on", Setup { chat: true, ..on(Step::Chat, 2) }),
         ("done", Setup { chat: true, flags: flags(&[0, 2, 8]), ..on(Step::Done, 2) }),
         ("done-7", Setup { chat: true, flags: flags(&[0, 2, 8]), ..on(Step::Done, 7) }),
-        ("winter", Setup { chat: true, winter: true, flags: flags(&[0, 2, 8]), ..on(Step::Done, 4) }),
-        ("winter-day", Setup { winter: true, ..at(Step::Open, Link::Off) }),
+        ("winter", Setup { chat: true, season: Season::Winter, flags: flags(&[0, 2, 8]), ..on(Step::Done, 4) }),
+        ("spring-day", Setup { season: Season::Spring, ..at(Step::Open, Link::Off) }),
+        ("autumn-day", Setup { season: Season::Autumn, ..at(Step::Open, Link::Off) }),
+        ("winter-day", Setup { season: Season::Winter, ..at(Step::Open, Link::Off) }),
     ];
     shots.map(|(name, s)| (name.into(), s, view)).into()
 }

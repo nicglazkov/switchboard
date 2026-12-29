@@ -526,6 +526,7 @@ impl BoardView {
                                 ui::line_btn(&t, SharedString::from(format!("sub-undec-{i}")), 24.)
                                     .px(px(8.))
                                     .text_size(crate::ui::font(11.5))
+                                    .aria_label("Take back")
                                     .child("Take back")
                                     .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         let core = this.app.read(cx).core.clone();
@@ -690,11 +691,17 @@ impl BoardView {
                     .flex_col()
                     .gap(px(10.))
                     .child(ui::wrap(why).text_size(crate::ui::font(13.)).line_height(relative(1.45)).text_color(t.ink2))
-                    .child(div().flex().child(
-                        ui::primary_btn(&t, "ch-chat", 34.).px(px(14.)).child("Open chat").on_click(
-                            cx.listener(move |this, _: &ClickEvent, _, cx| this.open_terminal(k.clone(), false, cx)),
+                    .child(
+                        div().flex().child(
+                            ui::primary_btn(&t, "ch-chat", 34.)
+                                .px(px(14.))
+                                .aria_label("Open chat")
+                                .child("Open chat")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.open_terminal(k.clone(), false, cx)
+                                })),
                         ),
-                    )),
+                    ),
             )
             .into_any_element();
         }
@@ -731,6 +738,7 @@ impl BoardView {
                             ui::primary_btn(&t, "ch-term", 34.)
                                 .px(px(14.))
                                 .child(ui::icon("term", 15., t.on_accent))
+                                .aria_label("Open terminal")
                                 .child("Open terminal")
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.open_terminal(k.clone(), false, cx)
@@ -1583,14 +1591,18 @@ impl BoardView {
                             ui::wrap(cmd.clone()).font_family(NUM).text_size(crate::ui::font(12.)).text_color(t.ink),
                         ),
                 )
-                .child(div().flex().justify_end().gap(px(6.)).child(close("ins-tools-done", "Done")).child(
-                    ui::line_btn(&t, "ins-tools-copy", 30.).child(ui::icon("copy", 13., t.dim)).child("Copy").on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            crate::state::copy_text(cx, c2.clone());
-                            this.app.update(cx, |s, cx| s.toast("Copied the command", None, false, cx));
-                        }),
+                .child(
+                    div().flex().justify_end().gap(px(6.)).child(close("ins-tools-done", "Done")).child(
+                        ui::line_btn(&t, "ins-tools-copy", 30.)
+                            .child(ui::icon("copy", 13., t.dim))
+                            .aria_label("Copy")
+                            .child("Copy")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                crate::state::copy_text(cx, c2.clone());
+                                this.app.update(cx, |s, cx| s.toast("Copied the command", None, false, cx));
+                            })),
                     ),
-                ))
+                )
                 .into_any_element();
         }
         let Some(lib) = c.app.lib() else { return div().into_any_element() };
@@ -1657,6 +1669,7 @@ impl BoardView {
                             .px(px(12.))
                             .text_size(crate::ui::font(12.5))
                             .child(ui::icon("relaunch", 13., t.on_accent))
+                            .aria_label("Restart and attach")
                             .child("Restart and attach")
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.tools_pick = None;

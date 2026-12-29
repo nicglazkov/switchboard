@@ -73,7 +73,7 @@ class StartIdTest(RpcBase):
         jp = self.sb.paths_q()['queue'] / '0123456789ab.json'
         self.assertEqual(self.ask()['state'], 'queued')
         jp.rename(jp.with_suffix('.claimed'))  # its launcher is just taking it
-        self.assertNotIn('unknown job', self.ask()['error'])
+        self.assertEqual(self.ask()['state'], 'queued')
         self.assertEqual(self.ask('start')['job'], '0123456789ab')  # sent twice: the same job
         self.assertFalse(jp.exists())
 

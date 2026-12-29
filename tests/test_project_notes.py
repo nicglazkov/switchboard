@@ -193,11 +193,14 @@ class ProjectNotesTest(unittest.TestCase):
         route = '/api/shared_files/note'
         with self.assertRaises(server.HttpError):
             self.app.post(route, body)
+        with self.assertRaises(server.HttpError) as denied:
+            self.app.post(route, dict(body, by='chat'), ua='SwitchboardDesktop/1')
+        self.assertEqual(denied.exception.code, 403)
         path.write_text('Changed')
         with self.assertRaises(server.HttpError):
             self.app.post(route, body, ua='SwitchboardApp/2')
         path.write_text('Original')
-        self.app.post(route, body, ua='SwitchboardDesktop/1')
+        self.app.post(route, dict(body, by='you', **{'from': {'machine': 'studio'}}), ua='SwitchboardDesktop/1')
         path.write_text('Changed')
         versions = read()['notes']
         self.assertEqual({n['title'].split(':')[0] for n in versions},

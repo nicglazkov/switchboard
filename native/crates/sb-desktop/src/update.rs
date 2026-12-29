@@ -852,6 +852,7 @@ impl BoardView {
                                     .px(px(14.))
                                     .text_size(crate::ui::font(13.))
                                     .child(ui::icon("update", 14., t.on_accent))
+                                    .aria_label("Update and restart")
                                     .child("Update and restart")
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.app.update(cx, |s, cx| s.run_update(Then::Restart, cx))
@@ -884,6 +885,10 @@ impl BoardView {
                 .gap(px(4.))
                 .text_size(crate::ui::font(13.))
                 .child(ui::wrap(item.description()))
+                .children(item.helper_guide().map(|url| {
+                    ui::link(&t, ("helper-guide", index), "Update instructions")
+                        .on_click(move |_, _, cx| crate::state::open_link(cx, &url))
+                }))
                 .children(notes.map(|url| {
                     ui::link(&t, ("changes", index), "What's new")
                         .on_click(move |_, _, cx| crate::state::open_link(cx, &url))
@@ -1002,6 +1007,15 @@ fn chip_label(upd: &Upd) -> String {
     }
 }
 
+fn app_progress(state: &Upd, version: &str) -> String {
+    match state {
+        Upd::Getting { .. } => format!(" Updating to version {version}. {}.", chip_label(state)),
+        Upd::Failed(_) => format!(" Update to version {version} failed. Select “Update failed” for details."),
+        Upd::OnQuit(_) => format!(" Version {version} will install when you quit."),
+        Upd::Idle => format!(" Version {version} is ready. Open the update at the top of the window."),
+    }
+}
+
 /// Settings > Updates: what this build does about updates, in plain words.
 pub fn status_line(app: &AppState) -> String {
     if let Some(off) = up::off_reason() {
@@ -1023,8 +1037,7 @@ pub fn status_line(app: &AppState) -> String {
         (Some(o), _) if !show_offer(app) => {
             format!(" Version {} was put off. Choose Check now to show it again.", o.version)
         }
-        (Some(o), Upd::OnQuit(_)) => format!(" Version {} will install when you quit.", o.version),
-        (Some(o), _) => format!(" Version {} is ready. Select Update ready at the top of the window.", o.version),
+        (Some(o), state) => app_progress(state, &o.version),
         (None, _) if app.update_busy => String::new(),
         (None, _) if app.update_err.is_some() => {
             format!(
@@ -1032,7 +1045,7 @@ pub fn status_line(app: &AppState) -> String {
                 app.update_err.as_deref().unwrap_or_default()
             )
         }
-        (None, _) if app.update_at.is_some() => " No update available.".to_string(),
+        (None, _) if app.update_at.is_some() => " No desktop app update was offered.".to_string(),
         _ => String::new(),
     };
     format!(
@@ -1063,6 +1076,15 @@ mod tests {
         assert!(deferred("42", Some("42"), &Upd::Idle));
         assert!(!deferred("43", Some("42"), &Upd::Idle));
         assert!(!deferred("42", Some("42"), &Upd::Failed("Retry".into())));
+    }
+
+    #[test]
+    fn settings_do_not_offer_a_download_again_while_it_runs_or_after_failure() {
+        let getting =
+            Upd::Getting { got: Arc::new(AtomicU64::new(1)), total: Arc::new(AtomicU64::new(2)), then: Then::Restart };
+        assert!(app_progress(&getting, "2").contains("Downloading 50%"));
+        assert!(app_progress(&Upd::Failed("retry".into()), "2").contains("Select “Update failed”"));
+        assert!(app_progress(&Upd::Idle, "2").contains("is ready"));
     }
 
     #[test]

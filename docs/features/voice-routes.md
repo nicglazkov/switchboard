@@ -26,11 +26,17 @@ Claude Haiku can receive your question, the previous exchange, titles and states
 
 Listen to the whole question. Say “Sure, go ahead” or “Not now,” or use the **Yes** or **No** button. The Yes button names the action. If Switchboard asks which chat you mean, say its name or choose a chat on screen.
 
-On iPhone, “Mm-hm” can mean yes after Switchboard asks you to confirm a proposal. For a named stop, give a clear yes on its own. If you add instructions, Switchboard asks again. Agent permissions still need a tap.
+On desktop and iPhone, “Mm-hm” can mean yes once you’ve heard the proposal. For a named stop, give a clear yes on its own. If you add instructions, Switchboard asks again. Agent permissions still need a tap.
+
+“Anyone need me?” checks for waiting chats. “Which computers are up?” lists connected computers. When the board offers a list, say “The first one” or “Number two”. If only one computer is available, check its name before saying yes.
+
+For a new chat, “Yeah, and use Codex” starts the task with Codex. “Yes, if the tests pass” or “Which one is faster?” leaves the proposal open. Give one request at a time. If you want two different chats to do something, name the first chat and its task, then make the second request separately.
+
+Say “What did you say?” to repeat a question or reply. “Say that slower” slows the replay on desktop and with **On this phone**. The ChatGPT plan voice repeats at its usual speed.
 
 “Maybe” asks Switchboard to repeat the question. If you are sending a message, “Yes, and check the cost” can send it with those extra words.
 
-“Never mind” cancels a proposal. If Switchboard is already checking for a reply, it stops checking. Work already sent can continue. To stop work, open the intended chat and say “Stop” on its own. Switchboard won’t guess which chat you mean by “the other one.”
+“Never mind” cancels a proposal. If Switchboard is already checking for a reply, it stops checking. Work already sent can continue. To stop work, open the intended chat and say “Stop” on its own. If “the other one” is unclear, name the chat.
 
 In a voice chat, say “Give me a second” if you need a pause. A longer instruction such as “Stop changing the theme” goes to the chat as a message. Say “Stop” by itself to request a stop.
 
@@ -38,7 +44,7 @@ In a voice chat, say “Give me a second” if you need a pause. A longer instru
 
 Use the chat to answer an agent’s question or grant permission. The Yes and No buttons above apply to Switchboard’s own proposals.
 
-On iPhone, a conversation started inside a chat can also offer a spoken choice for a simple Claude Code question about color, theme or style. Use **On this phone** with the app in front. With VoiceOver or Take your time on, or if you have a draft or attachments, answer on screen. Wait until you hear “Say the option number,” then say “two” or “option two.” If the question changes, the phone can’t verify it, or the conversation used the ChatGPT plan, answer on screen.
+On iPhone, a conversation started inside a chat can also offer a spoken choice for a simple Claude Code question about color, theme or style. Use **On this phone** with the app in front. With VoiceOver or Take your time on, or if you have a draft or attachments, answer on screen. Listen to all the choices, then say the name, “two” or “the second one”. If the question changes, the phone can’t verify it, or the conversation used the ChatGPT plan, answer on screen.
 
 ## Talk inside a desktop chat
 

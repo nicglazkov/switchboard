@@ -206,6 +206,8 @@ class CacheTest(AgentBase):
         self.assertEqual(len(asked), 1, 'half a minute old is fresh enough')
         self.sb.account_now(NOW + 61, 60, asker)
         self.assertEqual(len(asked), 2)
+        self.sb.account_now(NOW + 62, 0, asker)
+        self.assertEqual(len(asked), 3, 'manual refresh bypasses the minimum age')
         self.assertFalse(self.sb._account_lock().exists(), 'the slot is free again')
 
     def test_the_verb_waits_for_a_report_already_on_its_way(self):
