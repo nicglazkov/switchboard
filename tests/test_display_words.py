@@ -12,7 +12,7 @@ def source(path):
 
 class DisplayWords(unittest.TestCase):
     def test_waiting_is_distinct_from_answering_or_waking(self):
-        for path in ('ios/App/V4/V4Talk.swift', 'native/crates/sb-desktop/src/chatpage.rs'):
+        for path in ('native/crates/sb-desktop/src/chatpage.rs',):
             with self.subTest(path=path):
                 hint = next(line for line in source(path).splitlines() if '15 minutes' in line
                             and ('accessibilityHint' in line or 'aria_label' in line))
@@ -29,8 +29,7 @@ class DisplayWords(unittest.TestCase):
     def test_installed_app_and_installer_have_different_instructions(self):
         words = source('ios/App/Views/MachinesView.swift')
         self.assertIn('Get an invitation link', words)
-        self.assertIn('Get a new install code', words)
-        self.assertIn('Install code:', words)
+        self.assertIn('New code', words)
 
     def test_both_switch_recovery_screens_explain_what_stopping_does(self):
         words = source('ios/App/V4/V4ModelSwitch.swift')

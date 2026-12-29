@@ -1056,11 +1056,6 @@ impl Core {
         self.client.todo_act(&act.body(machine, sid, id, rev))
     }
 
-    /// Tells the agent what was ticked and answered, without waiting for the next message.
-    pub fn todo_send(&self, machine: &str, sid: &str) -> Result<todo::ApiSent, CoreError> {
-        self.client.todo_send(machine, sid)
-    }
-
     pub fn set_prefs(&self, body: &serde_json::Value) -> Result<(), CoreError> {
         self.client.set_prefs(body)
     }

@@ -501,6 +501,8 @@ pub struct TermTab {
     size: (u16, u16),
     want: Option<(u16, u16)>,
     resize_gen: u64,
+    retry_resize: bool,
+    retry_focus: bool,
     sync_armed: bool,
     geom: Option<(Metrics, Bounds<Pixels>)>,
     /// Text an input method is composing, shown at the cursor.
@@ -653,15 +655,6 @@ impl TermTab {
         // A tab whose chat is not running looks again when the list changes: the chat may be up by now.
         let list = cx.observe(&app, |this, _, cx| this.on_list(cx));
         let foryou = cx.new(|cx| crate::foryou::ForYou::new(app.clone(), cx));
-        let sends = cx.subscribe(&foryou, |this, _, ev: &crate::foryou::SendAsleep, cx| {
-            // (a chat's list has its sub-chats' things too)
-            let mine = this.key.as_ref() == Some(&ev.0) || this.chat(cx).is_some_and(|s| s.key == ev.0);
-            if mine {
-                return this.send_answers(cx);
-            }
-            let key = ev.0.clone();
-            this.app.update(cx, |_, cx| cx.emit(AppEvent::SendAsleep(key)));
-        });
         let foryou_line = cx.new(|cx| crate::foryou::Line::new(&foryou, cx));
         let changes = cx.new(|cx| crate::changes::Line::new(app.clone(), cx));
         let opens = cx.subscribe(&changes, |this, _, _: &crate::changes::OpenChanges, cx| this.view_changes(cx));
@@ -708,6 +701,8 @@ impl TermTab {
             size: (120, 36),
             want: None,
             resize_gen: 0,
+            retry_resize: false,
+            retry_focus: false,
             sync_armed: false,
             geom: None,
             marked: None,
@@ -780,7 +775,7 @@ impl TermTab {
             park_task: None,
             waking: false,
             ended_at: None,
-            _subs: vec![sub, list, sends, opens, says, finds, found],
+            _subs: vec![sub, list, opens, says, finds, found],
         };
         match start {
             Start::Chat(key) | Start::Stopped(key) if app.read(cx).snap.session(&key).is_none() => {
@@ -1932,9 +1927,9 @@ impl TermTab {
         }
         if let Some(tx) = &self.conn {
             let (cols, rows) = if self.hub_sizes { self.want.unwrap_or(self.size) } else { self.size };
-            let _ = tx.try_send(ToHub::Resize { cols, rows });
+            self.retry_resize = tx.try_send(ToHub::Resize { cols, rows }).is_err();
             if self.focused {
-                let _ = tx.try_send(ToHub::Focus);
+                self.retry_focus = self.retry_resize || tx.try_send(ToHub::Focus).is_err();
             }
         }
         self.unsent = false;
@@ -2023,7 +2018,10 @@ impl TermTab {
             return;
         }
         if let Some(tx) = self.conn.as_ref().filter(|_| self.phase == Phase::Open) {
-            let _ = tx.try_send(ToHub::Focus);
+            self.retry_focus = self.retry_resize || tx.try_send(ToHub::Focus).is_err();
+            if self.retry_focus {
+                return;
+            }
             // the hub makes this view the owner for this; say so here at once, so the focus report goes out
             self.owner = true;
         }
@@ -2040,6 +2038,8 @@ impl TermTab {
     }
 
     fn end_conn(&mut self, how: ToHub) {
+        self.retry_resize = false;
+        self.retry_focus = false;
         self.pasting = 0;
         if let Some(tx) = self.conn.take() {
             let _ = tx.try_send(how);
@@ -2390,7 +2390,12 @@ impl TermTab {
         let first = self.want.is_none();
         self.want = Some(want);
         match size_step(self.hub_sizes, self.phase == Phase::Open, first) {
-            SizeStep::Now => self.apply_size(true),
+            SizeStep::Now => {
+                self.apply_size(true);
+                if self.retry_resize {
+                    cx.notify();
+                }
+            }
             step => {
                 // Only once the window stops moving, so a drag does not reflow the program on every frame.
                 self.resize_gen += 1;
@@ -2403,7 +2408,10 @@ impl TermTab {
                         }
                         if step == SizeStep::Ask {
                             if let (Some((cols, rows)), Some(tx)) = (t.want, t.conn.as_ref()) {
-                                let _ = tx.try_send(ToHub::Resize { cols, rows });
+                                t.retry_resize = tx.try_send(ToHub::Resize { cols, rows }).is_err();
+                                if t.retry_resize {
+                                    cx.notify();
+                                }
                             }
                         } else {
                             t.apply_size(true);
@@ -2416,6 +2424,25 @@ impl TermTab {
         }
     }
 
+    // Coalesce backpressure to the latest dimensions. Focus follows resize
+    // so the hub never gives the new owner the previous window's size.
+    fn retry_size(&mut self) -> bool {
+        let Some(tx) = self.conn.as_ref().filter(|tx| !tx.is_closed() && self.phase == Phase::Open) else {
+            return false;
+        };
+        if self.retry_resize {
+            let (cols, rows) = self.want.unwrap_or(self.size);
+            self.retry_resize = tx.try_send(ToHub::Resize { cols, rows }).is_err();
+        }
+        if self.retry_focus && !self.retry_resize {
+            self.retry_focus = self.focused && tx.try_send(ToHub::Focus).is_err();
+            if self.focused && !self.retry_focus {
+                self.owner = true;
+            }
+        }
+        self.retry_resize || self.retry_focus
+    }
+
     fn apply_size(&mut self, send: bool) {
         let Some((c, r)) = self.want else { return };
         if (c, r) == self.size {
@@ -2425,7 +2452,7 @@ impl TermTab {
         self.quiet_until = self.quiet_until.max(AppState::now() + 1.0);
         self.term.resize(GridSize { cols: c as usize, rows: r as usize });
         if send && let Some(tx) = &self.conn {
-            let _ = tx.try_send(ToHub::Resize { cols: c, rows: r });
+            self.retry_resize = tx.try_send(ToHub::Resize { cols: c, rows: r }).is_err();
         }
     }
 
@@ -4310,6 +4337,9 @@ impl Render for TermTab {
                 self.send(if focused { b"\x1b[I".to_vec() } else { b"\x1b[O".to_vec() });
             }
         }
+        if self.retry_size() {
+            window.request_animation_frame();
+        }
         let wide =
             f32::from(window.viewport_size().width) >= 1100. * ui::text_scale(self.app.read(cx).settings.ui_text_scale);
         let mouse_mode = self.phase == Phase::Open && self.term.mode().intersects(TermMode::MOUSE_MODE);
@@ -6108,9 +6138,7 @@ mod held_paste_tests {
             let went = |cx: &gpui::VisualTestContext| list.read_with(cx, |l, cx| l.went(KEY, cx));
             list.update_in(cx, |l, window, cx| {
                 let ask = serde_json::json!([{"id": "yes", "text": "May it go up?", "answer": "yesno", "at": 1}]);
-                if place == "board" {
-                    l.fill(KEY, ask, cx); // (all three show the same)
-                }
+                l.fill(KEY, ask, cx);
                 l.show(window, cx);
             });
             cx.run_until_parked();
@@ -6132,9 +6160,9 @@ mod held_paste_tests {
             press(cx);
             assert!(app.read_with(cx, |a, _| a.busy_ask.is_none()), "this Enter was for the question ({place})");
             assert_eq!(went(cx), n, "and only for it ({place})");
-            assert_eq!(cx.update(|window, cx| window.focused(cx)), had, "Yes has the keyboard again");
+            assert_eq!(cx.update(|window, cx| window.focused(cx)), had, "Done has the keyboard again");
             press(cx);
-            assert_eq!(went(cx), n, "nobody said yes to the agent ({place})");
+            assert_eq!(went(cx), n, "no reminder was ticked ({place})");
             list.update(cx, |l, _| l.wake());
             press(cx);
             assert_eq!(went(cx), n + 1, "a moment later it is meant ({place})");
@@ -6545,6 +6573,30 @@ mod held_paste_tests {
             assert!(grid.upgrade().is_none());
             assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).last(), Some(ToHub::Close));
         }
+    }
+
+    #[gpui::test]
+    fn full_channel_retries_latest_size_then_focus(cx: &mut TestAppContext) {
+        let (tab, _) = attached(cx);
+        tab.update(cx, |t, _| {
+            let (tx, rx) = smol::channel::bounded(1);
+            tx.try_send(ToHub::Redraw).unwrap();
+            t.conn = Some(tx);
+            t.hub_sizes = true;
+            t.focused = true;
+            t.owner = false;
+            t.want = Some((133, 45));
+            t.apply_size(true);
+            t.take_size();
+            assert!(!t.owner);
+            t.want = Some((144, 46));
+            rx.try_recv().unwrap();
+            assert!(t.retry_size());
+            assert_eq!(rx.try_recv().unwrap(), ToHub::Resize { cols: 144, rows: 46 });
+            assert!(!t.retry_size());
+            assert_eq!(rx.try_recv().unwrap(), ToHub::Focus);
+            assert!(t.owner);
+        });
     }
 
     #[gpui::test]

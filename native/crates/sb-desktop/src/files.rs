@@ -2042,7 +2042,7 @@ impl PairView {
     }
 
     fn line(&self) -> Option<String> {
-        self.r.as_ref().and_then(|r| r.install.get(self.os).cloned())
+        self.r.as_ref().filter(|r| !local_hub(&r.hub)).and_then(|r| r.install.get(self.os).cloned())
     }
 }
 
@@ -2113,6 +2113,18 @@ impl PairView {
                 )
                 .into_any_element();
         };
+        if local_hub(&r.hub) {
+            return col
+                .child(ui::wrap("This address only works on the home computer. In Devices, choose Add a device and use a network address for the invitation."))
+                .child(
+                    ui::line_btn(&t, "pair-devices", 34.)
+                        .child("Open Devices")
+                        .on_click(|_: &ClickEvent, _, cx| {
+                            crate::settings::open_at(crate::settings::Section::Devices, cx)
+                        }),
+                )
+                .into_any_element();
+        }
         let left = pair_expiry(r.expires) - now;
 
         let spaced: String = r.code.chars().map(|c| c.to_string()).collect::<Vec<_>>().join(" ");
@@ -2192,7 +2204,9 @@ impl PairView {
         let line = self.line().unwrap_or_default();
         let home = self.home.clone();
         let disabled = !current_code(&home, &self.app.read(cx).chat_home(), left, &line);
+        let note = r.note.clone().filter(|s| !s.is_empty());
         col.child(div().flex().child(seg))
+            .children(note.clone().map(ui::wrap))
             .child(div().text_size(crate::ui::font(12.5)).text_color(t.dim).child(if self.os == "windows" {
                 "Run this command in PowerShell on the new computer."
             } else {
@@ -2243,12 +2257,24 @@ impl PairView {
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.get_code(cx))),
                     ),
             )
-            .child(div().text_size(crate::ui::font(12.)).text_color(t.faint).child(
+            .when(note.is_none(), |d| {
+                d.child(div().text_size(crate::ui::font(12.)).text_color(t.faint).child(
                 "The command downloads the Switchboard helper, connects it with the code and starts it at login. It \
                  also adds Switchboard to Claude Code if needed. Existing Claude Code integration stays as it is.",
             ))
+            })
             .into_any_element()
     }
+}
+
+// The hub comes back as host:port, with brackets around IPv6.
+fn local_hub(addr: &str) -> bool {
+    let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h).trim_matches(&['[', ']'][..]).trim_end_matches('.');
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+            let ip = ip.to_canonical();
+            ip.is_loopback() || ip.is_unspecified()
+        })
 }
 
 /// When a pairing code runs out, in seconds (the server may send milliseconds).
@@ -2344,6 +2370,14 @@ mod tests {
         assert!(still_asked((1, 2), (1, 2)));
         assert!(!still_asked((1, 1), (1, 2)), "A picked, then B: A's preview is dropped");
         assert!(!still_asked((1, 2), (2, 2)), "another folder");
+    }
+
+    #[test]
+    fn local_install_addresses_need_an_invitation() {
+        for addr in ["localhost.:8137", "127.0.0.2:8137", "0.0.0.0:8137", "[::]:8137", "[::ffff:127.0.0.1]:8137"] {
+            assert!(super::local_hub(addr));
+        }
+        assert!(!super::local_hub("home.local:8137"));
     }
 
     #[test]

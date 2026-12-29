@@ -30,6 +30,13 @@ class AgentAdapters173Tests(unittest.TestCase):
         self.assertEqual(set(seen), {bad, locked, good})
         self.assertEqual([row['sid'] for row in rows], [good])
 
+    def test_provider_usage_uses_the_adapter_without_an_account_id(self):
+        adapter = sb.agent_adapter('antigravity')
+        req = {'verb': 'account_usage', 'provider': 'antigravity'}
+        with mock.patch.object(adapter, 'account_usage', return_value={'ok': True}) as read:
+            self.assertTrue(sb.rpc(req, 100)['ok'])
+            read.assert_called_once_with(None, req, 100)
+
     def test_adapters_register_every_agent_behind_one_interface(self):
         for name in ('claude', 'codex', 'antigravity', 'opencode', 'copilot'):
             ad = sb.agent_adapter(name)

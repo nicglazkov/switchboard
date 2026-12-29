@@ -165,7 +165,7 @@ enum AgentPanel {
     Loading,
     Error(String),
     List(talk::Subagents),
-    Text(String, talk::ApiTranscript),
+    Text(String, talk::ApiTranscript, bool),
 }
 
 pub struct ChatPage {
@@ -612,9 +612,9 @@ impl ChatPage {
                 .spawn(async move {
                     match target {
                         None => core.subagents(&machine, &sid).map(AgentPanel::List),
-                        Some((id, before)) => {
-                            core.subagent_text(&machine, &sid, &id, before).map(|page| AgentPanel::Text(id, page))
-                        }
+                        Some((id, before)) => core
+                            .subagent_text(&machine, &sid, &id, before)
+                            .map(|page| AgentPanel::Text(id, page, before.is_some())),
                     }
                 })
                 .await;
@@ -663,7 +663,13 @@ impl ChatPage {
                     body = body.child(format!("{} older subagents are missing from this list.", list.more));
                 }
             }
-            AgentPanel::Text(id, page) => {
+            AgentPanel::Text(id, page, older) => {
+                if *older {
+                    let id = id.clone();
+                    body = body.child(ui::link(t, "sub-newest", "Newest messages").on_click(
+                        cx.listener(move |p, _: &ClickEvent, _, cx| p.read_agents(Some((id.clone(), None)), cx)),
+                    ));
+                }
                 if page.more {
                     let (id, at) = (id.clone(), page.start);
                     body = body.child(ui::link(t, "sub-older", "Older messages").on_click(
@@ -1160,18 +1166,6 @@ impl ChatPage {
         self.to_end = true;
         self.post(s, cx);
         // (kept as a message on its way from here on)
-        self.keep(cx);
-    }
-
-    /// Wakes the chat so that it hears what was ticked and answered: the server puts that with any message (todo.py,
-    /// `attach`). What is in the box stays there.
-    pub fn send_answers(&mut self, cx: &mut Context<Self>) {
-        if !self.can_send(cx) || self.terminal.is_some() {
-            return;
-        }
-        let Some(s) = self.page.send("I went through your checklist.") else { return };
-        self.to_end = true;
-        self.post(s, cx);
         self.keep(cx);
     }
 
@@ -2441,7 +2435,6 @@ impl ChatPage {
                         },
                     ),
                 )
-                .children(crate::foryou::along(&self.foryou, cx).map(|l| small(t, l)))
                 .children(self.session(cx).and_then(|s| {
                     crate::waiting::limit_card(t, &self.app, self.app.read(cx), s, crate::waiting::At::Page)
                 }))
@@ -2634,6 +2627,16 @@ impl Render for ChatPage {
             self.list.reset(count);
         } else if count > had {
             self.list.splice(had - 1..had - 1, count - had);
+        }
+        if !self.hidden && self.here(cx) && self.error.is_none() {
+            let jump = self.foryou.read(cx).reminder_target(&self.chat(), &self.page, cx);
+            match jump {
+                Some(Ok(n)) => {
+                    self.list.scroll_to(gpui::ListOffset { item_ix: n + 1, offset_in_item: px(0.) });
+                }
+                Some(Err(())) if !self.reading_older => self.read_older(cx),
+                _ => {}
+            }
         }
         if self.finding.bring
             && let Some((&part, _)) = self.finding.marks.iter().find(|(_, m)| m.iter().any(|m| m.2))
@@ -3095,7 +3098,6 @@ mod tests {
             let _ = p.app.update(cx, |a, _| a.unsent_put(chat, &pending));
             p.typed = "second".into();
             p.send_now(cx);
-            p.send_answers(cx);
             assert_eq!(p.typed, "second");
             assert!(p.page.out().is_empty());
             p.app.update(cx, |a, cx| a.unsent_drop(&[pending.id], cx));

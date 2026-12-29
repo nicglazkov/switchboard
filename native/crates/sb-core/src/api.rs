@@ -1374,6 +1374,8 @@ pub struct ApiPair {
     pub hub: String,
     #[serde(default)]
     pub install: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 /// v2: GET /api/summary/<machine>/<sid>, read from the chat's transcript on its machine.

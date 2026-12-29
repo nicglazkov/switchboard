@@ -30,6 +30,11 @@ class InstallTest(unittest.TestCase):
         queue.write_text('{}')
         self.assertFalse(self.sb.removal_idle(self.home, run))
         queue.unlink()
+        for pending in (queue.with_suffix('.claimed'), self.sb._asks_dir() / 'two.voice'):
+            pending.touch()
+            self.assertFalse(self.sb.removal_idle(self.home, run))
+            pending.rename(pending.with_suffix('.result.json'))
+            self.assertTrue(self.sb.removal_idle(self.home, run))
         later = self.home / '.local/share/switchboard/later.json'
         later.parent.mkdir(parents=True, exist_ok=True)
         later.write_text('{"items":[{"state":"waiting"}]}')

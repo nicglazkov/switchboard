@@ -3,6 +3,27 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.52 (2026-12-29)
+
+### Changed
+
+- For you is now a private list of reminders. A chat can add one, but it never waits for you to tick it, asks about it or hears what you did with it.
+- iPhone: Messages go out the moment you send them. If the chat is asleep or busy, your home computer wakes it or gives it the message when it can take one.
+- iPhone: The app has a new look, with the same layout and colors on every page.
+- iPhone: In a voice call, your words stay together as one message when you stop to breathe. The page shows the same words the chat gets.
+- iPhone: Talk over a reply in a voice call and it stops. Say “mm-hm” and it carries on.
+- iPhone: Usage shows how much is left before anything else, and models from the chat’s own agent come first when you switch.
+
+### Fixed
+
+- The update chip says when the list of versions couldn’t be read.
+- If the new app can’t start after installing, the installer says so and shows where it is.
+- A Codex chat no longer looks failed after it has replied again.
+- If the app quits before a schedule is confirmed, the form comes back with your details when you open Schedules again.
+- The app tells you on the next start when an update couldn’t install on quit.
+- Windows: New Codex chats keep the line breaks in your message.
+- iPhone: After an account switch, the new chat opens without the extra wait.
+
 ## 0.9.51 (2026-12-28)
 
 ### Added

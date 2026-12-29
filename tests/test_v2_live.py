@@ -64,7 +64,7 @@ class FlagsAgentTest(RpcBase):
     def test_launch_puts_flags_before_the_message(self):
         argv = self.sb.launch_argv({'chrome': True, 'flags': ['--permission-mode=plan', '--add-dir=/r/p', '--evil'],
                                     'prompt': 'do it'}, exe='claude')
-        self.assertEqual(argv, ['claude', '--bg', '--remote-control', '--chrome', '--settings', json.dumps({'permissions': {'allow': [self.sb.TODO_ALLOW]}, 'env': {self.sb.TODO_ENV: '1'}}, separators=(',', ':')),
+        self.assertEqual(argv, ['claude', '--bg', '--remote-control', '--chrome', '--settings', json.dumps({'permissions': {'allow': [self.sb.TODO_ALLOW]}}, separators=(',', ':')),
                                 '--permission-mode=plan', '--add-dir=/r/p', 'do it'])
 
     def test_start_checks_and_queues_flags(self):

@@ -184,6 +184,7 @@ nav:
       - Shared context: features/shared-context.md
       - Silk Compute: features/silk.md
       - Notifications: features/notifications.md
+      - For you: features/for-you.md
       - Settings: settings.md
   - Concepts:
       - How Switchboard works: concepts/how-switchboard-works.md

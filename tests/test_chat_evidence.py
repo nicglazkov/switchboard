@@ -260,12 +260,15 @@ class Evidence(ChangesBase):
         fresh = root / ('b' * 32 + '.clipdraft')
         saved = root / 'saved.clip'
         other = root / 'mine.clipdraft'
-        for file in (expired, fresh, saved, other):
+        partial = root / ('c' * 32 + '.clipwriting')
+        partial.write_bytes(b'incomplete')
+        for file in (expired, fresh, saved, other, partial):
             file.touch()
             if file != fresh:
                 os.utime(file, (now - 901, now - 901))
         self.sb.prune_by_age(now)
         self.assertFalse(expired.exists())
+        self.assertFalse(partial.exists())
         self.assertTrue(all(f.exists() for f in (fresh, saved, other)))
 
     def test_status_and_background_cleanup_respect_ticket_and_clip_time(self):
@@ -285,6 +288,17 @@ class Evidence(ChangesBase):
         self.sb.prune_by_age(clip['at'] + 901)
         self.assertFalse(live.exists())
         self.assertTrue(all(path.read_bytes() == b'keep' for path in others))
+
+    def test_old_incomplete_clip_expires_but_cannot_be_saved(self):
+        source = self.top / 'preview.mp4'
+        source.write_bytes(b'1234ftyp' + bytes(32))
+        clip = self.op('clip-preview', source=source.name)['clip']
+        draft = self.sb.SB_HOME / 'chat-evidence' / SID / (clip['ticket'] + '.clipdraft')
+        draft.write_bytes(draft.read_bytes()[:-1])
+        self.op('clip-save', ticket=clip['ticket'], ok=False)
+        os.utime(draft, (1, 1))
+        self.sb.prune_by_age(clip['at'] + 901)
+        self.assertFalse(draft.exists())
 
     def test_clip_chunks_are_pinned_to_chat_and_version(self):
         source = self.top / 'preview.mp4'

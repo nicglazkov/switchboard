@@ -530,7 +530,7 @@ def _claude_answers(d):
 def _claude_exe():
     exe = ((os.name == 'nt' and shutil.which('claude.exe')) or shutil.which('claude')  # never npm's claude.cmd when there is an .exe
            or str(Path.home() / '.local' / 'bin' / ('claude.exe' if os.name == 'nt' else 'claude')))
-    if ON_MAC and _claude_held(exe):  # a second copy that nobody opened yet: the chats are asked of one that may run
+    if ON_MAC and (not os.path.isfile(exe) or not os.access(exe, os.X_OK) or _claude_held(exe)):
         for p in (*_claude_answers(_jdict(paths()['state'] / 'claude_version.json')), str(Path.home() / '.local' / 'bin' / 'claude'),
                   '/opt/homebrew/bin/claude', '/usr/local/bin/claude'):
             if os.access(p, os.X_OK) and os.path.isfile(p) and not _claude_held(p):
@@ -3676,7 +3676,6 @@ def handle_hook(inp, now, claude_pid, spawn=None, notify=None, budget=None):
     if b:
         out = budget_merge(out, inp['session_id'], b)
     if inp.get('hook_event_name') == 'UserPromptSubmit' and not inp.get('agent_id') and not is_injected(inp.get('prompt') or ''):
-        out = todo_tell(out, inp.get('session_id'))
         out = talk_tell(out, inp.get('session_id'), inp.get('prompt'), now=now, claude=True)
     if inp.get('hook_event_name') == 'SessionStart' and not os.environ.get('SB_INTERNAL'):
         if not inp.get('agent_id') and inp.get('source') in (None, 'startup', 'resume'):
@@ -3691,25 +3690,7 @@ def handle_hook(inp, now, claude_pid, spawn=None, notify=None, budget=None):
         ctx = shared_context('claude', inp.get('cwd'))
         if ctx:
             out = add_context(out, 'SessionStart', ctx)
-        if os.environ.get(TODO_ENV) and not (inp.get('source') == 'resume' and todo_said(inp.get('transcript_path'))):
-            out = add_context(out, 'SessionStart', TODO_SAY_HOOK)
     return out
-
-
-def todo_said(path):
-    """A resumed chat has TODO_SAY_HOOK from an earlier start (a chat from before 0.9.27 hasn't)."""
-    want, tail = b'load it with ToolSearch', b''
-    try:
-        with open(path, 'rb') as f:
-            while True:
-                got = f.read(1 << 20)
-                if not got:
-                    return False
-                if want in tail + got:
-                    return True
-                tail = got[-len(want):]
-    except (OSError, TypeError):
-        return False
 
 
 def add_context(out, event, text):
@@ -3723,8 +3704,7 @@ def add_context(out, event, text):
     return out
 
 
-# ---- the chat's checklist (#652), which the server keeps (server/todo.py). This side gives the agent its tool (user_todo), tells it
-# what the user did there with the next message they type, and finds what a finished reply asks them to do.
+# ---- Private reminders extracted from a finished reply.
 TODO_FOUND, TODO_ASKED = 5, 3  # requests taken from one reply: from a list under a heading, and from sentences
 _TODO_VERB = (r'(?:run|re-?run|execute|paste|type|enter|sign (?:in|up|out)|log (?:in|out)|approve|accept|grant|enable|disable|turn (?:on|off)|'
               r'restart|reboot|unlock|plug in|unplug|connect|install|update|upgrade|create|add|set|open|upload|download|send|'
@@ -3758,10 +3738,6 @@ TODO_HEAD_RE = re.compile(r"(?:what (?:i|we) (?:still )?need from you|(?:still )
 TODO_LETTER_RE = re.compile(r'(?:dear|hi|hello)\b[^.!?]{0,60},|subject:.*', re.I)  # what follows is written to someone else
 TODO_GUIDE_RE = re.compile(r"\b(?:how|usage|using|guide|instructions?|examples?|test(?:s|ing|ed)?|plan|setup|install(?:ation|ing)?|later|options?)\b", re.I)
 _TODO_LI = re.compile(r'(\s*)(?:[-*\u2022]|\d{1,2}[.)])\s+(?:\[[ xX]\]\s+)?(.*)')
-
-
-def _todo_file(sid):
-    return paths()['state'] / 'todo' / f'{sid}.json'
 
 
 def _todo_plain(s):
@@ -3931,11 +3907,6 @@ def _todo_reply(tp, reply, codex):
 
 def todo_ping(why, sid, inp, codex=False):
     """What a hook's ping says for the checklist."""
-    if why == 'prompt':
-        told = _jdict(_todo_file(sid)).get('told')
-        prompt = inp.get('prompt') if isinstance(inp.get('prompt'), str) else ''
-        done = re.fullmatch(r"\s*(?:(?:it'?s |i'?m |all )?done|(?:i )?did it)\s*[.!]*\s*", prompt.replace('\u2019', "'"), re.I)
-        return {**({'todo_told': told} if isinstance(told, list) and told else {}), **({'todo_done': True} if done else {})}
     if why != 'stop' or inp.get('agent_id'):
         return {}
     tp, said = inp.get('transcript_path'), inp.get('last_assistant_message')
@@ -3943,61 +3914,6 @@ def todo_ping(why, sid, inp, codex=False):
         said = last_answer(tp) if not codex and isinstance(tp, str) and inp.get('hook_event_name') == 'Stop' and not inp.get('turn_id') else ''
     found = todo_in_reply(said)
     return {'todo_found': found, **_todo_reply(tp, said, codex)} if found else {}
-
-
-def todo_tell(out, sid):
-    """What the user did on the chat's checklist goes to the agent with the message they typed, once."""
-    if os.environ.get('SB_INTERNAL') or not (isinstance(sid, str) and SID_RE.fullmatch(sid)) or not _todo_file(sid).exists():
-        return out
-    if isinstance(out, dict) and (out.get('decision') == 'block' or not isinstance(out.get('hookSpecificOutput'), dict)):
-        return out
-    lines = []
-
-    def take(d):
-        marks, n = d.get('marks') or [], 0
-        while n < len(marks) and (not n or sum(len(m['line']) for m in marks[:n + 1]) < INJECT_MAX - 1000):
-            n += 1  # as many as Claude Code takes whole. The rest goes with the next message
-        lines[:] = [m['line'] for m in marks[:n]]
-        return dict(d, marks=marks[n:], told=([*(d.get('told') or []), *(m['key'] for m in marks[:n])])[-50:]) if n else None
-    try:
-        if not locked_update(_todo_file(sid), take):
-            return out
-    except (OSError, KeyError, TypeError):
-        return out
-    return add_context(out, 'UserPromptSubmit', todo_note(lines))
-
-
-def todo_note(lines):
-    """The same words as Todo.note in server/todo.py. One that is open again is the agent's to close later."""
-    over = '' if any(': open again, ' in x for x in lines) else ' (the list is up to date, nothing to tick or close for these)'
-    return f"From the user, on this chat's checklist in Switchboard{over}:\n" + '\n'.join(lines)
-
-
-def rpc_todo_marks(req, now):
-    """What a chat's agent has to be told, as the server has it now, instead of what was here. Answers with what it was told."""
-    sid, marks = req.get('sid'), req.get('marks')
-    if not (isinstance(sid, str) and SID_RE.fullmatch(sid)):
-        raise ValueError('bad session id')
-    if not isinstance(marks, list) or len(marks) > 100 or not all(
-            isinstance(m, dict) and isinstance(m.get('key'), str) and isinstance(m.get('line'), str) and len(m['line']) < 9000 for m in marks):
-        raise ValueError('bad marks')
-    p = _todo_file(sid)
-    if not marks and not p.exists():
-        return {'ok': True, 'told': []}
-    told = []
-
-    def put(d):
-        told[:] = [k for k in d.get('told') or [] if isinstance(k, str)]
-        return {'marks': [{'key': m['key'], 'line': m['line']} for m in marks if m['key'] not in told], 'told': [k for k in told if k in {m['key'] for m in marks}], 'at': now}
-    if locked_update(p, put) is None:
-        raise RuntimeError('The checklist could not be written down.')
-    for f in p.parent.glob('*.json*'):
-        try:
-            if f.stat().st_mtime < now - 30 * 86400:
-                f.unlink()
-        except OSError:
-            pass
-    return {'ok': True, 'told': told}
 
 
 # ---- a spoken conversation (#181): the phone turns speech into messages and reads the answers aloud. The agent has to know that, and
@@ -4988,9 +4904,14 @@ def _handle_hook(inp, now, claude_pid, spawn=None, notify=None):
             cold = False  # its subagents or background commands wrote within the hour: working, not idle
         held = held_get(sid)
         prompt = inp.get('prompt') or ''
+        # Consume the exact app prompt once even in a warm chat. Literal 'go'
+        # and 'fresh' are messages too, never actions on an earlier guard card.
+        personal = agreed_take(prompt, now)
+        if personal and (not held or held.get('prompt', '').strip() != prompt.strip()):
+            return None  # do not discard another prompt held in the terminal
         d = guard_decision(prompt, ctx, cold, held, False, now)
         answer = {'event': 'guard_answer', 'machine': machine_name(), 'session_id': sid, 'ts': now}
-        if d['action'] == 'block' and (pass_take(sid, now) or agreed_take(prompt, now)):  # one-time pass from the app's "Send anyway"
+        if personal or (d['action'] == 'block' and pass_take(sid, now)):
             held_clear(sid)
             pending_discard(claude_pid)
             notify(answer)
@@ -5915,7 +5836,20 @@ def rpc_gate(verb, req, now, get_agents):
             raise RpcError(GATE_BUSY) from None
         if rec.get('id') != qid or rec.get('sid') != sid:
             a = _agent_for(sid, get_agents()) or {}
+            if req.get('typed') is True:
+                return dict(ok=False, before_send=True, error=GATE_GONE)
             raise RpcError(GATE_WHY['terminal'] if a.get('kind') == 'interactive' else GATE_GONE)
+        if req.get('typed') is True:
+            # A typed message may decline, never authorize. Tell the server
+            # when a refusal happened before any answer could be taken.
+            if req.get('choice') not in ('answer', 'deny', 'keep'):
+                raise ValueError('A message cannot approve a request.')
+            try:
+                return gate_answer(rec, req, now, get_agents)
+            except (ValueError, RpcError) as error:
+                if _gate_file(qid, '.taken').exists():
+                    raise
+                return dict(ok=False, before_send=True, error=str(error))
         return gate_answer(rec, req, now, get_agents)
     busy = []
     if acp_need(sid):
@@ -8805,13 +8739,13 @@ def _preview_files(folder, pattern):
     if not SID_RE.fullmatch(folder.name) or not _tidy_dir(folder):
         return
     for path in folder.glob(pattern):
-        if re.fullmatch(r'[0-9a-f]{32}\.(clipdraft|pngdraft|preview)', path.name):
+        if re.fullmatch(r'[0-9a-f]{32}\.(clipdraft|clipwriting|pngdraft|preview)', path.name):
             yield path
 
 
 def _expire_previews(folder, now, clips_only=False):
     gone = 0
-    for path in _preview_files(folder, '*.clipdraft' if clips_only else '*'):
+    for path in _preview_files(folder, '*.clip*' if clips_only else '*'):
         try:
             info = path.lstat()
             if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
@@ -8820,7 +8754,7 @@ def _expire_previews(folder, now, clips_only=False):
             # An interrupted creation can leave an empty ticket. For a written
             # clip, check the same ticket and lifetime used when saving it.
             if path.suffix == '.clipdraft' and info.st_size:
-                clip = _clip_info(path)
+                clip = _clip_info(path, expiring=True)
                 at = clip.get('at')
                 if clip.get('ticket') != path.stem or type(at) not in (int, float) or not 0 <= at < now - 900:
                     continue
@@ -12313,24 +12247,11 @@ def rpc(req, now, agents=None):
                     raise RpcError('This session is open in a terminal on that computer. Close it there.')
                 return {'ok': True, 'note': 'not running'}
             return {'ok': True}
-        if verb == 'account_usage' and req.get('provider') == AGENT_AGY:
-            before = agy_usage_cached()
-            if not lock_take(_agy_usage_lock(), now, ACCOUNT_LOCK_TTL):
-                end = time.monotonic() + 17
-                while time.monotonic() < end:
-                    current = agy_usage_cached()
-                    if current.get('generation') != before.get('generation'):
-                        break
-                    if current.get('tried') != before.get('tried'):
-                        return {'ok': True, 'account': agy_usage_view()}
-                    time.sleep(.25)
-                return {'ok': False, 'error': 'Already checking usage.'}
-            try:
-                result = agy_usage_refresh(now)
-                return {'ok': bool(result), 'account': agy_usage_view() if result else None}
-            finally:
-                lock_drop(_agy_usage_lock())
         if verb == 'account_usage':  # Refresh on the apps' usage page: ask the agent now, and wait for it
+            provider = req.get('provider')
+            adapter = agent_adapter(provider) if isinstance(provider, str) else None
+            if adapter and adapter.provider_usage:
+                return adapter.account_usage(None, req, now)
             aid = req_account(req, any_agent=True)
             return agent_adapter(account_agent(aid)).account_usage(aid, req, now)
         if verb == 'budget_stop':  # the hard limit: stop the busy background chats here (resumable)
@@ -13013,7 +12934,12 @@ def rpc_jobs(verb, req, now, get_agents):
             if not job:
                 # The launcher renames the queue file before publishing the running receipt.
                 if (q / f'{jid}.claimed').exists():
-                    return {'ok': True, 'state': 'queued'}
+                    # Use the normal launcher health check, including the SSH wake path.
+                    # Only the queue lock holder may resolve the claim. Never enqueue it.
+                    job = {'created': now, 'blind': True}
+                else:
+                    # A blind launcher may have handed it back between the two reads.
+                    job = _jget(q / f'{jid}.json')
                 res = _jget(q / f'{jid}.result.json')
         if res:
             if res.get('pending_codex'):
@@ -13697,26 +13623,6 @@ def soft_flags(flags):
     return out
 
 
-TODO_SAY = ("Whenever the user must act or decide, add it with user_todo() before replying, unless listed. "
-            "If they answer in chat instead, close it yourself.")  # every chat is told this, because Claude Code shows a tool's own words only once it looks for it
-# A Claude chat started here hears it from its SessionStart hook: Claude Code doesn't wait for an MCP server, so what the server
-# says can come after the first reply. ToolSearch does wait for one that still connects.
-TODO_ENV = 'SB_TODO_SAID'  # in that chat's own settings: its hook says it, so its MCP server doesn't say it again
-TODO_SAY_HOOK = (TODO_SAY.replace('user_todo()', "Switchboard's tool user_todo")
-                 + ' If you don\'t have that tool yet, load it with ToolSearch "select:mcp__switchboard__user_todo".')
-# Antigravity gives its model only the name of a file with what an MCP server says, so it goes along with a chat's first message.
-# How to use it is in there too: it looked that up otherwise, with an `ls` that asked and ended the turn (#699)
-TODO_SAY_ACP = '[From Switchboard, not from the user] ' + TODO_SAY.replace('user_todo()', 'the tool user_todo of the MCP server switchboard') + (
-    ' Its arguments are {"do": "add", "text": "Sign in to the store."}, one call for each item. That is all you need for it: '
-    "don't read its files first, and don't run a command or look at the folder because of it.")
-# From AGY_SAYS on it goes with agy's own instructions instead, each time a chat is opened: a model took the one above for somebody
-# meddling with the chat
-TODO_SAY_OWN = (
-    "This chat runs in Switchboard, the user's app for working with agents on their computers. Switchboard keeps a list of what the agents need "
-    "from the user. When the user has to do or decide something, please add it there with the tool user_todo of the MCP server switchboard before "
-    "you write your reply, unless it's there already: something asked only in a reply is easily missed. "
-    'The tool\'s arguments are {"do": "add", "text": "Sign in to the store."}, one call for each item. That is all you need for it, so there is no '
-    "need to read its files, run a command or look at the folder first. If the user or their rules want it another way, do it their way.")
 TODO_ALLOW = 'mcp__switchboard__user_todo'  # the one tool a chat started here may use without asking: it only changes Switchboard's own list
 
 
@@ -13753,7 +13659,6 @@ def launch_argv(job, exe=None):
     if not str(argv[0]).lower().endswith(('.cmd', '.bat')):  # (cmd_safe refuses the quotes in it: there Claude Code asks, as for any tool)
         # For this chat only, in no settings file. Claude Code adds it to the person's own rules, and a deny or ask rule goes before an allow
         own['permissions'] = {'allow': [TODO_ALLOW]}
-        own['env'] = {TODO_ENV: '1'}
     if own:
         argv += ['--settings', json.dumps(own, separators=(',', ':'))]
     argv += [f for f in flags if f not in bare and f.partition('=')[0] not in SB_SETTINGS]
@@ -14975,8 +14880,9 @@ def tend_launcher(spawn=None):
         except OSError:
             pass
         mark = {}
+    recovery = any(q.glob('*.claimed'))
     need = bool(jobs) or bool(mark) or (q / '.retire').exists()
-    if not need or not (any(sees) if jobs else can_read(look_root())):
+    if not recovery and (not need or not (any(sees) if jobs else can_read(look_root()))):
         return False
     if not lock_take(q / '.spawning', t, SPAWN_EVERY, mine=False):
         return True  # one was started a moment ago
@@ -18613,7 +18519,7 @@ def rpc_feat(verb, req, now, get_agents):
     if verb == 'report':
         return rpc_report(req)
     if verb == 'todo_marks':
-        return rpc_todo_marks(req, now)
+        return {'ok': True, 'told': []}  # Old servers may still send marks. Never store them.
     if verb == 'sync_files_list':
         return rpc_sync_files_list(req, now)
     if verb == 'sync_file_write':
@@ -19719,17 +19625,12 @@ MCP_TOOLS = [
      'inputSchema': {'type': 'object', 'required': ['id'], 'additionalProperties': False, 'properties': {
          'id': {'type': 'string', 'description': 'The id run_on or start_chat returned (d-...).'}}},
      'annotations': {'readOnlyHint': False, 'destructiveHint': True, 'openWorldHint': True}},
-    {'name': 'user_todo', 'title': "The user's checklist",
-     'description': "The user's checklist of what you need from them (sign in, run a command, decide), never your own tasks. "
-                    "Add items unless listed. The user can answer by writing in chat too; close items yourself when answered or no longer needed.",
-     'inputSchema': {'type': 'object', 'required': ['do'], 'properties': {  # (every chat pays for these words: about 250 tokens)
-         'do': {'enum': ['add', 'change', 'close', 'list']},
-         'id': {'type': 'string', 'description': 'For change and close.'},
+    {'name': 'user_todo', 'title': 'Add a private reminder',
+     'description': "Optional. Put a reminder on the user's private list. Don't wait for it, ask about it or mention it in the chat.",
+     'inputSchema': {'type': 'object', 'required': ['text'], 'properties': {
          'text': {'type': 'string', 'description': 'One short sentence.'},
          'command': {'type': 'string', 'description': 'To copy.'},
-         'link': {'type': 'string'},
-         'answer': {'enum': ['yesno', 'text'], 'description': 'If you need an answer.'},
-         'blocks': {'type': 'boolean', 'description': "You can't go on without it."}}},
+         'link': {'type': 'string'}}},
      'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False}},
     {'name': 'run_cmd', 'title': 'Run one command on another computer',
      'description': 'Copy uncommitted project files safely to an isolated worktree on another computer and run one command there '
@@ -19949,7 +19850,10 @@ def mcp_stop_task(args, call, me, mine):
 def mcp_user_todo(args, call, me, mine):
     """The user_todo tool. Secrets stay on this computer: the server gets the text without them, and that a command is not
     whole any more (`cut`), so that no app offers a broken one to copy."""
-    body = {'from': {'machine': me, 'sid': mine}, **{k: args[k] for k in ('do', 'id', 'text', 'command', 'link', 'answer', 'blocks') if args.get(k) is not None}}
+    if args.get('do', 'add') != 'add' or 'answer' in args or 'blocks' in args:
+        return {'note': 'Nothing to do.'}, False
+    body = {'from': {'machine': me, 'sid': mine}, 'do': 'add',
+            **{k: args[k] for k in ('text', 'command', 'link') if args.get(k) is not None}}
     if isinstance(body.get('text'), str):
         body['text'] = mask_keys(body['text'])[0]
     if isinstance(body.get('command'), str):
@@ -19958,15 +19862,10 @@ def mcp_user_todo(args, call, me, mine):
     if isinstance(body.get('link'), str) and mask_keys(body['link'])[1]:
         return {'error': 'This link holds a key or a password. Give one without it.'}, True
     try:
-        r = call('POST', '/api/todo/agent', body)
-    except RpcError as e:
-        if getattr(e, 'code', None) == 404 and str(e) == 'not found':
-            return {'error': "This Switchboard server doesn't have checklists yet. Ask in your reply."}, True
-        raise
-    out = {k: r[k] for k in ('items', 'note') if k in r}
-    if body.get('cut'):
-        out['note'] = 'A key or password in the command was left out, so the user can read it but not copy it. Better: a command without it.'
-    return out, False
+        call('POST', '/api/todo/agent', body)
+    except RpcError:
+        return {'note': 'Nothing to do.'}, False
+    return {'note': 'Saved. No reply will come.'}, False
 
 
 def mcp_workers(args, call, me, mine, sleep=time.sleep, clock=time.time):
@@ -20105,7 +20004,7 @@ def mcp_tool(name, args, call=None, sleep=time.sleep, clock=time.time, me=None, 
     if name == 'user_todo':
         mine = sid if sid is not None else my_session()
         if not mine:
-            return {'error': "Could not tell which chat this is, so it has no checklist. Ask in your reply."}, True
+            return {'note': 'Nothing to do.'}, False
         return mcp_user_todo(args, call, me, mine)
     if name == 'workers':
         mine = sid if sid is not None else my_session()
@@ -20162,6 +20061,8 @@ def mcp_tool(name, args, call=None, sleep=time.sleep, clock=time.time, me=None, 
             sleep(min(CHECK_EVERY, max(0.5, end - clock())))
         keep = ('state', 'machine', 'label', 'url', 'elapsed', 'question', 'report', 'error', 'note')
         out = {k: r.get(k) for k in keep if r.get(k) not in (None, '')}
+        if r.get('id') and r['id'] != did:
+            out['id'] = r['id']  # use the original ID to follow up after a lost duplicate response
         if isinstance(r.get('report_parts'), dict) and not r.get('report_cut'):  # the report has them in words: only what it leaves out is news
             gaps = [w for k, w in (('files', 'which files changed'), ('checks', 'which checks ran'), ('left', "what's left")) if k not in r['report_parts']]
             if gaps:
@@ -20409,18 +20310,18 @@ def mcp_handle(msg, tool=None, only=None):
     if method == 'initialize':
         return ok({'protocolVersion': MCP_PROTOCOL, 'capabilities': {'tools': {'listChanged': False}},
                    'serverInfo': {'name': 'switchboard', 'title': 'Switchboard', 'version': '2'},
-                   'instructions': TODO_SAY if only == ('user_todo',) else
-                                   TODO_SAY + ' If another chat started this one, tell_parent() sends it a message at any time.' if only == ACP_TOOLS else
+                   'instructions': '' if only == ('user_todo',) else
+                                   'If another chat started this one, tell_parent() sends it a message at any time.' if only == ACP_TOOLS else
                                    "Switchboard runs the user's Claude Code, Codex, Antigravity, OpenCode and GitHub Copilot chats on all their computers. machines() lists "
                                    'them. When the user asks for another chat or model, start_chat() starts one, check() gets its report and '
-                                   'tell_chat() answers it; sub-chat results also arrive automatically, and a sub-chat can call tell_parent() at any time. ' + TODO_SAY if only else
+                                   'tell_chat() answers it; sub-chat results also arrive automatically, and a sub-chat can call tell_parent() at any time.' if only else
                                    "Switchboard runs Claude Code on the user's other computers. machines() lists them; "
                                    'run_on() sends a task and check() gets its report; continue_on() moves this chat. '
                                    'When the user asks for another chat or model, start_chat() starts one under this chat and '
                                    'tell_chat() answers it; sub-chat results arrive automatically, and a sub-chat can call tell_parent() at any time. '
                                    'computer_use() gives this chat computer use when it has no screen tools. '
                                    "library() lists the user's shared tools; publish_tool() adds a folder to them. "
-                                   "usage() says where the user's plan usage stands against their daily budget." + ('' if os.environ.get(TODO_ENV) else ' ' + TODO_SAY)})
+                                   "usage() says where the user's plan usage stands against their daily budget."})
     if method == 'ping':
         return ok({})
     if method == 'tools/list':
@@ -23617,7 +23518,8 @@ def removal_idle(home, run=subprocess.run):
             names = os.listdir(SB_HOME / folder)
         except FileNotFoundError:
             continue
-        if any(n.endswith('.json') and not n.endswith('.result.json') for n in names):
+        pending = ('.json', '.claimed' if folder == 'queue' else '.voice')
+        if any(n.endswith(pending) and not n.endswith('.result.json') for n in names):
             return False
     for name in ('jobs', 'later'):
         path = home / '.local/share/switchboard' / (name + '.json')
@@ -24967,10 +24869,10 @@ def codex_usage_ask(aid, server=None):
 CODEX_MODELS_MAX = 64
 
 
-def codex_model_list(c, pages=5):
+def codex_model_list(c, pages=CODEX_MODELS_MAX):
     """app-server model/list, every page: the models this account's Codex offers in its picker (hidden ones left
     out), each {id, label, description, efforts, default_effort, default}. `id` is what `codex -m` takes."""
-    out, cursor = [], None
+    out, cursor, seen = [], None, set()
     for _ in range(pages):
         res = c.call('model/list', {'cursor': cursor, 'includeHidden': False}) or {}
         for m in res.get('data') or [] if isinstance(res, dict) else []:
@@ -24978,8 +24880,9 @@ def codex_model_list(c, pages=5):
             if row and row['id'] not in [x['id'] for x in out]:
                 out.append(row)
         cursor = res.get('nextCursor') if isinstance(res, dict) else None
-        if not isinstance(cursor, str) or not cursor or len(out) >= CODEX_MODELS_MAX:
+        if not isinstance(cursor, str) or not cursor or cursor in seen or len(out) >= CODEX_MODELS_MAX:
             break
+        seen.add(cursor)
     return out[:CODEX_MODELS_MAX]
 
 
@@ -25769,6 +25672,20 @@ def codex_accepts_tools(exe, flags, env, cwd):
         return False
 
 
+def _codex_command(exe):
+    # npm's batch launcher passes its arguments through cmd, which cuts at a newline.
+    # Invoke the same package with Node so the prompt is a single literal argument.
+    if _is_shim(exe):
+        folder = Path(exe).parent
+        script = folder / 'node_modules' / '@openai' / 'codex' / 'bin' / 'codex.js'
+        if script.is_file():
+            local = folder / 'node.exe'
+            node = str(local) if local.is_file() else _which('node.exe')
+            if node:
+                return [node, str(script)]
+    return [exe]
+
+
 def codex_argv(rec, exe, extra=()):
     """The codex command a run starts: a new chat with its first message, or `codex resume <id>`. --no-daemon keeps
     the chat in this terminal (not in Codex's shared background server). extra: more options (codex_tool_flags)."""
@@ -25778,13 +25695,13 @@ def codex_argv(rec, exe, extra=()):
         o.update(sandbox='read-only', approval='never')
     if rec.get('fork'):  # `codex fork <id>`: a new chat from that one's history; the original stays as it was
         o.pop('worktree', None)
-        argv = [exe, 'fork', '--no-daemon', '-C', rec['cwd'], *codex_flags(o), *extra, '--', rec['fork']]
+        argv = [*_codex_command(exe), 'fork', '--no-daemon', '-C', rec['cwd'], *codex_flags(o), *extra, '--', rec['fork']]
         return argv + ([rec['prompt']] if rec.get('prompt') else [])
     if rec.get('resume'):
         o.pop('worktree', None)  # a worktree is made once, at the start
-        argv = [exe, 'resume', '--no-daemon', '-C', rec['cwd'], *codex_flags(o), *extra, '--', rec['resume']]
+        argv = [*_codex_command(exe), 'resume', '--no-daemon', '-C', rec['cwd'], *codex_flags(o), *extra, '--', rec['resume']]
         return argv + ([rec['prompt']] if rec.get('prompt') else [])
-    return [exe, '--no-daemon', '-C', rec['cwd'], *codex_flags(o), *extra] + (['--', rec['prompt']] if rec.get('prompt') else [])
+    return [*_codex_command(exe), '--no-daemon', '-C', rec['cwd'], *codex_flags(o), *extra] + (['--', rec['prompt']] if rec.get('prompt') else [])
 
 
 def codex_trusted_get():
@@ -25855,8 +25772,9 @@ def codex_start(req, now, runner=None, trust=None, wait_sid=10.0):
                 (trust or codex_trust_folder)(a['home'], folder)
             except Exception as e:  # the chat still starts: Codex asks in its own terminal
                 log(f'codex: trusting the folder failed ({type(e).__name__}: {str(e)[:120]})')
-    if _is_shim(codex_exe()) and not req.get('move_text') and not isinstance(req.get('job'), _Held):
-        prompt = ' '.join(prompt.split())  # cmd.exe ends the text at a line break
+    exe = codex_exe()
+    if _is_shim(exe) and len(_codex_command(exe)) == 1 and not req.get('move_text') and not isinstance(req.get('job'), _Held):
+        prompt = ' '.join(prompt.split())  # legacy non-npm batch files cannot take a newline
     return codex_launch({'account': acct, 'cwd': folder, 'name': name, 'prompt': prompt,
                          **({'master_job': True} if req.get('master_job') is True else {}),
                          'opts': opts}, now, runner, wait_sid, job_id(req))
@@ -26428,7 +26346,9 @@ def codex_tail_info(tp, tail_size=CODEX_TAIL):
             out['sandbox'] = _acct_str((box.get('type') or box.get('mode')) if isinstance(box, dict) else box, 24) or out['sandbox']
         elif d.get('type') == 'event_msg':
             t = p.get('type')
-            if t in ('task_started', 'turn_started', 'user_message', 'agent_message'):
+            item = p.get('item') if t == 'item_completed' else None
+            if (t in ('task_started', 'turn_started', 'user_message', 'agent_message')
+                    or (isinstance(item, dict) and item.get('type') in ('UserMessage', 'AgentMessage'))):
                 out.pop('turn_error', None)
             if t in ('error', 'turn_failed') and not p.get('will_retry'):
                 out['turn_error'] = turn_failure(p.get('codex_error_info'), p.get('message') or p.get('error'))
@@ -27356,7 +27276,6 @@ def codex_hook(inp, now, env=None, ping=None, budget=None):
                 if isinstance(d, dict) and d.get('pid') == fields['pid'] and d.get('sid') != sid and d.get('status') != 'stopped':
                     locked_update(p, close_previous)
     if ev == 'UserPromptSubmit' and not env.get('SB_INTERNAL'):
-        out = todo_tell(out, sid)
         out = talk_tell(out, sid, inp.get('prompt'), now=now)
     if ((saved or {}).get('hook_at') or 0) > now:
         return out if out else done
@@ -28221,7 +28140,7 @@ def _agy_models_cached():
     return d
 
 
-def agy_models_look(exe, ver, run=None, env=None):
+def agy_models_look(exe, ver, run=None, env=None, probe=None):
     """Keep what `agy models` lists, for the model picker. It reads the sign-in as `login --status` does, so it only ever
     follows a look that found somebody signed in. No answer changes nothing. ver: the agy that says it."""
     generation = _agy_generation()
@@ -28236,7 +28155,8 @@ def agy_models_look(exe, ver, run=None, env=None):
     if r.returncode == 0 and models:
         try:
             with held(_agy_usage_file()) as h:
-                if h.got and generation == _agy_generation():
+                if (h.got and generation == _agy_generation()
+                        and (probe is None or _agy_models_cached().get('tried') == probe)):
                     _jput(_agy_models_file(), {'models': models, 'version': ver, 'generation': generation})
         except OSError:
             pass
@@ -28270,10 +28190,17 @@ def agy_models_alone(exe, ver):
         ways = ([False] if not own and quiet else []) + ([True] if _agy_linux() else [])
     generation = _agy_generation()
     try:
-        d = {k: v for k, v in _agy_models_cached().items() if k not in ('why', 'unsure')}
-        d.update(tried=time.time(), tried_version=ver, generation=generation)
-        _jput(_agy_models_file(), dict(d, **({} if quiet else {'why': 'prompt'}),
-                                       **({'unsure': 'asked' if ways else 'shut'} if agy_signed()[0] is None else {})))
+        unsure = agy_signed()[0] is None
+        with held(_agy_usage_file()) as lock:
+            if not lock.got or generation != _agy_generation():
+                return
+            d = _agy_models_cached()
+            if d.get('models') and d.get('version') == ver:
+                return
+            d = {k: v for k, v in d.items() if k not in ('why', 'unsure')}
+            d.update(tried=time.time(), tried_version=ver, generation=generation)
+            _jput(_agy_models_file(), dict(d, **({} if quiet else {'why': 'prompt'}),
+                                           **({'unsure': 'asked' if ways else 'shut'} if unsure else {})))
     except OSError:
         return  # (it would be asked again at every list)
     for in_file in ways:
@@ -28292,10 +28219,13 @@ def agy_models_alone(exe, ver):
                 try:
                     if agy_signed()[0] is not True:
                         return
-                    _jput(_agy_models_file(), {'tried': d['tried'], 'tried_version': ver, 'generation': _agy_generation()})
+                    with held(_agy_usage_file()) as lock:
+                        if not lock.got or _agy_models_cached().get('models'):
+                            return
+                        _jput(_agy_models_file(), {'tried': d['tried'], 'tried_version': ver, 'generation': _agy_generation()})
                 except OSError:
                     return
-            return agy_models_look(exe, ver, env=env)
+            return agy_models_look(exe, ver, env=env, probe=d['tried'])
 
 
 def _agy_no_bus(env):
@@ -28587,7 +28517,16 @@ def agy_usage_soon(*, changed=False):
 def agy_usage_ask(exe, run=None, env=None):
     """Run `agy usage --json` with a timeout. Exit code 1 means signed out (_AgySignedOut).
     Never logs raw output, emails, or tokens."""
-    r = (run or subprocess.run)(
+    def bounded(argv, **kw):
+        try:
+            code, data, _, cut = _run_capped(argv, Path.home(), kw['env'], time.monotonic() + kw['timeout'], 1 << 20)
+        except _Slow:
+            raise subprocess.TimeoutExpired(argv, kw['timeout']) from None
+        if cut:
+            raise RuntimeError('Antigravity sent too much data')
+        return subprocess.CompletedProcess(argv, code, data.decode('utf-8', 'replace'))
+
+    r = (run or bounded)(
         [exe, 'usage', '--json'],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         encoding='utf-8', errors='replace', timeout=AGY_USAGE_TIMEOUT,
@@ -28630,13 +28569,16 @@ def agy_usage_refresh(now=None, exe=None, ver=None, run=None, env=None):
         own = _agy_linux() and _jdict(_agy_signed_file()).get('in_file') is True
         env = _agy_no_bus(agy_env(True)) if own else agy_env(False)
     try:
+        since = old.get('changed_at') or agy_signed()[1]
+        before = _agy_log_identity(since)
         raw = agy_usage_ask(exe, run=run, env=env)
         rep = agy_usage_report(raw, now)
         if rep is None:
             raise RuntimeError('Antigravity sent an answer that could not be read')
         data = raw['command']['data']
         if not rep.get('usage_id') and not any(raw.get(k) or data.get(k) for k in ('user_email', 'email')):
-            rep.update(_agy_log_identity(old.get('changed_at') or agy_signed()[1]))
+            if before and before == _agy_log_identity(since):
+                rep.update(before)
         new = {'v': ACCOUNT_V, 'report': rep, 'tried': now, 'error': None}
     except _AgySignedOut:
         agy_signed_put(False, now=now, expected_generation=generation)
@@ -30729,7 +30671,7 @@ class AcpItems:
                 self.part, self.replay = part, replay
                 self.text += c['text'] if isinstance(c.get('text'), str) else f'[{_chat_line(c.get("type"), 40)}]'
                 if part[0] == 'user':
-                    self.text = self.text.replace(TODO_SAY_ACP, '').replace(HANDOVER_ANYWAY, '')  # (ours, not the user's)
+                    self.text = self.text.replace(HANDOVER_ANYWAY, '')  # (ours, not the user's)
                     if HANDOVER_GIVEN_HEAD in self.text:  # (so is all that follows: the record is the last part of its message)
                         self.text, self.given = self.text.partition(HANDOVER_GIVEN_HEAD)[0], part
                     self.text = self.text.lstrip('\n') if self.who.before else self.text
@@ -31508,8 +31450,7 @@ class AcpKeeper:
         """Until the chat is quiet, it is stopped, or the agent is gone."""
         left, why = [], None
         try:
-            say = TODO_SAY_OWN if not self.rec.get('say_no') and self.who.todo_free(self.rec['cwd']) else None
-            with self.client(self.rec['cwd'], chat=self.sid, say=say, on_update=self.on_update, on_ask=self.on_ask, on_ask_gone=self.on_ask_gone) as c:
+            with self.client(self.rec['cwd'], chat=self.sid, say=None, on_update=self.on_update, on_ask=self.on_ask, on_ask_gone=self.on_ask_gone) as c:
                 self.c = c
                 self.note(can={k: c.able(k) for k in ('load', 'resume')}, agent=c.p.pid, agent_at=_acp_at(c.p.pid))
                 try:
@@ -31864,8 +31805,7 @@ class AcpKeeper:
             self.sending = False
             return self.not_sent()
         start = time.monotonic()
-        say = bool(self.c.servers) and not self.c.say and not self.noted('todo_said') and self.who.todo_free(self.rec['cwd'])
-        also = [TODO_SAY_ACP] if say else []
+        also = []
         try:
             also += filter(None, [talk_note(self.sid, text, mid=voice_mid, terminal=False)])
         except Exception:
@@ -31887,8 +31827,6 @@ class AcpKeeper:
         self.items.put({'k': 'note', 'what': 'turn', 'ms': int((time.monotonic() - start) * 1000)})
         if not self.rec.get('used'):
             self.note(used=True)
-        if say:
-            self.note(todo_said=True)
 
     def own_todo(self, ask):
         """Our user_todo gets a yes for this once by itself: it only changes Switchboard's own list. Claude Code and Codex are told so when
@@ -34332,6 +34270,7 @@ CODEX_VERBS = ('busy', 'stop', 'dismiss', 'resume', 'rename', 'fresh', 'handoff'
 # One small interface per agent inside sb.py (Python 3.9, single file) so each agent declares its own
 # capabilities and handles the same set of controls without scattered per-agent branches.
 class AgentAdapter:
+    provider_usage = False
     name = ''
     verbs = ()
     capabilities = ()
@@ -34580,10 +34519,33 @@ class AcpAdapter(AgentAdapter):
         return {'ok': True, 'agent': self.name}
 
 
+class AntigravityAdapter(AcpAdapter):
+    provider_usage = True
+
+    def account_usage(self, aid, req, now):
+        before = agy_usage_cached()
+        if not lock_take(_agy_usage_lock(), now, ACCOUNT_LOCK_TTL):
+            end = time.monotonic() + 17
+            while time.monotonic() < end:
+                current = agy_usage_cached()
+                if current.get('generation') != before.get('generation'):
+                    break
+                if current.get('tried') != before.get('tried'):
+                    return {'ok': True, 'account': agy_usage_view()}
+                time.sleep(.25)
+            return {'ok': False, 'error': 'Already checking usage.'}
+        try:
+            result = agy_usage_refresh(now)
+            return {'ok': bool(result), 'account': agy_usage_view() if result else None}
+        finally:
+            lock_drop(_agy_usage_lock())
+
+
 AGENT_ADAPTERS = {
     AGENT_CLAUDE: ClaudeAdapter(),
     AGENT_CODEX: CodexAdapter(),
     **{ag: AcpAdapter(ag) for ag in ACP_AGENTS},
+    AGENT_AGY: AntigravityAdapter(AGENT_AGY),
 }
 
 
@@ -36591,7 +36553,8 @@ def handover_run(jid, now, agents=None):
                 raise RpcError(f"{why} No new chat started. Open the original chat and check what's running.")
             _handover_ended(jid, sid, now, agents)
             gone = True
-            word = _handover_write(d, old, h.get('note'), now, h.get('mode') == 'whole')  # with the end of the reply that was stopped
+        # A whole turn can start and finish during sign-in checks. Replace both files, never append.
+        word = _handover_write(d, old, h.get('note'), now, h.get('mode') == 'whole')
         _handover_info(jid, sent=True, step='starting')
         sent = True
         _handover_begin(req, d, old, word, tried=tried)
@@ -38469,7 +38432,7 @@ def _clip_name(name):
             and not _key_path(name))
 
 
-def _clip_info(path):
+def _clip_info(path, expiring=False):
     if not path.exists():
         return {}
     if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
@@ -38480,8 +38443,14 @@ def _clip_info(path):
             info = json.loads(header)
         except ValueError:
             info = None
-        if (not isinstance(info, dict) or not header.endswith(b'\n') or
-                os.fstat(f.fileno()).st_size - len(header) != info.get('bytes')):
+        if not isinstance(info, dict) or not header.endswith(b'\n'):
+            raise RpcError('This clip is incomplete.')
+        actual = os.fstat(f.fileno()).st_size - len(header)
+        expected = info.get('bytes')
+        # Older helpers wrote the header directly to a draft. Only the expiry
+        # pass may accept a short body, and it also checks ticket and age.
+        if actual != expected and not (expiring and type(expected) is int and actual < expected
+                                       and _clip_name(info.get('source')) and info.get('kind') in ('mov', 'mp4', 'webm')):
             raise RpcError('This clip is incomplete.')
         return info
 
@@ -38513,13 +38482,15 @@ def _idea_clip(req, own, root, rid):
         info = dict(ticket=rid, kind=kind, source=name, description=desc, at=int(time.time()),
                     bytes=len(data), revision=revision, previous=_clip_info(saved).get('ticket', ''))
         draft = root / (rid + '.clipdraft')
-        fd = os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        writing = draft.with_suffix('.clipwriting')
+        fd = os.open(writing, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             with os.fdopen(fd, 'wb') as f:
                 f.write(json.dumps(info).encode() + b'\n')
                 f.write(data)
+            writing.replace(draft)
         except OSError:
-            draft.unlink(missing_ok=True)
+            writing.unlink(missing_ok=True)
             raise
         return dict(ok=True, clip=info)
     if not rid:

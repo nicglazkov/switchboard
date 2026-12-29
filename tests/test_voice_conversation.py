@@ -1,7 +1,6 @@
 """Real tickets on the board. Each cell is a person speaking and a fragment of the answer."""
 import unittest
 
-from tests.test_voice import SPOKEN
 from tests.test_voice_words import setup
 from voice import spoken_pick
 
@@ -81,7 +80,7 @@ class VoiceConversation(unittest.TestCase):
                     self.assertLessEqual(len(answer['say'].split()), 40)
                     if expected != 'On it' and i != 28:
                         self.assertFalse(board.sent)
-                actual = [(m.get('sid') or m.get('machine'), m.get('text', m.get('prompt', '')).removesuffix(SPOKEN))
+                actual = [(m.get('sid') or m.get('machine'), m.get('text', m.get('prompt', '')))
                           for m in board.sent]
                 if i in DELIVERIES:
                     dest, text = DELIVERIES[i]
@@ -111,7 +110,7 @@ class VoiceConversation(unittest.TestCase):
             self.assertIn('On it', board.board('sure', again['ticket'])['say'])
             for answer in (original, replay, again):
                 board.board('sure', answer['ticket'])
-            self.assertEqual([m['prompt'].removesuffix(SPOKEN) for m in board.sent], ['run lint'])
+            self.assertEqual([m['prompt'] for m in board.sent], ['run lint'])
 
     def test_side_questions_leave_every_choice_and_the_ticket_intact(self):
         for text, choice in [('Tell Launch to retry', None), ('Tell Missing to retry', 'Launch'),
@@ -126,7 +125,7 @@ class VoiceConversation(unittest.TestCase):
             if choice:
                 offer = board.board(choice, offer['ticket'])
             board.board('sure', offer['ticket'])
-            self.assertEqual([m.get('text', m.get('prompt', '')).removesuffix(SPOKEN) for m in board.sent], ['retry'])
+            self.assertEqual([m.get('text', m.get('prompt', '')) for m in board.sent], ['retry'])
 
     def test_pick_does_not_shorten_names_or_turn_work_into_a_choice(self):
         for name in ('The first', 'The second one', 'The draft, no, second', 'Actually, first', 'No way'):

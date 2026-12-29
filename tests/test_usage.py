@@ -392,6 +392,13 @@ class LimitsMergeTest(unittest.TestCase):
 
 
 class RunOutNoteTest(unittest.TestCase):
+    def test_sent_task_saved_prompt_but_not_report(self):
+        import notes
+        row = dict(sent=True, status='stopped', activity='needs')
+        self.assertFalse(notes._waiting(row))
+        self.assertTrue(notes._waiting(dict(row, at_prompt=True)))
+        self.assertFalse(notes._waiting(dict(row, at_prompt=True, activity='parked')))
+
     def test_the_note_says_how_far_short_the_week_falls_not_how_long_until_the_reset(self):
         import notes
         # 63% used with 3 days left: on pace for 110%, so the week is used up 100/110 of the way through, 0.6 days

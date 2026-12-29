@@ -252,6 +252,14 @@ class QuestionTest(Base):
         self.look(11, asks(active=NOW + 25))
         self.assertEqual(self.kinds(), ['ask'])
 
+    def test_replacement_prompt_gets_its_own_wait(self):
+        self.look(0, asks(asks=[{'id': 'first'}]))
+        self.look(9, asks(asks=[{'id': 'second'}]))
+        self.look(2, asks(asks=[{'id': 'second'}], needs='Changed words'))
+        self.assertEqual(self.kinds(), [])
+        self.look(8, asks(asks=[{'id': 'second'}]))
+        self.assertEqual(self.kinds(), ['ask'])
+
     def test_a_prompt_with_an_id_is_told_by_it(self):
         row = lambda i, **kw: asks(asks=[{'id': i}], **kw)  # noqa: E731
         self.look(0, row('q-1'))

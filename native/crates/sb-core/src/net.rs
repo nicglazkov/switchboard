@@ -2252,23 +2252,17 @@ impl Client {
 
     /// POST /api/todo. The same one twice is fine, so it can be sent again.
     pub fn todo_act(&self, body: &serde_json::Value) -> Result<crate::todo::ApiDone, CoreError> {
+        if !matches!(body["do"].as_str(), Some("done" | "dismiss")) {
+            return Err(CoreError::Bad("Unknown reminder action.".into()));
+        }
         self.with_base(|base| {
-            let (status, raw) = self.post_raw(base, "/api/todo", body)?;
+            let (status, raw) = self.post_raw(base, "/api/todo/private", body)?;
             let done: crate::todo::ApiDone = serde_json::from_slice(&raw).unwrap_or_default();
             if status == 409 && done.item.is_some() {
                 return Ok(crate::todo::ApiDone { changed: true, ..done });
             }
             check(status, &raw)?;
             Ok(done)
-        })
-    }
-
-    /// POST /api/todo/send
-    pub fn todo_send(&self, machine: &str, sid: &str) -> Result<crate::todo::ApiSent, CoreError> {
-        let body = serde_json::json!({"machine": machine, "sid": sid});
-        self.with_base(|base| {
-            let out = self.post_json(base, "/api/todo/send", &body)?;
-            serde_json::from_slice(&out).map_err(|e| CoreError::Bad(format!("Unexpected reply: {e}")))
         })
     }
 

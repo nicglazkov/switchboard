@@ -190,6 +190,40 @@ impl Progress {
     }
 }
 
+fn windows_base() -> Option<String> {
+    std::env::var("SWITCHBOARD_BASE").ok().filter(|v| !v.is_empty())
+}
+
+fn install_location(os: Os, base: Option<&str>) -> String {
+    if os == Os::Windows {
+        let root = base.unwrap_or(r"%LOCALAPPDATA%\Switchboard").trim_end_matches(['/', '\\']);
+        format!(r"The server will be installed in {root}\app.")
+    } else {
+        "The server will be installed in ~/.local/share/switchboard/app.".into()
+    }
+}
+
+fn restart_tip(os: Os, base: Option<&str>) -> String {
+    if os == Os::Windows
+        && let Some(base) = base
+    {
+        let root = base.trim_end_matches(['/', '\\']).replace('\'', "''");
+        return format!(
+            "After a restart, open PowerShell and run\npowershell -NoProfile -ExecutionPolicy Bypass -File '{root}\\switchboard.ps1' start"
+        );
+    }
+    hostsetup::login_tip(os, true)
+}
+
+#[test]
+fn windows_review_and_restart_share_the_install_root() {
+    let base = Some(r"D:\App's folder\");
+    assert!(install_location(Os::Windows, base).contains(r"D:\App's folder\app"));
+    assert!(restart_tip(Os::Windows, base).contains(r"'D:\App''s folder\switchboard.ps1'"));
+    assert!(install_location(Os::Windows, None).contains(r"%LOCALAPPDATA%\Switchboard\app"));
+    assert_eq!(restart_tip(Os::Windows, None), hostsetup::login_tip(Os::Windows, true));
+}
+
 fn setup_tag(base: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -237,6 +271,8 @@ pub struct Setup {
     /// The phones in the server's list of devices, in the order they were added.
     phones: Vec<keys::Device>,
     paired: Vec<keys::Device>,
+    device_read: Option<bool>,
+    devices_loaded: bool,
     pair_revision: u64,
     /// The phones and computers that were there before setup, once that's known.
     old_phones: Option<Vec<u64>>,
@@ -344,6 +380,8 @@ impl Setup {
             leaving: None,
             phones: vec![],
             paired: vec![],
+            device_read: None,
+            devices_loaded: false,
             pair_revision: 0,
             old_keys: None,
             paired_after: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs()),
@@ -686,12 +724,18 @@ impl BoardView {
                 if let Some((core, base, revision)) = core {
                     let got = cx.background_executor().spawn(async move { core.setup_devices_at(&base) }).await;
                     let _ = this.update(cx, |v, cx| {
-                        let Ok(mut paired) = got else { return };
                         let Some(s) = v.setup.as_mut().filter(|s| Arc::ptr_eq(&session, &s.session)) else { return };
                         // Ignore a poll that began before a removal finished.
                         if revision != s.pair_revision {
                             return;
                         }
+                        let status = Some(got.is_ok());
+                        if s.device_read != status {
+                            s.device_read = status;
+                            cx.notify();
+                        }
+                        let Ok(mut paired) = got else { return };
+                        s.devices_loaded = true;
                         paired.sort_by(|a, b| a.paired.total_cmp(&b.paired));
                         let phones: Vec<_> = paired.iter().filter(|d| d.kind == "phone").cloned().collect();
                         let baseline = s.old_keys.is_none();
@@ -1698,16 +1742,12 @@ impl BoardView {
         } else {
             "The server starts now. After restarting this computer, start it yourself to reconnect your phones."
         };
-        let location = if s.os == Os::Windows {
-            "The server will be installed in %LOCALAPPDATA%\\Switchboard\\app."
-        } else {
-            "The server will be installed in ~/.local/share/switchboard/app."
-        };
+        let location = install_location(s.os, windows_base().as_deref());
         let body = div()
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(item("folder", location.into()))
+            .child(item("folder", location))
             .child(item("relaunch", services.into()))
             .when(!had, |d| {
                 let label = if s.start_at_login { "Start at login: On" } else { "Start at login: Off" };
@@ -2024,7 +2064,7 @@ impl BoardView {
                 } else if s.start_at_login && !s.install.by_hand {
                     "On. The server starts when you sign in.".to_string()
                 } else {
-                    format!("Off. {}", hostsetup::login_tip(s.os, true))
+                    format!("Off. {}", restart_tip(s.os, windows_base().as_deref()))
                 };
                 col("Starting at login", note, None)
             });
@@ -2043,8 +2083,14 @@ impl BoardView {
             .collect();
         accounts.extend(Self::acp_here(c.app).iter().filter(|a| a.counts()).map(|a| a.agent.name().into()));
         let or = |v: Vec<String>, none: &str| if v.is_empty() { none.into() } else { hostsetup::and_list(&v) };
+        let notice = if s.shot { None } else { lists::device_notice(s.device_read, s.devices_loaded) };
+        let devices = match notice {
+            Some(note) if there.is_empty() => note.to_string(),
+            Some(note) => format!("{}. {note}", hostsetup::and_list(&there)),
+            None => format!("{}.", or(there, "No other devices")),
+        };
         let mut has = vec![
-            col("Your devices", format!("{}. Manage them in Settings > Devices.", or(there, "No other devices")), None),
+            col("Your devices", format!("{devices} Manage them in Settings > Devices."), None),
             col(
                 "Ready to use",
                 format!(

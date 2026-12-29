@@ -239,12 +239,14 @@ pub fn wait(limit: Duration) {
 
 /// The app is quitting, or another copy of it is about to start: everything saved so far is written before this
 /// returns, and so is everything saved after it.
-pub fn finish() {
+pub fn finish() -> bool {
     if let Some(Some(s)) = SAVER.get()
         && !s.finish()
     {
         log::warn!("the disk is slow: quitting without the last save");
+        return false;
     }
+    true
 }
 
 /// The restart `finish` was called for failed and the app stays open: saves are in the background again.

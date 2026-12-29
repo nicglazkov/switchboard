@@ -537,6 +537,13 @@ impl Installer {
                 && let Err(e) = self.p.open_app(&s.dest)
             {
                 log::warn!("could not open {}: {e}", s.dest.display());
+                let warning = format!("Could not open the app. Open it from {}.", s.dest.display());
+                if !self.notes.contains(&warning) {
+                    self.notes.push(warning);
+                }
+                self.open_after = false;
+                cx.notify();
+                return;
             }
             if self.eject_after
                 && let Some(img) = &s.disk_image

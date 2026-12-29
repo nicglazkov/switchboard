@@ -104,8 +104,8 @@ class SharedStates(unittest.TestCase):
         if phone.exists():
             for file in ("V4Entries", "V4ChatPage", "V4Home"):
                 self.assertIn("ChatStateTokens.gap", (phone / f"V4/{file}.swift").read_text(encoding="utf-8"))
-            self.assertIn("ChatStateTokens.body", (phone / "Views/ChatParts.swift").read_text(encoding="utf-8"))
-            self.assertIn("case .bad: V4.bad", (phone / "Accounts/AccountMeter.swift").read_text(encoding="utf-8"))
+            self.assertIn("ChatStateTokens.body", (phone / "V4/V4Entries.swift").read_text(encoding="utf-8"))
+            self.assertIn("case .bad: V4.removed", (phone / "Accounts/AccountMeter.swift").read_text(encoding="utf-8"))
 
     def test_phone_state_mapping(self):
         source = ROOT / "ios/App/V4/V4Theme.swift"

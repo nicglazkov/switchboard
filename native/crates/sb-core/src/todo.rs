@@ -1,4 +1,4 @@
-//! What an agent still needs from the person while it works on (#652): the server's items, and the rules the apps
+//! Private reminders (#652), the server's items, and the rules the apps
 //! share for showing them. Every text in an item was written by an agent, so it is only ever shown as plain text. A
 //! command is copied, never run, and a link says where it really goes.
 
@@ -11,11 +11,9 @@ use crate::api::{lenient_opt, lenient_vec};
 pub struct Count {
     #[serde(default, deserialize_with = "number")]
     pub open: u32,
-    /// Of the open ones, those the agent can't go on without.
-    #[serde(default, deserialize_with = "number")]
+    #[serde(skip_deserializing)]
     pub blocking: u32,
-    /// Ticked, answered or dismissed, and the agent hasn't been told yet.
-    #[serde(default, deserialize_with = "number")]
+    #[serde(skip_deserializing)]
     pub unsent: u32,
     /// Moves when anything in the list does.
     #[serde(default)]
@@ -24,7 +22,7 @@ pub struct Count {
 
 impl Count {
     pub fn any(&self) -> bool {
-        self.open > 0 || self.unsent > 0
+        self.open > 0
     }
 
     pub fn plus(&self, o: &Count) -> Count {
@@ -99,7 +97,7 @@ pub struct ApiList {
     pub items: Vec<ApiItem>,
 }
 
-/// POST /api/todo
+/// POST /api/todo/private
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ApiDone {
     #[serde(default, deserialize_with = "lenient_opt")]
@@ -107,16 +105,6 @@ pub struct ApiDone {
     /// Nothing was done: the agent changed the item since it was shown, and `item` is what it says now.
     #[serde(skip)]
     pub changed: bool,
-}
-
-/// POST /api/todo/send
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-pub struct ApiSent {
-    /// "sent" (follow the job), "next" (with the next message) or "none".
-    #[serde(default, deserialize_with = "lenient_opt")]
-    pub state: Option<String>,
-    #[serde(default, deserialize_with = "lenient_opt")]
-    pub job: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,33 +127,22 @@ pub enum Answer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Act {
     Done,
-    Answer(String),
     Dismiss,
-    Reopen,
 }
 
 impl Act {
-    /// `rev` is that of the item as the person saw it: a yes to it is never one to something else.
     pub fn body(&self, machine: &str, sid: &str, id: &str, rev: &serde_json::Value) -> serde_json::Value {
-        let (what, said) = match self {
-            Act::Done => ("done", None),
-            Act::Answer(a) => ("answer", Some(a)),
-            Act::Dismiss => ("dismiss", None),
-            Act::Reopen => ("reopen", None),
+        let what = match self {
+            Act::Done => "done",
+            Act::Dismiss => "dismiss",
         };
         let mut b = serde_json::json!({"machine": machine, "sid": sid, "id": id, "do": what});
-        if let Some(a) = said {
-            b["answer"] = serde_json::json!(a);
-        }
-        if *self != Act::Reopen && !rev.is_null() {
+        if !rev.is_null() {
             b["rev"] = rev.clone();
         }
         b
     }
 }
-
-/// The longest answer a person can type here.
-pub const ANSWER_MAX: usize = 500;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
@@ -206,12 +183,6 @@ impl Item {
             Some("closed") => State::Closed,
             Some(_) => return None,
         };
-        let answer = match i.answer.as_deref() {
-            None => None,
-            Some("yesno") => Some(Answer::YesNo),
-            // (a kind that's new here can still be answered in words)
-            Some(_) => Some(Answer::Text),
-        };
         // (without the line end: pasted into a terminal, that would run it)
         let command = i.command.as_deref().map(|c| c.trim_end().to_string()).filter(|c| !c.is_empty());
         let no_copy = match &command {
@@ -226,13 +197,13 @@ impl Item {
             command,
             no_copy,
             link: i.link.as_deref().and_then(Link::parse),
-            answer,
-            blocks: i.blocks == Some(true),
+            answer: None,
+            blocks: false,
             at: i.at.unwrap_or(0.),
             reply: i.reply.clone().filter(|r| !r.is_empty()),
             source: i.source.clone(),
             state,
-            said: i.said.as_deref().map(one_line).filter(|s| !s.is_empty()),
+            said: None,
             sent: i.sent == Some(true),
             rev: i.rev.clone(),
         })
@@ -242,50 +213,23 @@ impl Item {
         self.state == State::Open
     }
 
-    /// Ticked, answered or dismissed, and the agent doesn't know yet: it can still be undone.
-    pub fn waits_to_go(&self) -> bool {
-        !self.sent && matches!(self.state, State::Done | State::Answered | State::Dismissed)
-    }
-
     /// What it looks like right after `act`, before the server said so.
     pub fn after(&self, act: &Act) -> Item {
         let (state, said) = match act {
             Act::Done => (State::Done, None),
-            Act::Answer(a) => (State::Answered, Some(one_line(a))),
             Act::Dismiss => (State::Dismissed, None),
-            Act::Reopen => (State::Open, None),
         };
         Item { state, said, sent: false, ..self.clone() }
     }
-
-    /// The line under one that's done with.
-    pub fn result(&self) -> String {
-        match (self.state, &self.said) {
-            (State::Answered, Some(a)) if self.answer == Some(Answer::YesNo) => {
-                format!("Your answer: {}", if a == "yes" { "Yes" } else { "No" })
-            }
-            (State::Answered, Some(a)) => format!("Your answer: {a}"),
-            (State::Answered, None) => "Answered".into(),
-            (State::Dismissed, _) => "Dismissed".into(),
-            (State::Closed, _) => "The agent doesn't need this anymore".into(),
-            _ => "Done".into(),
-        }
-    }
 }
 
-/// Blocking ones first, then the oldest. One that's done with keeps its place until it's sent.
 pub fn order(a: &Item, b: &Item) -> std::cmp::Ordering {
-    b.blocks.cmp(&a.blocks).then(a.at.total_cmp(&b.at)).then_with(|| a.id.cmp(&b.id))
+    a.at.total_cmp(&b.at).then_with(|| a.id.cmp(&b.id))
 }
 
 pub fn count(items: &[Item]) -> Count {
     let n = |f: &dyn Fn(&Item) -> bool| items.iter().filter(|i| f(i)).count() as u32;
-    Count {
-        open: n(&|i| i.open()),
-        blocking: n(&|i| i.open() && i.blocks),
-        unsent: n(&|i| i.waits_to_go()),
-        rev: serde_json::Value::Null,
-    }
+    Count { open: n(&|i| i.open()), blocking: 0, unsent: 0, rev: serde_json::Value::Null }
 }
 
 fn one_line(s: &str) -> String {
@@ -355,48 +299,15 @@ impl Link {
     }
 }
 
-/// The button's words: "6 for you", or "2 to send" once nothing is open. `tight`: only the number.
+/// A compact button shows the number alone.
 pub fn button(c: &Count, tight: bool) -> String {
-    match (c.open, tight) {
-        (0, true) => c.unsent.to_string(),
-        (0, false) => format!("{} to send", c.unsent),
-        (n, true) => n.to_string(),
-        (n, false) => format!("{n} for you"),
-    }
+    if tight { c.open.to_string() } else { format!("{} for you", c.open) }
 }
 
-fn things(n: u32) -> String {
-    if n == 1 { "1 thing".into() } else { format!("{n} things") }
+pub fn button_name(c: &Count, _all: bool) -> String {
+    if c.open == 1 { "1 reminder".into() } else { format!("{} reminders", c.open) }
 }
 
-/// The button's name for a screen reader, whatever fits on it.
-pub fn button_name(c: &Count, all: bool) -> String {
-    if c.open == 0 {
-        return if c.unsent == 1 { "1 answer to send".into() } else { format!("{} answers to send", c.unsent) };
-    }
-    let waits = match (c.blocking, all) {
-        (0, _) => String::new(),
-        (n, false) => format!(", the agent waits for {n}"),
-        (n, true) => format!(", your agents wait for {n}"),
-    };
-    format!("{} for you{waits}", things(c.open))
-}
-
-/// The foot of the list, and how one goes to the agent.
-pub fn goes(unsent: u32) -> String {
-    if unsent == 1 { "1 goes with your next message.".into() } else { format!("{unsent} go with your next message.") }
-}
-
-/// Above the box a message is typed in.
-pub fn along(unsent: u32) -> Option<String> {
-    match unsent {
-        0 => None,
-        1 => Some("1 thing from your list goes along with this.".into()),
-        n => Some(format!("{n} things from your list go along with this.")),
-    }
-}
-
-/// What's left, read out after each one.
 pub fn left(open: u32) -> String {
     if open == 0 { "Nothing left.".into() } else { format!("{open} left.") }
 }
@@ -422,7 +333,13 @@ mod tests {
         .unwrap();
         assert_eq!(source.read("3.0", &page).as_deref(), Some("abc"));
         assert!(source.read("3.1", &page).is_none());
+        let mut chat = crate::talk::Page::default();
+        chat.take(None, page.clone());
+        assert_eq!(chat.reminder_row("3.0", Some(&source)), Some(0));
         page.items[0].text = Some("other".into());
+        let mut trimmed = crate::talk::Page::default();
+        trimmed.take(None, page.clone());
+        assert_eq!(trimmed.reminder_row("3.0", Some(&source)), None);
         assert!(source.read("3.0", &page).is_none());
     }
 
@@ -486,43 +403,17 @@ mod tests {
         .unwrap();
         let items: Vec<Item> = l.items.iter().filter_map(|i| Item::from_api("studio:a1", i)).collect();
         assert_eq!(items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["A", "C D"]);
-        assert_eq!((items[1].answer, items[1].result().as_str()), (Some(Answer::Text), "Your answer: blue"));
+        assert!(items[1].answer.is_none() && items[1].said.is_none());
         let c: Count = serde_json::from_value(serde_json::json!({"open": 2, "blocking": null, "rev": "a7"})).unwrap();
         assert_eq!((c.open, c.blocking, c.unsent, c.rev.as_str()), (2, 0, 0, Some("a7")));
     }
 
     #[test]
-    fn what_blocks_is_first_and_a_finished_one_keeps_its_place() {
-        let mk = |id: &str, at: f64, blocks: bool| {
-            item(serde_json::json!({"id": id, "text": id, "at": at, "blocks": blocks})).unwrap()
-        };
-        let mut l = vec![mk("new", 9., false), mk("old", 1., false), mk("stuck", 5., true)];
-        l.sort_by(order);
-        assert_eq!(l.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["stuck", "old", "new"]);
-        l[0] = l[0].after(&Act::Done);
-        l.sort_by(order);
-        assert_eq!(l[0].id, "stuck");
-        let c = count(&l);
-        assert_eq!((c.open, c.blocking, c.unsent), (2, 0, 1));
-        l[0].sent = true;
-        assert!(!l[0].waits_to_go());
-    }
-
-    #[test]
-    fn the_words() {
-        let c = |open, blocking, unsent| Count { open, blocking, unsent, ..Default::default() };
-        assert_eq!(button(&c(6, 1, 1), false), "6 for you");
-        assert_eq!(button(&c(6, 1, 1), true), "6");
-        assert_eq!(button(&c(0, 0, 2), false), "2 to send");
-        assert_eq!(button_name(&c(6, 1, 1), false), "6 things for you, the agent waits for 1");
-        assert_eq!(button_name(&c(1, 0, 0), true), "1 thing for you");
-        assert_eq!(button_name(&c(0, 0, 1), false), "1 answer to send");
-        assert_eq!((goes(1).as_str(), along(0)), ("1 goes with your next message.", None));
-        let rev = serde_json::json!(3);
-        let b = Act::Answer("no".into()).body("studio", "a1", "t-1", &rev);
-        assert_eq!((&b["answer"], &b["rev"]), (&serde_json::json!("no"), &rev));
-        let b = Act::Reopen.body("studio", "a1", "t-1", &rev);
-        assert_eq!((b.get("answer"), b.get("rev")), (None, None));
-        assert_eq!(Act::Done.body("studio", "a1", "t-1", &serde_json::Value::Null).get("rev"), None, "an older server");
+    fn old_flags_never_block_or_queue_a_message() {
+        let i = item(serde_json::json!({"id":"a","text":"A","blocks":true,"answer":"text"})).unwrap();
+        assert!(!i.blocks && i.answer.is_none());
+        assert!(!count(&[i.after(&Act::Done)]).any());
+        let c: Count = serde_json::from_value(serde_json::json!({"blocking":1,"unsent":1})).unwrap();
+        assert!(!c.any() && c.blocking == 0 && c.unsent == 0);
     }
 }

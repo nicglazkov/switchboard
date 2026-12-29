@@ -1371,12 +1371,16 @@ impl NewSheet {
     }
 
     fn reset_choice(&self, cx: &App) -> Option<(sb_core::accounts::Account, f64)> {
-        if self.is_auto() || self.agy_on(cx) {
+        self.reset_for(self.timing, cx)
+    }
+
+    fn reset_for(&self, kind: &str, cx: &App) -> Option<(sb_core::accounts::Account, f64)> {
+        if self.is_auto() || self.agy_on(cx) || self.extra.is_some() {
             return None;
         }
-        let account = self.shown_account(&self.all_accounts(cx), cx)?;
+        let account = self.shown_account(&self.all_accounts(cx), cx).filter(|a| a.agent == self.selected_agent(cx))?;
         let now = self.app.read(cx).snap.server_now.unwrap_or_else(|| chrono::Local::now().timestamp() as f64);
-        let at = crate::usage::reset_start(&account, self.timing, now)?;
+        let at = crate::usage::reset_start(&account, kind, now)?;
         Some((account, at))
     }
 
@@ -3901,7 +3905,7 @@ impl Render for NewSheet {
                                 div().flex().gap(px(22.)).pt(px(10.)).px(px(22.)).pb(px(14.)).child(left).child(right),
                             )
                             .when(!self.quick, |d| d.children({
-                                let id = if self.on_codex(cx) { self.codex_account(cx).map(|a| a.id) }
+                                let id = if self.extra.is_some() { None } else if self.on_codex(cx) { self.codex_account(cx).map(|a| a.id) }
                                     else if agy { None } else { self.shown_account(&self.all_accounts(cx), cx).map(|a| a.id).or_else(|| Some("default".into())) };
                                 let forecast = {
                                     let snap = &self.app.read(cx).snap;
@@ -3918,10 +3922,10 @@ impl Render for NewSheet {
                                     let period = crate::usage::forecast_period(&f);
                                     div().flex().flex_wrap().items_center().gap(px(6.)).px(px(22.)).py(px(6.))
                                         .child(ui::wrap(format!("{} · {line}", f.account)))
-                                        .child(ui::seg_btn(&t, "after-reset", self.timing == kind, self.sending).aria_label("After reset")
+                                        .when(self.reset_for(kind, cx).is_some(), |d| d.child(ui::seg_btn(&t, "after-reset", self.timing == kind, self.sending).aria_label("After reset")
                                             .child("After reset").on_click(cx.listener(move |s, _, _, cx| {
                                                 if !s.sending { s.timing = kind; cx.notify(); }
-                                            })))
+                                            }))))
                                         .child(ui::line_btn(&t, "forecast-period", 32.).aria_label("How is this estimated?").child("How is this estimated?")
                                             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                                                 s.app.update(cx, |app, cx| app.toast(period.clone(), None, false, cx));
@@ -3952,7 +3956,9 @@ impl Render for NewSheet {
                 div().flex_none().flex().flex_wrap().items_center().gap(px(6.)).px(px(18.)).py(px(6.))
                     .border_t_1().border_color(t.rule)
                     .children([("now", "Now"), ("on", "When online"), ("at", "At a time"),
-                        ("five", "5-hour reset"), ("week", "Weekly reset")].into_iter().map(|(kind, title)| {
+                        ("five", "5-hour reset"), ("week", "Weekly reset")].into_iter()
+                        .filter(|(kind, _)| !matches!(*kind, "five" | "week") || self.reset_for(kind, cx).is_some())
+                        .map(|(kind, title)| {
                         ui::seg_btn(&t, kind, self.timing == kind, self.sending).aria_label(title).child(title)
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 if !s.sending { s.timing = kind; s.error = None; cx.notify(); }

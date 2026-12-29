@@ -1052,12 +1052,12 @@ class InstallMcp(unittest.TestCase):
         (tmp / 'a b').mkdir()
         shutil.copy(ROOT / 'agent' / 'sb.py', tmp / 'a b' / 'sb.py')
         e = sb.mcp_entry(sys.executable, str(tmp / 'a b' / 'sb.py'))
-        for told in (False, True):  # its hook says the sentence, or the server does
-            env = dict({k: v for k, v in os.environ.items() if k != sb.TODO_ENV}, SB_HOME=str(tmp / 'home'), **({sb.TODO_ENV: '1'} if told else {}))
+        for told in (False, True):  # including an old launch environment
+            env = dict({k: v for k, v in os.environ.items() if k != 'SB_TODO_SAID'}, SB_HOME=str(tmp / 'home'), **({'SB_TODO_SAID': '1'} if told else {}))
             p = subprocess.run([e['command'], *e['args']], input=''.join(json.dumps({'jsonrpc': '2.0', 'id': n, 'method': m}) + '\n' for n, m in enumerate(('initialize', 'tools/list'))),
                                capture_output=True, text=True, env=env, timeout=60)
             first, tools = (json.loads(x)['result'] for x in p.stdout.splitlines())
-            self.assertEqual(sb.TODO_SAY in first['instructions'], not told, p.stderr)
+            self.assertNotIn('user_todo', first['instructions'], p.stderr)
             self.assertIn('user_todo', [t['name'] for t in tools['tools']])
 
     def test_no_file_yet(self):

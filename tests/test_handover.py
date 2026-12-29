@@ -1614,6 +1614,7 @@ class WholeTest(Old, ChatBase, Chats):
         self.ask('handover', sid=sid, model='gemini-4-neon', effort='low', **dict(more, agents=[dict(agents[0], status='idle')]))
 
     def models(self):
+        self.sb.agy_find()  # prime the fake executable's version, as the picker does
         self.sb.agy_signed_put(True)
         self.sb._jput(self.sb._agy_models_file(), {'generation': self.sb._agy_generation(), 'models': [{'id': i, 'label': i} for i in ('gemini-4-neon-high', 'gemini-4-neon-low')], 'version': '1.6.4'})
 
@@ -1709,6 +1710,26 @@ class SignInTest(WholeTest):
         self.assertFalse(began)
         self.assertEqual(result.get('need'), 'sign_in')
         self.assertTrue(self.sb.acp_running(sid))
+
+    def test_idle_switch_replaces_preliminary_history(self):
+        read, write = self.sb._handover_read, self.sb._handover_write
+        folders = []
+
+        def history(*args, **kwargs):
+            chat = read(*args, **kwargs)
+            if folders:
+                chat['text'] += '\n    One final exchange\n'
+            return chat
+
+        def capture(folder, *args):
+            result = write(folder, *args)
+            folders.append(folder)
+            return result
+
+        with mock.patch.object(self.sb, '_handover_write', capture), mock.patch.object(self.sb, '_handover_read', history):
+            _, result, began = self.switch('claude', [None], working=False)
+        self.assertTrue(began, result)
+        self.assertEqual((folders[0] / 'chat.md').read_text(encoding='utf-8').count('One final exchange'), 1)
 
     def test_unknown_sign_in_can_start_beside_an_idle_original(self):
         for agent in ('claude',) if self.sb.IS_WIN else ('claude', 'codex'):

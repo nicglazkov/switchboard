@@ -1,27 +1,20 @@
-//! What an agent still needs from the person while it works on (#652): the button in a chat's top corner, the list it
-//! opens, the line under the header while the agent can't go on, and on the board the same for every chat. The items,
-//! and how a link or a command may be shown, are sb_core::todo.
+//! Private reminders shared by the board and chat windows.
 //! Matching permissions have their own review and a separate button for the final answer.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Anchor, AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, Global, Hsla, InteractiveElement, IntoElement, ParentElement, Render, Role, ScrollHandle, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, Subscription, Window, WindowId, canvas, div, prelude::*, px,
-    relative,
+    Anchor, AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight,
+    Global, Hsla, InteractiveElement, IntoElement, ParentElement, Render, Role, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::*, px, relative,
 };
-use gpui_base::input::{InputEvent, InputState};
-use sb_core::jobs::JobState;
-use sb_core::model::Lamp;
-use sb_core::todo::{self, Act, Answer, Count, Item, State};
+use sb_core::todo::{self, Act, Count, Item};
 use sb_core::{CoreError, Session, fmt};
 
 use crate::state::{AppEvent, AppState};
-use crate::theme::{NUM, Theme, mix};
+use crate::theme::{NUM, Theme};
 use crate::ui;
 
 pub const W: f32 = 384.;
@@ -30,18 +23,11 @@ const MAX_H: f32 = 540.;
 const TEXT_W: f32 = W - 28. - 24.;
 /// In a window this narrow the button shows only the number.
 pub const TIGHT: f32 = 520.;
-/// And under this the line puts its buttons below the text.
-const NARROW: f32 = 820.;
-/// What "Read all" takes in the line, with its gap.
-const READ_W: f32 = 74.;
 const AGAIN: Duration = Duration::from_secs(10);
 
 // ---------- the lists, shared by every window ----------
 
-const CHANGED: &str = "The agent changed this just now. Look at it again.";
-/// The same while an answer is typed: it was meant for the question before, and then after a first press on Save.
-const CHECK: &str = "This question changed. Check your answer.";
-const SAVE_AGAIN: &str = "This question changed. Save again if your answer still fits.";
+const CHANGED: &str = "This reminder changed. Look at it again.";
 
 type Rev = serde_json::Value;
 
@@ -52,31 +38,6 @@ enum Mark {
     Failed { act: Act, rev: Rev, why: String },
     /// The agent changed the item before the tick or answer got there. The person looks again and decides.
     Changed,
-}
-
-/// An answer being typed, and what the question's `rev` was when it was begun. It only ever counts for that one.
-#[derive(Default, Clone)]
-struct Draft {
-    text: String,
-    rev: Rev,
-}
-
-/// One that was settled elsewhere while an answer was being typed here. What was typed stays until it's removed.
-struct Late {
-    item: Item,
-    why: &'static str,
-}
-
-#[derive(Default, Clone, PartialEq)]
-enum Sending {
-    #[default]
-    No,
-    Going,
-    /// Taken, and it reaches the agent once this answer is done.
-    Waits,
-    /// It goes with the next message instead.
-    Next,
-    Failed(String),
 }
 
 #[derive(Default)]
@@ -91,10 +52,8 @@ struct List {
     error: Option<String>,
     again: Option<Instant>,
     marks: HashMap<String, Mark>,
-    late: HashMap<String, Late>,
     /// Moves with every change made here: a list that was asked for before one is out of date.
     epoch: u64,
-    send: Sending,
 }
 
 /// One item as it shows.
@@ -104,7 +63,6 @@ struct Shown {
     failed: Option<String>,
     /// The agent changed it since it was first shown: what to say about that.
     changed: Option<&'static str>,
-    late: Option<&'static str>,
 }
 
 pub enum TodoEvent {
@@ -117,18 +75,11 @@ pub struct Todos {
     core: std::sync::Arc<sb_core::Core>,
     app: Entity<AppState>,
     lists: HashMap<String, List>,
-    /// Answers being typed, by chat and item. They outlive the list closing.
-    drafts: HashMap<(String, String), Draft>,
-    /// Blocking items whose line was folded away.
-    folded: HashSet<(String, String)>,
+    // A short-lived navigation request, shared by the board and the tab at this home.
+    jump: RefCell<Option<(Item, Instant)>>,
 }
 
 impl EventEmitter<TodoEvent> for Todos {}
-
-/// "Send now" for a chat that is asleep: the question whether to start it comes first.
-pub struct SendAsleep(pub String);
-
-impl EventEmitter<SendAsleep> for ForYou {}
 
 struct Shared(Entity<AppState>, RefCell<HashMap<String, Entity<Todos>>>);
 impl Global for Shared {}
@@ -149,8 +100,7 @@ impl Todos {
             core,
             scope_id: scope_id.clone(),
             lists: HashMap::new(),
-            drafts: HashMap::new(),
-            folded: HashSet::new(),
+            jump: RefCell::new(None),
         });
         cx.global::<Shared>().1.borrow_mut().insert(scope_id, t.clone());
         t
@@ -229,26 +179,8 @@ impl Todos {
                 continue;
             }
             l.marks.remove(&old.id);
-            if self.drafts.get(&(key.to_string(), old.id.clone())).is_some_and(|d| !d.text.trim().is_empty()) {
-                let why = match now.map(|i| i.state) {
-                    Some(State::Answered) => "This was answered on another device.",
-                    Some(State::Done) => "This was ticked on another device.",
-                    Some(State::Dismissed) => "This was dismissed on another device.",
-                    _ => "The agent no longer needs this.",
-                };
-                l.late.insert(old.id.clone(), Late { item: old.clone(), why });
-                say.push(format!("{why} What you typed is still here."));
-            }
-        }
-        l.late.retain(|id, _| !items.iter().any(|i| i.id == *id && i.open()));
-        if l.loaded {
-            let new = items.iter().filter(|i| i.open() && !l.items.iter().any(|o| o.id == i.id));
-            say.extend(new.map(|i| format!("New for you: {}", i.text)));
         }
         (l.items, l.loaded, l.error, l.again) = (items, true, None, None);
-        if !l.items.iter().any(Item::waits_to_go) && l.send != Sending::Going {
-            l.send = Sending::No;
-        }
         for s in say {
             cx.emit(TodoEvent::Say(key.to_string(), s));
         }
@@ -258,30 +190,18 @@ impl Todos {
     fn shown(&self, key: &str) -> Vec<Shown> {
         let Some(l) = self.lists.get(key) else { return Vec::new() };
         let mut out = Vec::new();
-        for i in l.items.iter().filter(|i| !l.late.contains_key(&i.id)) {
+        for i in &l.items {
             let mark = l.marks.get(&i.id);
             let (item, failed) = match mark {
                 Some(Mark::Going { act, then }) => (i.after(then.as_ref().map_or(act, |(a, _)| a)), None),
                 Some(Mark::Failed { why, .. }) => (i.clone(), Some(why.clone())),
                 Some(Mark::Changed) | None => (i.clone(), None),
             };
-            let changed = matches!(mark, Some(Mark::Changed)).then(|| {
-                match self.drafts.get(&(i.key.clone(), i.id.clone())).filter(|d| !d.text.trim().is_empty()) {
-                    None => CHANGED,
-                    Some(d) if d.rev != i.rev => CHECK,
-                    Some(_) => SAVE_AGAIN,
-                }
-            });
-            if item.open() || item.waits_to_go() {
-                out.push(Shown { item, failed, changed, late: None });
+            let changed = matches!(mark, Some(Mark::Changed)).then_some(CHANGED);
+            if item.open() {
+                out.push(Shown { item, failed, changed });
             }
         }
-        out.extend(l.late.values().map(|g| Shown {
-            item: g.item.clone(),
-            failed: None,
-            changed: None,
-            late: Some(g.why),
-        }));
         out
     }
 
@@ -290,7 +210,7 @@ impl Todos {
     fn count(&self, key: &str, cx: &App) -> Count {
         let row = self.row(key, cx);
         if self.lists.get(key).is_some_and(|l| l.loaded && (l.row == row || self.saving(key))) {
-            let live = self.shown(key).into_iter().filter(|s| s.late.is_none()).map(|s| s.item);
+            let live = self.shown(key).into_iter().map(|s| s.item);
             return todo::count(&live.collect::<Vec<_>>());
         }
         row.unwrap_or_default()
@@ -350,10 +270,6 @@ impl Todos {
                 let now = done.item.and_then(|d| Item::from_api(key, &d));
                 l.seen = None;
                 if let (Some(now), Some(i)) = (now, l.items.iter_mut().find(|i| i.id == id)) {
-                    // the next press on Save is for what it says now
-                    if let Some(d) = self.drafts.get_mut(&(key.to_string(), id.to_string())) {
-                        d.rev = now.rev.clone();
-                    }
                     *i = now;
                 }
                 l.marks.insert(id.to_string(), Mark::Changed);
@@ -363,18 +279,10 @@ impl Todos {
                 if let Some(i) = l.items.iter_mut().find(|i| i.id == id) {
                     *i = done.item.and_then(|d| Item::from_api(key, &d)).unwrap_or_else(|| i.after(&act));
                 }
-                if act != Act::Reopen && l.send != Sending::Going {
-                    l.send = Sending::No;
-                }
-                if matches!(act, Act::Answer(_)) {
-                    self.drafts.remove(&(key.to_string(), id.to_string()));
-                }
                 let left = todo::left(self.count(key, cx).open);
                 match &act {
                     Act::Done => format!("Done. {left}"),
-                    Act::Answer(a) => format!("Answer saved. {a} {left}"),
                     Act::Dismiss => format!("Dismissed. {left}"),
-                    Act::Reopen => "Open again.".into(),
                 }
             }
             Err(CoreError::Server { status: 404 | 409, .. }) => {
@@ -400,114 +308,10 @@ impl Todos {
         }
     }
 
-    fn drop_late(&mut self, key: &str, id: &str, cx: &mut Context<Self>) {
-        self.drafts.remove(&(key.to_string(), id.to_string()));
-        if let Some(l) = self.lists.get_mut(key) {
-            l.late.remove(id);
-        }
-        cx.notify();
-    }
-
-    fn draft(&self, it: &Item) -> String {
-        self.drafts.get(&(it.key.clone(), it.id.clone())).map(|d| d.text.clone()).unwrap_or_default()
-    }
-
-    fn typed(&mut self, at: &(String, String), text: String, cx: &mut Context<Self>) {
-        let rev = self.lists.get(&at.0).and_then(|l| l.items.iter().find(|i| i.id == at.1)).map(|i| i.rev.clone());
-        let d = self.drafts.entry(at.clone()).or_default();
-        if d.text.trim().is_empty() {
-            d.rev = rev.unwrap_or_default();
-        }
-        d.text = text;
-        cx.notify();
-    }
-
-    /// A message with these is on its way, so there's nothing to take back any more.
-    fn told(&self, key: &str) -> bool {
-        matches!(self.sending(key), Sending::Going | Sending::Waits)
-    }
-
-    // A tick or answer shows up immediately, before the server can include it in Send now.
     fn saving(&self, key: &str) -> bool {
         self.lists.get(key).is_some_and(|l| l.marks.values().any(|m| matches!(m, Mark::Going { .. })))
     }
-
-    fn sending(&self, key: &str) -> Sending {
-        self.lists.get(key).map(|l| l.send.clone()).unwrap_or_default()
-    }
-
-    fn sent(&mut self, key: &str, how: Sending, say: &str, cx: &mut Context<Self>) {
-        let Some(l) = self.lists.get_mut(key) else { return };
-        l.send = how;
-        if !say.is_empty() {
-            cx.emit(TodoEvent::Say(key.to_string(), say.to_string()));
-        }
-        cx.notify();
-    }
-
-    /// Tells the agent now what was ticked and answered. While it's answering, it gets it right after.
-    fn send(&mut self, key: &str, cx: &mut Context<Self>) {
-        let Some((m, sid)) = split(key) else { return };
-        if self.told(key) || self.saving(key) {
-            return;
-        }
-        let app = self.app.read(cx);
-        let core = self.core.clone();
-        let busy = app.snap.session(key).is_some_and(|s| s.lamp(AppState::now()) == Lamp::Run);
-        self.lists.entry(key.to_string()).or_default();
-        self.sent(key, Sending::Going, "", cx);
-        let k = key.to_string();
-        cx.spawn(async move |this, cx| {
-            let c = core.clone();
-            let res = cx.background_executor().spawn(async move { c.todo_send(&m, &sid) }).await;
-            let job = match res {
-                Err(e) => return drop(this.update(cx, |s, cx| s.over(&k, Some(e.to_string()), cx))),
-                Ok(r) if r.state.as_deref() == Some("next") => {
-                    let say = "It goes with your next message.";
-                    return drop(this.update(cx, |s, cx| s.sent(&k, Sending::Next, say, cx)));
-                }
-                Ok(r) => r.job,
-            };
-            let Some(job) = job else { return drop(this.update(cx, |s, cx| s.over(&k, None, cx))) };
-            if busy {
-                let _ = this.update(cx, |s, cx| s.sent(&k, Sending::Waits, WAITS, cx));
-            }
-            loop {
-                cx.background_executor().timer(Duration::from_millis(1200)).await;
-                if this.upgrade().is_none() {
-                    return;
-                }
-                let (c, j) = (core.clone(), job.clone());
-                let why = match cx.background_executor().spawn(async move { c.poll_job(&j) }).await {
-                    Ok(j) => match JobState::parse(j.state.as_deref().unwrap_or_default()) {
-                        JobState::Done => None,
-                        JobState::Error => Some(j.error.unwrap_or_else(|| {
-                            "The answer didn't reach the chat. Check the connection and send it again.".into()
-                        })),
-                        _ => continue,
-                    },
-                    Err(CoreError::Unreachable | CoreError::Timeout) => continue,
-                    Err(e) => Some(e.to_string()),
-                };
-                return drop(this.update(cx, |s, cx| s.over(&k, why, cx)));
-            }
-        })
-        .detach();
-    }
-
-    /// The send is over: the list is read again, and says what the agent has.
-    fn over(&mut self, key: &str, why: Option<String>, cx: &mut Context<Self>) {
-        if let Some(l) = self.lists.get_mut(key) {
-            l.seen = None;
-        }
-        match why.map(|w| format!("Couldn't send your answers. {w} Check the chat before trying again.")) {
-            Some(w) => self.sent(key, Sending::Failed(w.clone()), &w, cx),
-            None => self.sent(key, Sending::No, "Sent.", cx),
-        }
-    }
 }
-
-const WAITS: &str = "Sent. The chat will receive it after the current reply finishes.";
 
 fn split(key: &str) -> Option<(String, String)> {
     key.split_once(':').map(|(m, s)| (m.to_string(), s.to_string()))
@@ -529,10 +333,6 @@ pub enum Scope {
 
 /// What a button stands for: the item, what it said, and whether it's open.
 type Drawn = (String, Rev, bool);
-
-fn as_drawn(it: &Item) -> Drawn {
-    (who(it), it.rev.clone(), it.open())
-}
 
 /// Something the keys can reach in the list: its name, and the item it belongs to.
 type Stop = (String, Option<usize>);
@@ -568,19 +368,15 @@ pub struct ForYou {
     go: Option<String>,
     /// The stop that has the keys, as of the last frame.
     at: Option<Stop>,
-    inputs: HashMap<String, (WindowId, Entity<InputState>, Subscription)>,
     /// Long ones that show whole.
     full: HashSet<String>,
     copied: Option<String>,
     reply: Option<(Item, String, String)>,
     reply_request: u64,
     said: (usize, String),
-    line_w: Rc<Cell<f32>>,
     /// What the buttons of the line and of the list are for: when that changes, a press may be meant for what was there.
     line_for: ui::Quiet<Vec<Drawn>>,
     list_for: ui::Quiet<Vec<Drawn>>,
-    /// The ones in the list that can be taken back.
-    undo_for: ui::Quiet<Vec<String>>,
     _subs: [Subscription; 3],
 }
 
@@ -620,8 +416,7 @@ impl ForYou {
         let subs = [
             cx.observe(&app, |s: &mut ForYou, _, cx| {
                 if s.todos.read(cx).scope_id != s.app.read(cx).chat_home() {
-                    // Old loads and receipts finish on their original entity. Keep its drafts
-                    // for a return visit, but retire all controls bound to those items.
+                    // Old loads and receipts finish on their original entity. Retire controls for that home.
                     let mut next = ForYou::new(s.app.clone(), cx);
                     next.reply_request = s.reply_request;
                     next.scope = s.scope.take();
@@ -664,15 +459,12 @@ impl ForYou {
             stops: RefCell::default(),
             go: None,
             at: None,
-            inputs: HashMap::new(),
             full: HashSet::new(),
             copied: None,
             reply: None,
             reply_request: 0,
             said: (0, String::new()),
-            line_w: Rc::new(Cell::new(0.)),
             line_for: Default::default(),
-            undo_for: Default::default(),
             list_for: Default::default(),
             _subs: subs,
         }
@@ -683,7 +475,6 @@ impl ForYou {
             self.scope = scope;
             self.reply = None;
             self.open = false;
-            self.inputs.clear();
             self.full.clear();
             self.handles.borrow_mut().clear();
             self.said.1.clear();
@@ -696,34 +487,9 @@ impl ForYou {
         self.open && self.focus.contains_focused(window, cx) || self.line_focus.contains_focused(window, cx)
     }
 
-    /// Whether a chat's process is asleep and would need to be started before sending.
+    /// Whether a chat is asleep.
     fn is_asleep(&self, key: &str, cx: &App) -> bool {
         self.app.read(cx).snap.session(key).is_some_and(|s| !s.alive && !s.is_acp())
-    }
-
-    /// Open each sleeping chat with its own question. Leave missing chats alone.
-    pub(crate) fn send(&mut self, keys: &[String], window: &mut Window, cx: &mut Context<Self>) {
-        if keys.iter().any(|k| self.todos.read(cx).saving(k)) {
-            return;
-        }
-        let mut seen = std::collections::HashSet::new();
-        let (asleep, up): (Vec<&String>, Vec<&String>) = keys
-            .iter()
-            .filter(|k| seen.insert(k.to_string()) && self.app.read(cx).snap.session(k).is_some())
-            .partition(|k| self.is_asleep(k, cx));
-        self.todos.update(cx, |t, cx| up.into_iter().for_each(|k| t.send(k, cx)));
-        if !asleep.is_empty() {
-            self.leave_line(window, cx);
-            self.close(window, cx);
-            for k in asleep.into_iter().rev() {
-                cx.emit(SendAsleep(k.clone()));
-            }
-        }
-    }
-
-    /// This chat is up now, after the question.
-    pub fn send_all(&mut self, key: &str, cx: &mut Context<Self>) {
-        self.todos.update(cx, |t, cx| t.send(key, cx));
     }
 
     pub fn is_open(&self) -> bool {
@@ -751,11 +517,7 @@ impl ForYou {
         let has = snap.sessions().into_iter().filter(|s| s.todo.is_some());
         match &self.scope {
             None => Vec::new(),
-            Some(Scope::All) => {
-                let mut l: Vec<&Session> = has.collect();
-                l.sort_by_key(|s| s.todo.as_ref().is_none_or(|t| t.blocking == 0));
-                l.into_iter().map(|s| s.key.clone()).collect()
-            }
+            Some(Scope::All) => has.map(|s| s.key.clone()).collect(),
             Some(Scope::Chat(k)) => {
                 let subs = has.filter(|s| s.key != *k && s.parent.as_ref() == Some(k)).map(|s| s.key.clone());
                 std::iter::once(k.clone()).chain(subs).collect()
@@ -833,14 +595,11 @@ impl ForYou {
         } else if self.count(cx).any() {
             self.show(window, cx)
         } else {
-            self.say("This chat has no tasks for you.".into(), cx)
+            self.say("No reminders in this chat.".into(), cx)
         }
     }
 
     fn handle(&self, id: &str, cx: &App) -> FocusHandle {
-        if let Some((_, input, _)) = self.inputs.get(id) {
-            return input.focus_handle(cx);
-        }
         self.handles.borrow_mut().entry(id.to_string()).or_insert_with(|| cx.focus_handle()).clone()
     }
 
@@ -878,18 +637,6 @@ impl ForYou {
     fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let stops = self.stops.borrow().clone();
         match self.go.take() {
-            Some(go) if go == "l-" => {
-                if let Some(s) = self.blocker(cx) {
-                    self.ready(true, &s.item, window, cx);
-                    let what = match s.item.answer {
-                        _ if !s.item.open() => "l-send".to_string(),
-                        None => format!("l-box:{}", who(&s.item)),
-                        Some(Answer::YesNo) => format!("l-Yes:{}", who(&s.item)),
-                        Some(Answer::Text) => format!("l-type:{}", who(&s.item)),
-                    };
-                    self.handle(&what, cx).focus(window, cx);
-                }
-            }
             Some(go) => {
                 // (never something that's ticked: Enter would take that back)
                 let open: Vec<bool> = self.groups(cx).iter().flat_map(|(_, l)| l).map(|s| s.item.open()).collect();
@@ -923,20 +670,12 @@ impl ForYou {
         &mut self,
         (key, id, rev): (&str, &str, Rev),
         act: Act,
-        line: bool,
+        _line: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // (in the list Undo comes up where the answer was given, and takes the keys)
-        if act == Act::Reopen && (self.todos.read(cx).told(key) || !line && self.undo_for.dead(None)) {
-            return;
-        }
-        // After a tick the keys stay on the box. Where the buttons go away they move to Undo, and in the line to
-        // what comes next there.
-        if line && self.line_focus.contains_focused(window, cx) {
-            self.go = Some("l-".into());
-        } else if !line && matches!(act, Act::Answer(_) | Act::Dismiss) && self.focus.contains_focused(window, cx) {
-            self.go = Some(format!("undo:{key}/{id}"));
+        if self.focus.contains_focused(window, cx) {
+            self.go = Some(String::new());
         }
         self.todos.update(cx, |t, cx| t.act_on(key, id, act, rev, cx));
     }
@@ -998,45 +737,6 @@ impl ForYou {
         })
     }
 
-    fn save(&mut self, key: &str, id: &str, line: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let d = self.todos.read(cx).drafts.get(&(key.to_string(), id.to_string())).cloned().unwrap_or_default();
-        if !d.text.trim().is_empty() {
-            self.act((key, id, d.rev), Act::Answer(d.text.trim().to_string()), line, window, cx);
-        }
-    }
-
-    /// The field for an answer that is typed, in this window. The line and the list have their own, and both show
-    /// what was typed in either.
-    fn ready(&mut self, line: bool, it: &Item, window: &mut Window, cx: &mut Context<Self>) {
-        if it.answer != Some(Answer::Text) || !it.open() {
-            return;
-        }
-        let name = format!("{}type:{}", if line { "l-" } else { "" }, who(it));
-        let win = window.window_handle().window_id();
-        if self.inputs.get(&name).is_none_or(|(w, ..)| *w != win) {
-            let input = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("Your answer")
-                    .validate(|s: &str, _| s.chars().count() <= todo::ANSWER_MAX)
-            });
-            let at = (it.key.clone(), it.id.clone());
-            let sub = cx.subscribe_in(&input, window, move |this, input, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Change => {
-                    let v = input.read(cx).value().to_string();
-                    this.todos.update(cx, |t, cx| t.typed(&at, v, cx));
-                }
-                InputEvent::PressEnter { .. } if !this.dead(line, None) => this.save(&at.0, &at.1, line, window, cx),
-                _ => {}
-            });
-            self.inputs.insert(name.clone(), (win, input, sub));
-        }
-        let draft = self.todos.read(cx).draft(it);
-        let input = self.inputs[&name].1.clone();
-        if *input.read(cx).value() != *draft && !input.focus_handle(cx).is_focused(window) {
-            input.update(cx, |i, cx| i.set_value(draft, window, cx));
-        }
-    }
-
     fn copy(&mut self, id: String, text: String, say: &str, cx: &mut Context<Self>) {
         crate::state::copy_text(cx, text);
         self.copied = Some(id.clone());
@@ -1089,6 +789,30 @@ impl ForYou {
         .detach();
     }
 
+    pub(crate) fn reminder_target(&self, key: &str, page: &sb_core::talk::Page, cx: &App) -> Option<Result<usize, ()>> {
+        let mut jump = self.todos.read(cx).jump.borrow_mut();
+        let (item, when) = jump.as_ref()?;
+        if when.elapsed() > Duration::from_secs(30) {
+            *jump = None;
+            return None;
+        }
+        if item.key != key || page.after().is_none() {
+            return None;
+        }
+        if let Some(source) = &item.source {
+            if format!("{}:{}", source.machine, source.sid) != key {
+                *jump = None;
+                return None;
+            }
+            if page.before().is_some_and(|start| source.at < start) {
+                return Some(Err(()));
+            }
+        }
+        let row = page.reminder_row(item.reply.as_deref()?, item.source.as_ref());
+        *jump = None;
+        row.map(Ok)
+    }
+
     fn go_to(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
         self.before = None;
         self.close(window, cx);
@@ -1101,8 +825,7 @@ impl ForYou {
 
     // ---------- drawing ----------
 
-    /// Yes and No, a field, Copy and the link: what an open item can take. `at`: its place in the list, or None for
-    /// the line.
+    /// Copy a command or inspect the source and link.
     fn controls(&self, t: &Theme, it: &Item, at: Option<usize>, cx: &Context<Self>) -> Vec<AnyElement> {
         let line = at.is_none();
         let who = who(it);
@@ -1117,63 +840,6 @@ impl ForYou {
         };
         let btn = |id: &str, name: String| self.stop(base(id), id, at, cx).aria_label(name);
         let mut out: Vec<AnyElement> = Vec::new();
-        match it.answer {
-            Some(Answer::YesNo) => {
-                for word in ["Yes", "No"] {
-                    let (k, i, rev) = (it.key.clone(), it.id.clone(), it.rev.clone());
-                    out.push(
-                        btn(&format!("{pre}{word}:{who}"), format!("{word}, {}", it.text))
-                            .px(px(14.))
-                            .child(word)
-                            .on_click(self.press(line, cx, move |this, window, cx| {
-                                let act = Act::Answer(word.to_lowercase());
-                                this.act((&k, &i, rev.clone()), act, line, window, cx)
-                            }))
-                            .into_any_element(),
-                    );
-                }
-            }
-            Some(Answer::Text) => {
-                let name = format!("{pre}type:{who}");
-                if let Some((_, input, _)) = self.inputs.get(&name) {
-                    if !line {
-                        self.stops.borrow_mut().push((name.clone(), at));
-                    }
-                    out.push(
-                        div()
-                            .id(SharedString::from(format!("box-{name}")))
-                            .role(Role::Group)
-                            .aria_label(format!("Your answer to: {}", it.text))
-                            .h(ui::font(28.))
-                            .flex_1()
-                            .min_w(px(if line { 170. } else { 120. }))
-                            .when(line, |d| d.max_w(px(260.)))
-                            .px(px(9.))
-                            .flex()
-                            .items_center()
-                            .rounded(px(ui::R_CTRL))
-                            .bg(if t.dark { t.bg2 } else { t.panel })
-                            .shadow(vec![Theme::ring(edge)])
-                            .text_size(crate::ui::font(13.))
-                            .text_color(t.ink)
-                            .child(gpui_base::Input::new(input))
-                            .into_any_element(),
-                    );
-                    let id = format!("{pre}save:{who}");
-                    let (k, i) = (it.key.clone(), it.id.clone());
-                    out.push(if input.read(cx).value().trim().is_empty() {
-                        let b = base(&id).role(Role::Button).aria_label("Save the answer").child("Save");
-                        b.opacity(ui::OFF).cursor_default().into_any_element()
-                    } else {
-                        btn(&id, "Save the answer".into())
-                            .child("Save")
-                            .on_click(self.press(line, cx, move |this, window, cx| this.save(&k, &i, line, window, cx)))
-                            .into_any_element()
-                    });
-                }
-            }
-            None => {}
-        }
         if let Some(c) = &it.command {
             // the line has room for a short one; the list shows every one whole
             let short = c.chars().count() <= 44 && !c.contains('\n');
@@ -1244,25 +910,9 @@ impl ForYou {
         out
     }
 
-    /// The box in front, or a question mark where there is something to answer.
+    /// Tick a reminder as done.
     fn mark(&self, t: &Theme, s: &Shown, at: Option<usize>, cx: &Context<Self>) -> AnyElement {
         let it = &s.item;
-        if s.late.is_some() || it.answer.is_some() && it.open() {
-            return div()
-                .flex_none()
-                .when(at.is_some(), |d| d.mt(px(3.)))
-                .size(px(14.))
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .shadow(vec![Theme::ring(t.dim)])
-                .text_size(crate::ui::font(10.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(t.dim)
-                .child(if s.late.is_some() { "!" } else { "?" })
-                .into_any_element();
-        }
         let on = !it.open();
         let id = format!("{}box:{}", if at.is_none() { "l-" } else { "" }, who(it));
         let (k, i, rev, line) = (it.key.clone(), it.id.clone(), it.rev.clone(), at.is_none());
@@ -1283,7 +933,7 @@ impl ForYou {
             .cursor_pointer()
             .child(ui::check_mark(t, on, false).when(!on, |d| d.shadow(vec![Theme::ring(t.dim)]).bg(fill)))
             .on_click(self.press(line, cx, move |this, window, cx| {
-                let act = if on { Act::Reopen } else { Act::Done };
+                let act = Act::Done;
                 this.act((&k, &i, rev.clone()), act, line, window, cx)
             }))
             .into_any_element()
@@ -1308,9 +958,9 @@ impl ForYou {
     fn row(&self, t: &Theme, s: &Shown, at: usize, of: usize, window: &Window, cx: &Context<Self>) -> AnyElement {
         let it = &s.item;
         let who = who(it);
-        let (k, i) = (it.key.clone(), it.id.clone());
+        let k = it.key.clone();
         let mark = self.mark(t, s, Some(at), cx);
-        let live = it.open() && s.late.is_none();
+        let live = it.open();
         let long = live && lines(&it.text, 13.5, TEXT_W, window) > 3;
         let whole = self.full.contains(&who);
         let mut col = div().flex_1().min_w_0().flex().flex_col().child(
@@ -1339,66 +989,34 @@ impl ForYou {
                 ),
             );
         }
-        if live && matches!(&self.scope, Some(Scope::Chat(k)) if *k != it.key) {
+        if live {
             let name = self.title(&it.key, cx);
+            let name = if name.is_empty() { it.key.clone() } else { name };
             let id = format!("sub:{who}");
+            let reminder = it.clone();
             let (k, ink) = (k.clone(), t.ink2);
             let b = ui::focusable_flat(div().id(SharedString::from(id.clone())), t);
             col = col.child(
                 div().flex().child(
                     self.stop(b, &id, Some(at), cx)
-                        .aria_label(format!("Go to the sub-chat {name}"))
+                        .aria_label(format!("Open {name}"))
                         .min_w_0()
                         .rounded(px(ui::R_MIN))
                         .cursor_pointer()
                         .text_size(crate::ui::font(12.))
                         .text_color(t.dim)
                         .hover(move |d| d.text_color(ink))
-                        .child(ui::line(format!("From the sub-chat {name}")))
-                        .on_click(self.press(false, cx, move |this, window, cx| this.go_to(k.clone(), window, cx))),
+                        .child(ui::line(format!("Open {name}")))
+                        .on_click(self.press(false, cx, move |this, window, cx| {
+                            let jump = reminder.reply.as_ref().map(|_| (reminder.clone(), Instant::now()));
+                            this.todos.read(cx).jump.replace(jump);
+                            this.go_to(k.clone(), window, cx)
+                        })),
                 ),
             );
         }
-        if let Some(why) = s.late {
-            let typed = self.todos.read(cx).draft(it);
-            let (id, text) = (format!("keep:{who}"), typed.clone());
-            let done = self.copied.as_ref() == Some(&id);
-            let keep = self
-                .stop(ui::line_btn(t, SharedString::from(id.clone()), 28.).bg(t.panel), &id, Some(at), cx)
-                .aria_label("Copy what you typed")
-                .child(ui::icon(if done { "check" } else { "copy" }, 13., t.dim))
-                .child(if done { "Copied" } else { "Copy" })
-                .on_click(self.press(false, cx, move |this, _, cx| this.copy(id.clone(), text.clone(), "Copied.", cx)));
-            let drop = self
-                .quiet(t, format!("drop:{who}"), format!("Remove, {}", it.text), "Remove", None, at, cx)
-                .h(ui::font(28.))
-                .on_click(
-                    self.press(false, cx, move |this, _, cx| this.todos.update(cx, |t, cx| t.drop_late(&k, &i, cx))),
-                );
-            col = col
-                .child(small(t, why).mt(px(3.)).text_color(t.ink2))
-                .child(small(t, format!("You typed: {typed}")).mt(px(2.)))
-                .child(div().mt(px(6.)).pb(px(5.)).flex().gap(px(6.)).child(keep).child(drop));
-        } else if live {
+        if live {
             col = self.open_row(t, s, at, col, cx);
-        } else {
-            let undo = (!self.todos.read(cx).told(&it.key)).then(|| {
-                self.quiet(t, format!("undo:{who}"), format!("Undo, {}", it.text), "Undo", Some("undo"), at, cx)
-            });
-            col = col.child(
-                div()
-                    .mt(px(1.))
-                    .mr(px(-6.))
-                    .flex()
-                    .items_start()
-                    .gap(px(6.))
-                    .child(small(t, it.result()).flex_1().py(px(3.)).text_color(t.ink2))
-                    .children(undo.map(|b| {
-                        b.on_click(self.press(false, cx, move |this, window, cx| {
-                            this.act((&k, &i, Rev::Null), Act::Reopen, false, window, cx)
-                        }))
-                    })),
-            );
         }
         div()
             .id(SharedString::from(format!("item:{who}")))
@@ -1438,18 +1056,10 @@ impl ForYou {
                     move |this, _, cx| this.todos.update(cx, |t, cx| t.again(&k, &i, cx)),
                 )))
         });
-        let dismiss = self.quiet(t, format!("drop:{who}"), format!("Dismiss, {}", it.text), "Dismiss", None, at, cx);
-        col.when(it.blocks, |d| {
-            d.child(
-                div()
-                    .mt(px(1.))
-                    .text_size(crate::ui::font(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.need)
-                    .child("The chat needs this before it can continue."),
-            )
-        })
-        .children(it.command.as_ref().map(|c| {
+        let dismiss = self.quiet(t, format!("drop:{who}"), format!("Remove, {}", it.text), "Remove", None, at, cx);
+        let done = self.quiet(t, format!("done:{who}"), format!("Done, {}", it.text), "Done", None, at, cx);
+        let target = (k.clone(), i.clone(), rev.clone());
+        col.children(it.command.as_ref().map(|c| {
             div()
                 .id(SharedString::from(format!("cmd:{who}")))
                 .mt(px(7.))
@@ -1496,7 +1106,10 @@ impl ForYou {
                 .items_center()
                 .text_size(crate::ui::font(12.))
                 .text_color(t.dim)
-                .when(it.at > 0., |d| d.child(format!("Asked at {}", fmt::time(it.at))))
+                .when(it.at > 0., |d| d.child(fmt::time(it.at)))
+                .child(done.on_click(self.press(false, cx, move |this, window, cx| {
+                    this.act((&target.0, &target.1, target.2.clone()), Act::Done, false, window, cx)
+                })))
                 .child(ui::spacer())
                 .child(dismiss.on_click(self.press(false, cx, move |this, window, cx| {
                     this.act((&k, &i, rev.clone()), Act::Dismiss, false, window, cx)
@@ -1683,7 +1296,7 @@ impl ForYou {
     fn panel(&self, (win_w, win_h): (f32, f32), window: &Window, cx: &Context<Self>) -> AnyElement {
         let t = Theme::get(cx);
         let all = self.scope == Some(Scope::All);
-        let title = if all { "Tasks for you" } else { "What this chat needs" };
+        let title = if all { "For you" } else { "Reminders" };
         let close = self
             .stop(ui::icon_btn(&t, "close", "close", 26.).aria_label("Close the list"), "close", None, cx)
             .on_click(self.press(false, cx, move |this, window, cx| this.close(window, cx)));
@@ -1763,8 +1376,7 @@ impl ForYou {
                             .children(rows),
                     )
                     .child(ui::scrollbar(&self.scroll)),
-            )
-            .children(self.foot(&t, cx));
+            );
         let place = gpui::anchored()
             .anchor(Anchor::TopRight)
             .offset(gpui::point(px(0.), px(6.)))
@@ -1824,13 +1436,13 @@ impl ForYou {
         let error = keys.iter().find_map(|k| todos.lists.get(k)?.error.clone());
         let d = div().px(px(14.)).py(px(16.)).flex().items_start().gap(px(8.));
         if !self.count(cx).any() {
-            return d.child(small(t, "All tasks complete.")).into_any_element();
+            return d.child(small(t, "No reminders left.")).into_any_element();
         }
         let Some(e) = error else {
             return d.child(ui::loading(t, "fy-load", "Loading the list")).into_any_element();
         };
         d.child(
-            small(t, format!("Couldn't load your tasks. {e} Check the connection and reopen the list."))
+            small(t, format!("Couldn't load your reminders. {e} Check the connection and reopen the list."))
                 .flex_1()
                 .text_color(t.bad),
         )
@@ -1851,258 +1463,8 @@ impl ForYou {
         .into_any_element()
     }
 
-    /// How what was ticked and answered gets to the agent.
-    fn foot(&self, t: &Theme, cx: &Context<Self>) -> Option<AnyElement> {
-        let todos = self.todos.read(cx);
-        let mut keys = self.keys(cx);
-        keys.retain(|k| todos.count(k, cx).unsent > 0);
-        let n: u32 = keys.iter().map(|k| todos.count(k, cx).unsent).sum();
-        if n == 0 {
-            return None;
-        }
-        let how: Vec<Sending> = keys.iter().map(|k| todos.sending(k)).collect();
-        let failed = how.iter().find_map(|s| if let Sending::Failed(w) = s { Some(w.clone()) } else { None });
-        let going = how.contains(&Sending::Going);
-        let saving = keys.iter().any(|k| todos.saving(k));
-        let waits = how.iter().all(|s| *s == Sending::Waits);
-        let next = how.iter().all(|s| *s == Sending::Next);
-        let blocks = keys.iter().any(|k| todos.shown(k).iter().any(|s| s.item.blocks && s.item.waits_to_go()));
-        let (text, ink) = match failed {
-            Some(w) => (w, t.bad),
-            None if waits => (WAITS.to_string(), t.dim),
-            None if self.scope == Some(Scope::All) => (format!("{n} ready to send."), t.dim),
-            None => (todo::goes(n), t.dim),
-        };
-        let send = if blocks {
-            ui::primary_btn(t, "send", 28.).text_size(crate::ui::font(12.5))
-        } else {
-            ui::line_btn(t, "send", 28.).bg(t.panel).font_weight(FontWeight::SEMIBOLD)
-        };
-        let send = (!waits && !next).then(|| {
-            if going || saving {
-                return send.child(if saving { "Saving" } else { "Sending" }).opacity(ui::OFF).cursor_default();
-            }
-            self.stop(send, "send", None, cx).aria_label("Send now").child("Send now").on_click(self.press(
-                false,
-                cx,
-                move |this, window, cx| this.send(&keys, window, cx),
-            ))
-        });
-        Some(
-            div()
-                .flex_none()
-                .pt(px(9.))
-                .pr(px(10.))
-                .pb(px(9.))
-                .pl(px(14.))
-                .min_h(crate::ui::font(46.))
-                .border_t_1()
-                .border_color(t.line)
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .child(small(t, text).flex_1().text_color(ink))
-                .children(send)
-                .into_any_element(),
-        )
-    }
-
-    /// What the line under the header shows: the first thing this chat's agent can't go on without, or the one that's
-    /// done with and not sent yet. None: no line.
-    fn blocker(&self, cx: &App) -> Option<Shown> {
-        let Some(Scope::Chat(k)) = &self.scope else { return None };
-        let todos = self.todos.read(cx);
-        let mut l: Vec<Shown> = todos.shown(k).into_iter().filter(|s| s.item.blocks && s.late.is_none()).collect();
-        l.retain(|s| !todos.folded.contains(&(k.clone(), s.item.id.clone())));
-        l.sort_by(|a, b| b.item.open().cmp(&a.item.open()).then(todo::order(&a.item, &b.item)));
-        l.into_iter().next()
-    }
-
-    /// The line goes, or the person is done with it: the keys go back to the chat.
-    fn leave_line(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.line_focus.contains_focused(window, cx)
-            && let Some(home) = &self.home
-        {
-            home.focus(window, cx);
-        }
-    }
-
-    fn fold(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Scope::Chat(k)) = self.scope.clone() else { return };
-        self.leave_line(window, cx);
-        self.todos.update(cx, |t, cx| {
-            let blocking = t.shown(&k).into_iter().filter(|s| s.item.blocks);
-            t.folded.extend(blocking.map(|s| (k.clone(), s.item.id)).collect::<Vec<_>>());
-            cx.notify();
-        });
-        self.say("Folded. It is still in your list.".into(), cx);
-    }
-
-    /// The line under the header (`Line` draws it).
-    fn line(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(s) = self.blocker(cx).filter(|_| !self.hushed) else { return div().into_any_element() };
-        let it = &s.item;
-        self.line_for.see(vec![as_drawn(it)]);
-        self.ready(true, it, window, cx);
-        let t = self.bar.unwrap_or_else(|| Theme::get(cx));
-        let wide = f32::from(window.viewport_size().width) >= NARROW;
-        let text = ui::wrap(it.text.clone())
-            .text_size(crate::ui::font(13.5))
-            .line_height(relative(1.4))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(if it.open() { t.ink } else { t.dim })
-            .text_ellipsis()
-            .map(|d| if wide { d.whitespace_nowrap().overflow_hidden() } else { d.line_clamp(2) });
-        let room = self.line_w.get();
-        // (`room` counts what "Read all" takes, so the button can't switch itself on and off)
-        let cut = room > 0.
-            && if wide { natural(&it.text, 13.5, window) > room } else { lines(&it.text, 13.5, room, window) > 2 };
-        let (seen, me) = (self.line_w.clone(), cx.entity().downgrade());
-        let extra = if cut && wide { READ_W } else { 0. };
-        let measure = canvas(
-            move |b, _, cx| {
-                let w = f32::from(b.size.width) + extra;
-                if (seen.replace(w) - w).abs() > 0.5 {
-                    cx.defer(move |cx| drop(me.update(cx, |_, cx| cx.notify())));
-                }
-            },
-            |_, _, _, _| {},
-        );
-        let cell = div().relative().min_w_0().child(text).child(measure.absolute().inset_0());
-        let read = cut.then(|| {
-            let who = who(it);
-            self.stop(ui::link(&t, "l-read", "Read all"), "l-read", None, cx)
-                .aria_label("Read all of it in the list")
-                .text_size(crate::ui::font(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .on_click(self.press(true, cx, move |this, window, cx| {
-                    this.show(window, cx);
-                    this.full.insert(who.clone());
-                }))
-        });
-        let word = div()
-            .min_w_0()
-            .text_size(crate::ui::font(12.5))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(if it.open() { t.need } else { t.ink2 })
-            .child(ui::line(if it.open() { "Waiting for you".to_string() } else { it.result() }).max_w(px(320.)));
-        let after = self.line_end(&t, &s, cx);
-        let fold = self
-            .stop(ui::icon_btn(&t, "l-fold", "up", 26.).aria_label("Collapse this item"), "l-fold", None, cx)
-            .tooltip(ui::tip_text("Collapse this item"))
-            .on_click(self.press(true, cx, move |this, window, cx| this.fold(window, cx)));
-        let mark = self.mark(&t, &s, None, cx);
-        let row = || div().min_w_0().flex().items_center().gap(px(10.));
-        let body = if wide {
-            row()
-                .child(mark)
-                .child(word.flex_none())
-                .child(cell.flex_1())
-                .children(read)
-                .child(row().gap(px(6.)).flex_none().children(after))
-                .child(fold)
-        } else {
-            let under = row().gap(px(6.)).flex_wrap().pl(px(24.));
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(row().child(mark).child(word.flex_1()).child(fold))
-                .child(div().w_full().pl(px(24.)).child(cell))
-                .child(under.children(read).children(after))
-        };
-        div()
-            .id("fy-line")
-            .debug_selector(|| "fy-line".into())
-            // (the open list has it too. Its room stays, so the list's button and a terminal don't move)
-            .when(self.open, |d| d.invisible())
-            .role(Role::Group)
-            .aria_label("The agent waits for this")
-            .track_focus(&self.line_focus)
-            .key_context("Board ForYouLine")
-            .on_action(cx.listener(|_, _: &crate::view::FocusNext, window, cx| window.focus_next(cx)))
-            .on_action(cx.listener(|_, _: &crate::view::FocusPrev, window, cx| window.focus_prev(cx)))
-            .on_action(cx.listener(|this, _: &crate::view::Escape, window, cx| this.leave_line(window, cx)))
-            .relative()
-            .flex_none()
-            .min_h(crate::ui::font(44.))
-            .px(px(16.))
-            .py(px(7.))
-            .flex()
-            .flex_col()
-            .justify_center()
-            .border_b_1()
-            .border_color(t.line)
-            .bg(mix(t.panel, t.need, if t.dark { 0.12 } else { 0.05 }))
-            .child(div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(t.need))
-            .child(div().debug_selector(|| "fy-line-body".into()).child(body))
-            .into_any_element()
-    }
-
-    /// The line's right side: what to do, or once that's done, how it gets to the agent.
-    fn line_end(&self, t: &Theme, s: &Shown, cx: &Context<Self>) -> Vec<AnyElement> {
-        let it = &s.item;
-        let (k, i) = (it.key.clone(), it.id.clone());
-        let mut out: Vec<AnyElement> = Vec::new();
-        if it.open() {
-            if let Some(say) = s.changed {
-                out.push(small(t, say).text_color(t.need).into_any_element());
-            }
-            if let Some(why) = &s.failed {
-                out.push(small(t, why.clone()).text_color(t.bad).into_any_element());
-                out.push(
-                    self.stop(ui::line_btn(t, "l-again", 28.).bg(t.panel), "l-again", None, cx)
-                        .child("Try again")
-                        .on_click(
-                            self.press(true, cx, move |this, _, cx| this.todos.update(cx, |t, cx| t.again(&k, &i, cx))),
-                        )
-                        .into_any_element(),
-                );
-            }
-            out.extend(self.controls(t, it, None, cx));
-            return out;
-        }
-        let how = self.todos.read(cx).sending(&it.key);
-        let (say, ink) = match &how {
-            Sending::Failed(w) => (w.clone(), t.bad),
-            Sending::Waits => (WAITS.to_string(), t.ink2),
-            Sending::Next => ("It goes with your next message.".into(), t.ink2),
-            _ => ("The chat can continue after you send this.".into(), t.ink2),
-        };
-        out.push(small(t, say).text_color(ink).into_any_element());
-        if !matches!(how, Sending::Going | Sending::Waits) {
-            let k = k.clone();
-            out.push(
-                self.stop(
-                    ui::ghost(t, "l-undo", Some("Undo"), Some("undo")).h(crate::ui::font(28.)),
-                    "l-undo",
-                    None,
-                    cx,
-                )
-                .aria_label(format!("Undo, {}", it.text))
-                .on_click(self.press(true, cx, move |this, window, cx| {
-                    this.act((&k, &i, Rev::Null), Act::Reopen, true, window, cx)
-                }))
-                .into_any_element(),
-            );
-        }
-        if !matches!(how, Sending::Waits | Sending::Next) {
-            let b = ui::primary_btn(t, "l-send", 28.).text_size(crate::ui::font(12.5));
-            out.push(if self.todos.read(cx).saving(&k) {
-                b.child("Saving").opacity(ui::OFF).cursor_default().into_any_element()
-            } else if how == Sending::Going {
-                b.child("Sending").opacity(ui::OFF).cursor_default().into_any_element()
-            } else {
-                self.stop(b, "l-send", None, cx)
-                    .aria_label("Send now")
-                    .child("Send now")
-                    .on_click(
-                        self.press(true, cx, move |this, window, cx| this.send(std::slice::from_ref(&k), window, cx)),
-                    )
-                    .into_any_element()
-            });
-        }
-        out
+    fn line(&mut self, _: &mut Window, _: &mut Context<Self>) -> AnyElement {
+        div().into_any_element()
     }
 
     fn button(&self, t: &Theme, n: &Count, tight: bool, cx: &Context<Self>) -> Stateful<Div> {
@@ -2183,7 +1545,7 @@ fn small(t: &Theme, text: impl Into<SharedString>) -> Div {
     ui::wrap(text).text_size(crate::ui::font(12.)).line_height(relative(1.45)).text_color(t.dim)
 }
 
-/// The dot while an agent waits, else a list, else a tick for what's only left to send.
+/// Only matching permission requests get the attention dot.
 fn badge(t: &Theme, n: &Count, size: f32) -> AnyElement {
     if n.blocking > 0 {
         return div().flex_none().size(px(7.)).rounded_full().bg(t.need).into_any_element();
@@ -2201,11 +1563,6 @@ fn lines(text: &str, size: f32, w: f32, window: &Window) -> usize {
     let r = run(text.len(), FontWeight::NORMAL, gpui::black());
     let shaped = window.text_system().shape_text(text.to_string().into(), px(size), &[r], Some(px(w)), None);
     shaped.map_or(1, |l| l.iter().map(|l| l.wrap_boundaries().len() + 1).sum())
-}
-
-fn natural(text: &str, size: f32, window: &Window) -> f32 {
-    let r = run(text.len(), FontWeight::MEDIUM, gpui::black());
-    f32::from(window.text_system().shape_line(text.to_string().into(), px(size), &[r], None).width).ceil()
 }
 
 impl Render for ForYou {
@@ -2229,12 +1586,6 @@ impl Render for ForYou {
         if self.open {
             let shown: Vec<Shown> = self.groups(cx).into_iter().flat_map(|(_, l)| l).collect();
             self.list_for.see(shown.iter().map(|s| (who(&s.item), s.item.rev.clone(), true)).collect());
-            self.undo_for.see(shown.iter().filter(|s| !s.item.open()).map(|s| who(&s.item)).collect());
-            for s in shown {
-                if s.late.is_none() {
-                    self.ready(false, &s.item, window, cx);
-                }
-            }
             panel = Some(self.panel((w, h), window, cx));
         }
         self.settle(window, cx);
@@ -2270,13 +1621,6 @@ impl Render for Line {
     }
 }
 
-/// Above the box a message is typed in: what goes along with it.
-pub fn along(f: &Entity<ForYou>, cx: &App) -> Option<String> {
-    let f = f.read(cx);
-    let Some(Scope::Chat(k)) = &f.scope else { return None };
-    todo::along(f.todos.read(cx).count(k, cx).unsent)
-}
-
 /// A chat's count on the board: "6 for you", or only the number on a sub-chat's row.
 pub fn chip(t: &Theme, id: String, n: &Count, small: bool) -> Stateful<Div> {
     let hover = t.press;
@@ -2310,14 +1654,13 @@ pub fn on_row(s: &Session, cx: &App) -> Option<Count> {
         Some(t) => t.read(cx).count(&s.key, cx),
         None => s.todo.clone()?,
     };
-    let card = s.ask_now(AppState::now()).is_some_and(|a| a.todo.is_some());
-    (n.open > 0 && !(card && n.open == 1)).then_some(n)
+    (n.open > 0).then_some(n)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{KeyDownEvent, TestAppContext};
+    use gpui::TestAppContext;
 
     struct Page(Entity<ForYou>, Entity<Line>);
     impl Render for Page {
@@ -2369,10 +1712,6 @@ mod tests {
             {"id": "yes", "text": "May it go up?", "answer": "yesno", "blocks": true, "at": 3}])
     }
 
-    fn at(f: &Entity<ForYou>, cx: &mut gpui::VisualTestContext) -> String {
-        f.read_with(cx, |f, _| f.at.clone()).map(|(s, _)| s).unwrap_or_default()
-    }
-
     #[gpui::test]
     fn identical_chat_keys_at_another_home_do_not_share_items(cx: &mut TestAppContext) {
         let (f, first, cx) = page(three(), cx);
@@ -2406,32 +1745,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_keys_walk_the_list_and_answer(cx: &mut TestAppContext) {
-        let (f, todos, cx) = page(three(), cx);
-        cx.simulate_keystrokes("secondary-shift-y"); // (the page isn't a board: nothing opens)
-        f.update_in(cx, |f, window, cx| f.toggle(window, cx));
-        cx.run_until_parked();
-        assert_eq!(at(&f, cx), "Yes:studio:a1/yes", "what blocks is first");
-        cx.simulate_keystrokes("down");
-        assert_eq!(at(&f, cx), "box:studio:a1/tick");
-        cx.simulate_keystrokes("tab");
-        assert_eq!(at(&f, cx), "drop:studio:a1/tick");
-        cx.simulate_keystrokes("down");
-        assert_eq!(at(&f, cx), "type:studio:a1/type");
-        cx.simulate_input("Two days");
-        assert_eq!(todos.read_with(cx, |t, _| t.shown(KEY).len()), 3);
-        f.update(cx, |f, _| f.list_for.wake());
-        cx.simulate_keystrokes("enter");
-        cx.run_until_parked();
-        // it went out, and with no server it's back, with what was typed and why
-        let s = todos.read_with(cx, |t, _| t.shown(KEY).into_iter().find(|s| s.item.id == "type").unwrap());
-        assert!(s.item.open() && s.failed.as_ref().is_some_and(|w| w.starts_with("Not saved.")), "{:?}", s.failed);
-        assert_eq!(todos.read_with(cx, |t, _| t.draft(&s.item)), "Two days");
-        cx.simulate_keystrokes("escape");
-        assert!(!f.read_with(cx, |f, _| f.is_open()));
-    }
-
-    #[gpui::test]
     fn board_shortcut_opens_matching_questions_without_tasks(cx: &mut TestAppContext) {
         let (f, _, cx) = page(three(), cx);
         let app = f.read_with(cx, |f, _| f.app.clone());
@@ -2462,128 +1775,16 @@ mod tests {
     }
 
     #[gpui::test]
-    fn send_now_waits_for_the_tick_to_be_saved(cx: &mut TestAppContext) {
-        let (_, todos, cx) = page(three(), cx);
-        todos.update(cx, |t, cx| {
-            t.act(KEY, "tick", Act::Done, cx);
-            t.send(KEY, cx);
-            assert!(t.saving(KEY) && !t.told(KEY));
-            t.acted(KEY, "tick", (Act::Done, Rev::Null), Ok(Default::default()), cx);
-            assert!(!t.saving(KEY) && !t.told(KEY));
-        });
-    }
-
-    #[gpui::test]
     fn a_tick_that_could_not_be_sent_is_open_again(cx: &mut TestAppContext) {
         let (_, todos, cx) = page(three(), cx);
         todos.update(cx, |t, cx| {
             t.act(KEY, "tick", Act::Done, cx);
-            assert_eq!((t.count(KEY, cx).open, t.count(KEY, cx).unsent), (2, 1), "ticked at once");
+            assert_eq!((t.count(KEY, cx).open, t.count(KEY, cx).unsent), (2, 0), "ticked at once");
             t.acted(KEY, "tick", (Act::Done, Rev::Null), Err(CoreError::Unreachable), cx);
             assert_eq!((t.count(KEY, cx).open, t.count(KEY, cx).unsent), (3, 0));
             t.again(KEY, "tick", cx);
             assert_eq!(t.count(KEY, cx).open, 2);
-            t.act(KEY, "tick", Act::Reopen, cx); // (Undo before the tick got there)
-            assert_eq!(t.count(KEY, cx).open, 3);
-            t.acted(KEY, "tick", (Act::Done, Rev::Null), Ok(Default::default()), cx);
-            assert_eq!(t.count(KEY, cx).open, 3, "and the undo follows it");
         });
-    }
-
-    #[gpui::test]
-    fn what_was_typed_stays_when_the_item_is_closed_elsewhere(cx: &mut TestAppContext) {
-        let (f, todos, cx) = page(three(), cx);
-        f.update_in(cx, |f, window, cx| f.show(window, cx));
-        cx.run_until_parked();
-        cx.simulate_keystrokes("down down");
-        cx.simulate_input("Two d");
-        let mut now = three();
-        now[1]["state"] = "answered".into();
-        now[1]["said"] = "Three days".into();
-        todos.update(cx, |t, cx| t.loaded(KEY, 0, Ok(items(now)), cx));
-        cx.run_until_parked();
-        let late = todos.read_with(cx, |t, _| t.shown(KEY).into_iter().find(|s| s.item.id == "type").unwrap());
-        assert_eq!(late.late, Some("This was answered on another device."));
-        assert_eq!(todos.read_with(cx, |t, _| t.draft(&late.item)), "Two d");
-        assert_eq!(todos.read_with(cx, |t, cx| t.count(KEY, cx).open), 2);
-        assert_eq!(at(&f, cx), "keep:studio:a1/type", "the keys stay with it");
-        todos.update(cx, |t, cx| t.drop_late(KEY, "type", cx));
-        let (open, late) =
-            todos.read_with(cx, |t, _| (t.shown(KEY).len(), t.shown(KEY).iter().any(|s| s.late.is_some())));
-        assert_eq!((open, late), (3, false), "now it shows as answered, until it's sent");
-    }
-
-    #[gpui::test]
-    fn an_answer_is_only_for_what_was_shown(cx: &mut TestAppContext) {
-        let (_, todos, cx) = page(three(), cx);
-        let mut now = three();
-        now[2]["text"] = "May everything be deleted?".into();
-        now[2]["rev"] = 2.into();
-        let item = serde_json::from_value(now[2].clone()).unwrap();
-        todos.update(cx, |t, cx| {
-            t.act(KEY, "yes", Act::Answer("yes".into()), cx);
-            let done = todo::ApiDone { item: Some(item), changed: true };
-            t.acted(KEY, "yes", (Act::Answer("yes".into()), Rev::Null), Ok(done), cx);
-            let s = t.shown(KEY).into_iter().find(|s| s.item.id == "yes").unwrap();
-            assert!(
-                s.item.open() && s.changed.is_some() && s.failed.is_none(),
-                "it's asked again, and nothing resends"
-            );
-            assert_eq!(s.item.text, "May everything be deleted?");
-            // a failed one is tried again for the words it was pressed under
-            t.acted(KEY, "tick", (Act::Done, 1.into()), Err(CoreError::Unreachable), cx);
-            assert!(matches!(&t.lists[KEY].marks["tick"], Mark::Failed { rev, .. } if *rev == 1));
-        });
-    }
-
-    /// What the chat's button, the board's button and the two rows say.
-    fn numbers(f: &Entity<ForYou>, cx: &mut gpui::VisualTestContext) -> (u32, u32, u32, u32) {
-        cx.update(|_, cx| {
-            let app = f.read(cx).app.clone();
-            let all = cx.new(|cx| ForYou::new(app.clone(), cx));
-            all.update(cx, |f, _| f.set(Some(Scope::All), None));
-            let row = |k: &str| on_row(app.read(cx).snap.session(k).unwrap(), cx).map_or(0, |n| n.open);
-            (f.read(cx).count(cx).open, all.read(cx).count(cx).open, row(KEY), row("studio:b1"))
-        })
-    }
-
-    #[gpui::test]
-    fn answered_and_dismissed_items_leave_only_the_child_open(cx: &mut TestAppContext) {
-        let (f, todos, cx) = page(three(), cx);
-        for (id, act, left) in [
-            ("type", Act::Answer("Two days".into()), 2),
-            ("tick", Act::Dismiss, 1),
-            ("yes", Act::Answer("yes".into()), 0),
-        ] {
-            for _ in 0..2 {
-                todos.update(cx, |t, cx| t.acted(KEY, id, (act.clone(), Rev::Null), Ok(Default::default()), cx));
-                assert_eq!(numbers(&f, cx), (left + 1, left + 1, left, 1));
-                assert_eq!(todos.read_with(cx, |t, cx| t.count(KEY, cx).unsent), 3 - left);
-            }
-        }
-    }
-
-    #[gpui::test]
-    fn every_number_says_the_same(cx: &mut TestAppContext) {
-        let (f, todos, cx) = page(three(), cx);
-        assert_eq!(numbers(&f, cx), (4, 4, 3, 1), "the chat's has its sub-chat's in it");
-        let name = f.read_with(cx, |f, cx| f.name(&f.count(cx), cx));
-        assert_eq!(name, "4 things for you, 1 of them from a sub-chat, the agent waits for 1");
-        // a tick counts everywhere at once
-        todos.update(cx, |t, cx| t.act(KEY, "tick", Act::Done, cx));
-        assert_eq!(numbers(&f, cx), (3, 3, 2, 1));
-        todos.update(cx, |t, cx| t.acted(KEY, "tick", (Act::Done, Rev::Null), Ok(Default::default()), cx));
-        assert_eq!(numbers(&f, cx), (3, 3, 2, 1));
-        // the row moved on: a list that was read before that is no longer believed
-        let app = f.read_with(cx, |f, _| f.app.clone());
-        app.update(cx, |a, _| {
-            let raw = serde_json::json!({"machines": [{"name": "studio", "label": "Studio", "online": true, "sessions": [
-                {"sid": "a1", "title": "Shop", "status": "idle", "todo": {"open": 7, "rev": 2}},
-                {"sid": "b1", "title": "Icons", "status": "idle", "todo": {"open": 1, "rev": 1}, "started_by": "chat",
-                 "parent": {"machine": "studio", "sid": "a1"}}]}]});
-            a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.);
-        });
-        assert_eq!(numbers(&f, cx), (8, 8, 7, 1));
     }
 
     #[gpui::test]
@@ -2634,242 +1835,6 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    fn the_line_shows_only_what_blocks_and_stays_folded(cx: &mut TestAppContext) {
-        let (f, todos, cx) = page(three(), cx);
-        let line = |cx: &mut gpui::VisualTestContext| f.read_with(cx, |f, cx| f.blocker(cx).map(|s| s.item.id));
-        assert_eq!(line(cx).as_deref(), Some("yes"));
-        f.update_in(cx, |f, window, cx| f.fold(window, cx));
-        assert_eq!(line(cx), None);
-        let mut more = three();
-        more.as_array_mut()
-            .unwrap()
-            .push(serde_json::json!({"id": "new", "text": "And this", "blocks": true, "at": 4}));
-        todos.update(cx, |t, cx| t.loaded(KEY, 0, Ok(items(more)), cx));
-        assert_eq!(line(cx).as_deref(), Some("new"), "another one blocks: it's back, with that one");
-    }
-
-    #[gpui::test]
-    fn the_line_makes_way_for_the_open_list_and_nothing_moves(cx: &mut TestAppContext) {
-        let (f, _, cx) = page(three(), cx);
-        let line = |cx: &mut gpui::VisualTestContext| (cx.debug_bounds("fy-line"), cx.debug_bounds("fy-line-body"));
-        let (room, body) = line(cx);
-        assert!(room.is_some() && body.is_some());
-        f.update_in(cx, |f, window, cx| f.toggle(window, cx));
-        cx.run_until_parked();
-        assert_eq!(line(cx), (room, None), "the question stands there once");
-        cx.simulate_keystrokes("escape");
-        cx.run_until_parked();
-        assert_eq!(line(cx), (room, body));
-    }
-
-    #[gpui::test]
-    fn an_opened_list_starts_at_what_is_still_open(cx: &mut TestAppContext) {
-        let mut l = three();
-        (l[2]["state"], l[2]["reply"]) = ("answered".into(), "yes".into());
-        let (f, todos, cx) = page(l.clone(), cx);
-        let open = |cx: &mut gpui::VisualTestContext| {
-            f.update_in(cx, |f, window, cx| f.toggle(window, cx));
-            cx.run_until_parked();
-            assert!(f.read_with(cx, |f, _| f.is_open()));
-        };
-        let first = f.read_with(cx, |f, cx| f.groups(cx)[0].1[0].item.id.clone());
-        assert_eq!(first, "yes", "the answered one is on top");
-        open(cx);
-        assert_eq!(at(&f, cx), "box:studio:a1/tick");
-        cx.simulate_keystrokes("escape");
-        for i in 0..2 {
-            l[i]["state"] = "done".into();
-        }
-        todos.update(cx, |t, cx| t.loaded(KEY, 0, Ok(items(l)), cx));
-        open(cx);
-        assert_eq!(at(&f, cx), "send", "with nothing open, on Send now");
-    }
-
-    fn blocking(n: usize) -> serde_json::Value {
-        let one = |i| serde_json::json!({"id": format!("i{i}"), "text": format!("Step {i}"), "blocks": true, "at": i});
-        (0..n).map(one).collect()
-    }
-
-    fn enter(cx: &mut gpui::VisualTestContext) {
-        let k = gpui::Keystroke::parse("enter").unwrap();
-        cx.simulate_event(KeyDownEvent { keystroke: k.clone(), is_held: false, prefer_character_input: false });
-        cx.simulate_event(gpui::KeyUpEvent { keystroke: k });
-        cx.run_until_parked();
-    }
-
-    /// Moves with every press that went out and came back. (With no server here, as failed.)
-    fn went(todos: &Entity<Todos>, cx: &mut gpui::VisualTestContext) -> u64 {
-        cx.run_until_parked();
-        todos.read_with(cx, |t, _| t.lists[KEY].epoch)
-    }
-
-    fn focus(f: &Entity<ForYou>, id: &str, cx: &mut gpui::VisualTestContext) {
-        f.update_in(cx, |f, window, cx| f.handle(id, cx).focus(window, cx));
-        cx.run_until_parked();
-    }
-
-    #[test]
-    fn every_button_asks_if_it_was_meant() {
-        let src: String = include_str!("foryou.rs").split_whitespace().collect();
-        let src = src.split("#[cfg(test)]modtests").next().unwrap();
-        // (the one more is the button that opens the list)
-        assert_eq!(src.matches(".on_click(").count(), src.matches(".on_click(self.press(").count() + 1);
-    }
-
-    #[gpui::test]
-    fn a_second_save_never_sends_the_next_draft(cx: &mut TestAppContext) {
-        let one = |i: u8| serde_json::json!({"id": format!("i{i}"), "text": format!("Name {i}?"), "answer": "text", "blocks": true, "at": i});
-        let (f, todos, cx) = page([1, 2].map(one).into(), cx);
-        todos.update(cx, |t, cx| {
-            t.typed(&(KEY.into(), "i1".into()), "Shop".into(), cx);
-            t.typed(&(KEY.into(), "i2".into()), "Not don".into(), cx);
-        });
-        cx.run_until_parked();
-        let into = |id: &str, cx: &mut gpui::VisualTestContext| {
-            let name = format!("l-type:{KEY}/{id}");
-            f.update_in(cx, |f, window, cx| f.inputs[&name].1.focus_handle(cx).focus(window, cx));
-            cx.run_until_parked();
-        };
-        into("i1", cx);
-        f.update(cx, |f, _| f.line_for.wake());
-        let n = went(&todos, cx);
-        enter(cx);
-        assert_eq!(went(&todos, cx), n + 1, "the first one went out");
-        let act = Act::Answer("Shop".into());
-        todos.update(cx, |t, cx| t.acted(KEY, "i1", (act, Rev::Null), Ok(Default::default()), cx));
-        cx.run_until_parked();
-        assert_eq!(f.read_with(cx, |f, cx| f.blocker(cx).unwrap().item.id), "i2");
-        let n = went(&todos, cx);
-        into("i2", cx);
-        enter(cx);
-        focus(&f, "l-save:studio:a1/i2", cx);
-        enter(cx);
-        assert_eq!(went(&todos, cx), n, "neither Enter in the box nor Save sends what isn't done");
-        f.update(cx, |f, _| f.line_for.wake());
-        enter(cx);
-        assert_eq!(went(&todos, cx), n + 1);
-    }
-
-    #[gpui::test]
-    fn a_second_enter_does_not_take_the_answer_back(cx: &mut TestAppContext) {
-        let (f, todos, cx) = page(three(), cx);
-        f.update_in(cx, |f, window, cx| f.show(window, cx));
-        cx.run_until_parked();
-        let act = Act::Answer("yes".into());
-        todos.update(cx, |t, cx| t.acted(KEY, "yes", (act, Rev::Null), Ok(Default::default()), cx));
-        cx.run_until_parked();
-        focus(&f, "undo:studio:a1/yes", cx);
-        f.update(cx, |f, _| f.list_for.wake()); // (what is in the list is the same)
-        let n = went(&todos, cx);
-        enter(cx);
-        assert_eq!(went(&todos, cx), n);
-        f.update(cx, |f, _| f.undo_for.wake());
-        enter(cx);
-        assert_eq!(went(&todos, cx), n + 1, "later it does");
-    }
-
-    #[gpui::test]
-    fn try_again_waits_a_moment_too(cx: &mut TestAppContext) {
-        let (f, todos, cx) = page(three(), cx);
-        let gone = Err(CoreError::Unreachable);
-        todos.update(cx, |t, cx| t.acted(KEY, "tick", (Act::Done, Rev::Null), gone, cx));
-        f.update_in(cx, |f, window, cx| f.show(window, cx));
-        cx.run_until_parked();
-        focus(&f, "again:studio:a1/tick", cx);
-        let n = went(&todos, cx);
-        enter(cx);
-        assert_eq!(went(&todos, cx), n);
-        f.update(cx, |f, _| f.list_for.wake());
-        enter(cx);
-        assert_eq!(went(&todos, cx), n + 1);
-    }
-
-    #[gpui::test]
-    fn a_second_press_never_ticks_the_next_one(cx: &mut TestAppContext) {
-        let (f, todos, cx) = page(blocking(3), cx);
-        let open = |cx: &mut gpui::VisualTestContext| {
-            cx.run_until_parked();
-            let l = todos.read_with(cx, |t, _| t.shown(KEY));
-            l.into_iter().filter(|s| s.item.open() && s.failed.is_none()).map(|s| s.item.id).collect::<Vec<_>>()
-        };
-        f.update_in(cx, |f, window, cx| f.handle("l-box:studio:a1/i0", cx).focus(window, cx));
-        cx.run_until_parked();
-        enter(cx);
-        assert_eq!(open(cx), ["i0", "i1", "i2"], "it just came up");
-        f.update(cx, |f, _| f.line_for.wake());
-        enter(cx);
-        // (with no server here the tick comes back as failed)
-        assert_eq!(open(cx), ["i1", "i2"]);
-        todos.update(cx, |t, cx| t.acted(KEY, "i0", (Act::Done, Rev::Null), Ok(Default::default()), cx));
-        cx.run_until_parked();
-        assert_eq!(f.read_with(cx, |f, cx| f.blocker(cx).unwrap().item.id), "i1");
-        f.update_in(cx, |f, window, cx| f.handle("l-box:studio:a1/i1", cx).focus(window, cx));
-        enter(cx);
-        assert_eq!(open(cx), ["i1", "i2"], "nobody has read this one yet");
-        f.update(cx, |f, _| f.line_for.wake());
-        enter(cx);
-        assert_eq!(open(cx), ["i2"]);
-    }
-
-    #[gpui::test]
-    fn a_typed_answer_is_for_the_question_it_was_begun_under(cx: &mut TestAppContext) {
-        let mut l = three();
-        l[1]["rev"] = 1.into();
-        let (f, todos, cx) = page(l.clone(), cx);
-        f.update_in(cx, |f, window, cx| f.show(window, cx));
-        cx.run_until_parked();
-        cx.simulate_keystrokes("down down");
-        cx.simulate_input("Two d");
-        l[1]["text"] = "What should be deleted?".into();
-        l[1]["rev"] = 2.into();
-        todos.update(cx, |t, cx| t.loaded(KEY, 0, Ok(items(l.clone())), cx));
-        cx.run_until_parked();
-        cx.simulate_input("ays");
-        let now = |cx: &mut gpui::VisualTestContext| {
-            let find = |t: &Todos| t.shown(KEY).into_iter().find(|s| s.item.id == "type").unwrap();
-            todos.read_with(cx, |t, _| {
-                (find(t), t.draft(&find(t).item), t.drafts[&(KEY.into(), "type".into())].rev.clone())
-            })
-        };
-        let (s, text, rev) = now(cx);
-        assert_eq!((s.changed, text.as_str(), rev), (Some(CHECK), "Two days", 1.into()));
-        f.update(cx, |f, _| f.list_for.wake());
-        cx.simulate_keystrokes("enter");
-        cx.run_until_parked();
-        todos.read_with(cx, |t, _| {
-            let sent = matches!(&t.lists[KEY].marks["type"], Mark::Failed { rev, .. } if *rev == 1);
-            assert!(sent, "it went out for the old question, so the server doesn't take it");
-        });
-        let item = serde_json::from_value(l[1].clone()).unwrap();
-        let done = todo::ApiDone { item: Some(item), changed: true };
-        let act = Act::Answer("Two days".into());
-        todos.update(cx, |t, cx| t.acted(KEY, "type", (act, 1.into()), Ok(done), cx));
-        let (s, text, rev) = now(cx);
-        assert_eq!(
-            (s.changed, text.as_str(), rev),
-            (Some(SAVE_AGAIN), "Two days", 2.into()),
-            "one more press sends it"
-        );
-    }
-
-    #[gpui::test]
-    fn nothing_waits_once_the_row_says_so_also_after_a_failed_load(cx: &mut TestAppContext) {
-        let (f, todos, cx) = page(three(), cx);
-        todos.update(cx, |t, cx| t.loaded(KEY, 0, Err(CoreError::Unreachable), cx));
-        assert!(f.read_with(cx, |f, cx| f.blocker(cx).is_some()));
-        let app = f.read_with(cx, |f, _| f.app.clone());
-        app.update(cx, |a, cx| {
-            let raw = serde_json::json!({"machines": [{"name": "studio", "label": "Studio", "online": true,
-                "sessions": [{"sid": "a1", "title": "Shop", "status": "idle"}]}]});
-            a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.);
-            cx.notify();
-        });
-        cx.run_until_parked();
-        assert!(f.read_with(cx, |f, cx| f.blocker(cx).is_none()));
-        assert!(todos.read_with(cx, |t, _| t.lists[KEY].items.is_empty() && t.lists[KEY].error.is_none()));
-    }
-
     #[test]
     fn tab_goes_round_and_the_arrows_stop_at_the_ends() {
         let s = |n: &str, i| (n.to_string(), i);
@@ -2880,28 +1845,6 @@ mod tests {
         assert_eq!((go(Some(4), -1, true), go(None, 1, true)), ("b".into(), "a".into()));
         assert_eq!(go(Some(3), isize::MIN / 2, true), "a");
         assert_eq!(next_stop(&[], None, 1, false), None);
-    }
-
-    #[gpui::test]
-    fn asleep_chat_is_marked_for_the_board_list(cx: &mut TestAppContext) {
-        let (f, _, cx) = page(three(), cx);
-        let app = f.read_with(cx, |f, _| f.app.clone());
-        app.update(cx, |a, cx| {
-            let raw = serde_json::json!({"machines": [{"name": "studio", "label": "Studio", "online": true,
-            "sessions": [
-                {"sid": "a1", "title": "Sleeping", "kind": "background", "status": "stopped"},
-                {"sid": "a2", "title": "Running", "kind": "background", "status": "idle"},
-                {"sid": "a3", "title": "Agy", "agent": "antigravity", "status": "stopped"}
-            ]}]});
-            a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.);
-            cx.notify();
-        });
-        cx.run_until_parked();
-        f.read_with(cx, |f, cx| {
-            assert!(f.is_asleep("studio:a1", cx));
-            assert!(!f.is_asleep("studio:a2", cx));
-            assert!(!f.is_asleep("studio:a3", cx));
-        });
     }
 }
 

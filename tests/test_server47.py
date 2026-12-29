@@ -143,21 +143,11 @@ class Server47(unittest.TestCase):
         self.assertEqual(bak.read_bytes(), b'{"old":1}')
         self.assertFalse(list(self.root.glob('*.tmp')))
 
-    def test_todo_touch_and_retry_empty_marks(self):
+    def test_todo_touch(self):
         t = todo.Todo(self.app, None, None, Error, None)
         t.lists['m/s'] = dict(rev=1, seen=-todo.SEEN_KEEP, items=[])
         t._changed('m/s')
         self.assertEqual(t.lists['m/s']['seen'], 100)
-        t.pushed['m/s'] = (['old'], 1)
-        t.where = lambda: {}
-        t._marks = lambda *args: []
-        self.app._session.return_value = ({'online': True}, {})
-        self.app.fleet.state['m'] = dict(features=[todo.HELPER])
-        self.app._call.side_effect = [Error(502, 'offline'), {}]
-        t.push('m/s')
-        self.assertEqual(t.pushed['m/s'][0], ['old'])
-        t.push('m/s')
-        self.assertEqual(t.pushed['m/s'][0], [])
 
     def test_spoken_words_keep_wait_ticket(self):
         v = voice.Voice(self.app)
@@ -675,21 +665,6 @@ class Server47(unittest.TestCase):
             jobs._finish(dict(state='running'), w, dict(head='a', base_head='b'), 'failed', 'check')
         self.assertEqual(w, dict(id='w', machine='m', state='done', report='result'))
         self.app._call.assert_not_called()
-
-    def test_todo_clear_survives_an_offline_chat_before_rpc(self):
-        t = todo.Todo(self.app, None, None, Error, None)
-        t.pushed['m/s'] = (['old'], 0)
-        self.app._session.return_value = ({'online': False}, {})
-        t.push('m/s')
-        self.app.clock.return_value = todo.PUSH_AGAIN + 1
-        t.where = lambda: {}
-        t.spawn = lambda fn: fn()
-        self.app._session.return_value = ({'online': True}, {})
-        self.app.fleet.state['m'] = dict(features=[todo.HELPER])
-        self.app._call.return_value = {}
-        t.tick()
-        self.assertEqual(self.app._call.call_args.args[1]['marks'], [])
-        self.assertFalse(t.clear_pending)
 
     def test_stale_poll_cannot_replace_device_or_known_state_on_equal_clocks(self):
         replies = []

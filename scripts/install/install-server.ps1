@@ -80,7 +80,7 @@ try {
     if (($_.Exception.GetBaseException().HResult -band 65535) -in 11,32,33) {
         Die 'Another install is running. Try again when it finishes.'
     }
-    Say 'Could not lock setup. Wait for this install to finish before starting another one. Undo is unavailable.'
+    Say 'Undo is unavailable. Could not lock setup. Wait for this install to finish before starting another one.'
 }
 try {
 $ReceiptTool = if ($InstallLock -and $env:SB_DESKTOP_RECEIPT_VERSION -eq '4' -and -not $env:SWITCHBOARD_BASE) {
@@ -625,7 +625,7 @@ if (HasTask 'SwitchboardServer') {
 if (-not ($NoTasks -or $Logon -or $NoLogon)) {
     $NoLogon = $PrevNoLogon
 }
-$LoginWords = if ($NoLogon) { @('Sign-in startup stays off.') } elseif ($NoTasks) { @("The server doesn't start by itself. After a restart, run: powershell -File `"$Ctl`" start") } else {
+$LoginWords = if ($NoLogon) { @('Sign-in startup stays off.', "After a restart, run: powershell -File `"$Ctl`" start") } elseif ($NoTasks) { @("The server doesn't start by itself. After a restart, run: powershell -File `"$Ctl`" start") } else {
     @('The server starts when you sign in, because your other computers and phones need it.', 'To turn that off, open Settings > Server in Switchboard.') }
 # A small script that runs one part with no window. As UTF-16, which Windows Script Host reads whatever the PC's own
 # code page is: the paths in it have the user's name in them. (What Python prints goes to the log as UTF-8.)
@@ -741,6 +741,7 @@ try {
 
     # ------------------------------------------------------------ logon tasks
     Step 'Running it'
+    Say "Server folder: $Base"
     if (-not $Standby) { $LoginWords | ForEach-Object { Say $_ } }
     $pyw = $Py  # python.exe, run hidden by wscript, so its output can go to a log
     # Each part gets a small script that runs it with no window, and a logon task that runs the script. With -NoTasks

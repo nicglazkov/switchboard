@@ -3582,6 +3582,10 @@ class Dispatch:
             rec, arriving = dict(self.d.get(did) or {}), did in self.arriving
         if arriving:  # Auto may take a while to pick a computer. A 404 here would have it sent again
             return {'ok': True, 'id': did, 'state': 'starting', 'note': 'It is still being sent.'}
+        if not rec and self.subs and src is not None:
+            did = self.subs.repeated_id(did, src)
+            with self.lock:
+                rec = dict(self.d.get(did) or {})
         if self.subs and src is not None and not self.subs.woken(did, src):
             return {'ok': True, 'id': did, 'state': 'unknown', 'note': f'{subchats_mod.NOT_YET} Call check again in a few seconds.'}
         held = self.subs.waits(did, src) if self.subs and src is not None and not self.subs.open_to(did, src) else None  # the person is asked about it first
@@ -4804,10 +4808,6 @@ class Features:
         except Exception:
             log('pull requests failed: ' + traceback.format_exc())
         try:
-            self.todo.tick()
-        except Exception:
-            log('checklists failed: ' + traceback.format_exc())
-        try:
             self.master.after_poll()
         except Exception:
             log('master jobs failed: ' + traceback.format_exc())
@@ -4961,10 +4961,10 @@ class Features:
             return self.activity.post(body)
         if path == '/api/dispatch':
             return self.dispatch.start(body)
-        if path == '/api/todo':
+        if path in ('/api/todo', '/api/todo/private'):
             return self.todo.act(body)
         if path == '/api/todo/send':
-            return self.todo.send(body, origin, peer)
+            return {'ok': True, 'state': 'none'}  # Legacy clients. Never dispatch.
         if path == '/api/todo/agent':  # user_todo, from a chat
             return self.todo.agent(body)
         if path == '/api/chat-evidence':
@@ -5265,10 +5265,6 @@ class Features:
             self.subs.job_done(job)
             if jid:
                 self.subs.up_job_done(jid, job)
-        except Exception:
-            log('job_done failed: ' + traceback.format_exc())
-        try:
-            self.todo.job_done(jid, job)
         except Exception:
             log('job_done failed: ' + traceback.format_exc())
         try:

@@ -309,6 +309,30 @@ def take_lock():
     raise RuntimeError('An update is already running on this computer. If it never ends, restart the home computer.')
 
 
+def windows_reason(line):
+    # Only fixed messages reach the status file. Paths and command output stay in the log.
+    if not line.startswith('install-server: '):
+        return None
+    for marker, words in (
+        ('could not be put back', 'Restart this PC and run the installer again to restore the previous server.'),
+        ('put back, but it does not answer', 'The previous server was restored but is not answering. Check the server log.'),
+        ('ports.json', 'Check ports.json and run the installer again with the previous ports.'),
+        ('Another install is running', 'Another install is running. Try again when it finishes.'),
+        ('OpenSSH client is missing', 'Turn on OpenSSH Client in Windows Optional features and try again.'),
+        ('did not match its checksum', 'The Python download did not match its checksum. Download it again.'),
+        ('no free port', 'No free port was found. Free a port and try again.'),
+        ('-OtherPorts', 'A port is in use. Run the installer with -OtherPorts.'),
+        ('ports could not be checked', 'Check the server ports and try again.'),
+        ('logon task', 'Check the Switchboard sign-in tasks in Task Scheduler and try again.'),
+        ('server did not start', 'The server did not start. Check the server log.'),
+        ('could not get the new server ready', 'Setup could not prepare the update. Check the installer log.'),
+        ('there is no hub', 'The hub is missing. Download the complete Windows kit.'),
+    ):
+        if marker in line:
+            return words
+    return None
+
+
 def windows_install(top, no_hub, no_logon, st, log):
     exe = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
     script = top / 'scripts/install/install-server.ps1'
@@ -322,14 +346,17 @@ def windows_install(top, no_hub, no_logon, st, log):
     st.put(step='server')
     p = subprocess.Popen(argv, cwd=str(top), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, text=True, errors='replace', creationflags=0x08000000)
+    reason = None
     for line in p.stdout:
         log.write(line)
+        if line.startswith('install-server: '):
+            reason = windows_reason(line)
         if line.startswith('== Running it'):
             try:
                 st.put(step='restarting')
             except OSError:
                 pass  # keep draining and wait for the installer
-    return p.wait(), []
+    return p.wait(), [reason] if reason else []
 
 
 def installer_error(text):

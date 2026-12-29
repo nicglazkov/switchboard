@@ -129,6 +129,14 @@ class AnswerTest(AnswerBase):
             self.assertEqual(body.call_count, sb.GATE_PAST)
             self.assertEqual([r['title'] for r in rows], [str(59-i) for i in range(sb.GATE_PAST)])
 
+    def test_typed_message_cannot_grant_permission(self):
+        box, qid = self.ask()
+        self.assertFalse(self.answer(qid, 'allow', typed=True)['ok'])
+        self.assertTrue(self.answer(qid, 'answer', typed=True, answers=[])['before_send'])
+        self.assertTrue(self.answer(qid, 'deny', typed=True, message='yes')['ok'])
+        self.decision(box)
+        self.assertEqual(self.rpc('asks')['past'][0]['choice'], 'deny')
+
     def test_an_answer_goes_in_once_and_is_kept_with_who_gave_it(self):
         box, qid = self.ask()
         self.assertNotIn('already', self.answer(qid, 'allow'))

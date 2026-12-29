@@ -169,7 +169,7 @@ A chat you open yourself in a terminal doesn't get the connection.
 - `tell_chat` sends more work. A sub-chat can report back with `tell_parent`.
   Use `tasks`, `check` and `stop_task` to follow the work or stop it.
 - `run_cmd` runs [one command elsewhere](working-together.md#run-one-command-elsewhere) if the destination allows it.
-- `user_todo` puts a request on your checklist. `library` shows shared tools.
+- `user_todo` can add a private reminder to [For you](for-you.md). Codex cannot read that list. `library` shows shared tools.
   Codex can't load a Claude Code plugin through Claude's plugin loader.
 - `continue_on` moves the chat after this reply. Choose a summary or the whole chat.
   To change agents on the same computer, open Model and review the handoff first.

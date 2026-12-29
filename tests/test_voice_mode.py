@@ -300,7 +300,7 @@ class ClaudeWake(JobBase):
         inp = dict(hook_event_name=event, session_id=sid, cwd=self.folder, source='resume', prompt=prompt)
         with mock.patch.multiple(self.sb, gate_moved=mock.DEFAULT, budget_gate=lambda *a: (None, None),
                                  _handle_hook=lambda *a: None, stop_note_hook=lambda out, *a: out,
-                                 todo_tell=lambda out, *a: out, tools_catalog=lambda *a: None,
+                                 tools_catalog=lambda *a: None,
                                  session_tools=lambda *a: None, shared_context=lambda *a: None):
             return str(self.sb.handle_hook(inp, max(NOW + 6, time.time()), None))
 
@@ -363,6 +363,7 @@ class Server(unittest.TestCase):
     def test_only_spoken_jobs_check_early_then_back_off(self):
         for spoken in (False, True):
             app = server_mod.App.__new__(server_mod.App)
+            app._single_reads = {}
             app.jobs_lock, app.jobs, app._start_polls = threading.Lock(), {'job': {'kind': 'start'}}, {}
             app.poll_every, app.sleep, app._set = 5, mock.Mock(), mock.Mock()
             app.clock = mock.Mock(return_value=0)
@@ -399,17 +400,17 @@ class Server(unittest.TestCase):
         for status in ('stopped', None, 'waiting'):
             app._session.return_value = ({}, {'status': status})
             with self.assertRaises(server_mod.HttpError) as error:
-                server_mod.App.message(app, dict(text='yes', id='d' * 32, voice=True, wake=False), 'app', '')
+                server_mod.App.message(app, dict(machine='work', sid=SID, text='yes', id='d' * 32, voice=True, wake=False), 'app', '')
             self.assertEqual(error.exception.code, 409)
         app._session.return_value = ({}, {'status': 'busy', 'asks': [{'id': 'new'}]})
         with self.assertRaises(server_mod.HttpError) as error:
-            server_mod.App.message(app, dict(text='yes', id='d' * 32, voice=True, wake=True), 'app', '')
+            server_mod.App.message(app, dict(machine='work', sid=SID, text='yes', id='d' * 32, voice=True, wake=True), 'app', '')
         self.assertEqual(error.exception.code, 409)
         app._answer_waiting.assert_not_called()
         app._submit.assert_not_called()
         app.relaunch_edit.assert_not_called()
         app._sent_before.return_value = {'ok': True, 'job': 'existing'}
-        self.assertEqual(server_mod.App.message(app, dict(text='yes', id='d' * 32, voice=True, wake=False),
+        self.assertEqual(server_mod.App.message(app, dict(machine='work', sid=SID, text='yes', id='d' * 32, voice=True, wake=False),
                                                 'app', '')['job'], 'existing')
 
     def test_open_next_and_close(self):

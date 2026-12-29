@@ -1509,10 +1509,10 @@ class BusyRecordTest(ChatBase):
     def test_a_note_made_while_the_keeper_saves_is_kept(self):
         sid = self.start('')
         k, seen = self.sb.AcpKeeper(sid, None), []
-        k.note(status='busy', can={'load': True}, todo_said=True)
+        k.note(status='busy', can={'load': True}, fixture_flag=True)
 
         def other():
-            seen.append(k.noted('todo_said'))
+            seen.append(k.noted('fixture_flag'))
             k.note(status='idle', say_no=True, used=True)
         with self.slow(sid, other):
             self.assertTrue(k.save())
@@ -1520,7 +1520,7 @@ class BusyRecordTest(ChatBase):
         self.assertEqual((k.want, k.rec['status']), ({'status': 'idle', 'say_no': True, 'used': True}, 'busy'))
         self.assertTrue(k.save())
         rec = self.sb.acp_get(sid)
-        self.assertEqual([rec.get(x) for x in ('status', 'can', 'todo_said', 'say_no', 'used')], ['idle', {'load': True}, True, True, True])
+        self.assertEqual([rec.get(x) for x in ('status', 'can', 'fixture_flag', 'say_no', 'used')], ['idle', {'load': True}, True, True, True])
         self.assertEqual((k.want, k.rec['status']), ({}, 'idle'))
 
     def test_a_note_made_while_a_save_fails_wins(self):

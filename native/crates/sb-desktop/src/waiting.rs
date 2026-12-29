@@ -57,7 +57,7 @@ pub struct Waiting {
     _sub: gpui::Subscription,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 enum SchKind {
     Once,
     Daily,
@@ -85,8 +85,10 @@ struct ScheduleForm {
     sent: Option<ScheduleDraft>,
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
 struct ScheduleDraft {
+    timezone: Option<String>,
+    keep_rule: Option<(SchKind, String)>,
     fields: [String; 6],
     machine: String,
     agent: String,
@@ -99,6 +101,8 @@ struct ScheduleDraft {
 impl ScheduleForm {
     fn draft(&self, cx: &gpui::App) -> ScheduleDraft {
         ScheduleDraft {
+            timezone: self.timezone.clone(),
+            keep_rule: self.keep_rule.clone(),
             fields: [
                 self.prompt.read(cx).value().to_string(),
                 self.folder.read(cx).value().to_string(),
@@ -287,7 +291,55 @@ impl Waiting {
         self.sent_notice = None;
         self.read_sent(cx);
         self.focus.focus(window, cx);
+        self.restore_schedule(window, cx);
         cx.notify();
+    }
+
+    fn restore_schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.creating.is_some() {
+            return;
+        }
+        let Some(row) = self
+            .app
+            .read(cx)
+            .settings
+            .schedule_receipts
+            .get(&self.home)
+            .and_then(|rows| rows.values().max_by(|a, b| a.at.total_cmp(&b.at)))
+            .cloned()
+        else {
+            return;
+        };
+        let expired = !row.current(AppState::now());
+        let Ok(d) = serde_json::from_value::<ScheduleDraft>(row.draft) else { return };
+        let [prompt, folder, time, date, custom, model] = d.fields;
+        self.open_schedule_form(
+            row.body["id"].as_str().map(str::to_owned),
+            d.machine,
+            folder,
+            prompt,
+            d.agent,
+            d.account,
+            Some(model),
+            d.kind,
+            time,
+            date,
+            d.days,
+            custom,
+            d.missed_run,
+            window,
+            cx,
+        );
+        if let Some(f) = &mut self.creating {
+            f.timezone = d.timezone;
+            f.keep_rule = d.keep_rule;
+        }
+        let note = if expired {
+            "The schedule may have been saved. Check the list before saving a new copy."
+        } else {
+            "Schedule unconfirmed. Save the same details to check the original request."
+        };
+        self.app.update(cx, |a, cx| a.toast(note, None, true, cx));
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -634,7 +686,9 @@ impl Waiting {
             return;
         }
         f.sent = Some(f.draft(cx));
-        self.sch_act(body, cx);
+        let draft = serde_json::to_value(f.sent.as_ref().unwrap()).expect("schedule form contains only plain fields");
+        self.app.update(cx, |app, cx| app.submit_schedule(body, Some(draft), cx));
+        cx.notify();
     }
 
     fn available_agents(&self, app: &AppState, machine: &str, current: &str) -> Vec<&'static str> {
@@ -2715,6 +2769,65 @@ mod tests {
             let pending = w.schedule_epoch;
             w.close(window, cx);
             assert_ne!(w.schedule_epoch, pending);
+        });
+    }
+
+    #[gpui::test]
+    fn expired_create_keeps_its_draft_until_a_second_save(cx: &mut TestAppContext) {
+        let (w, cx) = list(serde_json::json!([]), cx);
+        w.update_in(cx, |w, window, cx| {
+            w.open_create(window, cx);
+            let input = w.creating.as_ref().unwrap().prompt.clone();
+            input.update(cx, |i, cx| i.set_value("Check builds", window, cx));
+            w.save_schedule(cx);
+            let home = w.home.clone();
+            let first = w.app.update(cx, |a, _| {
+                a.busy.remove("schedule:new");
+                let row = a.settings.schedule_receipts.get_mut(&home).unwrap().get_mut("new").unwrap();
+                row.at -= 900.;
+                row.id.clone()
+            });
+            w.creating = None;
+            w.restore_schedule(window, cx);
+            w.save_schedule(cx);
+            assert_eq!(w.app.read(cx).later_sent.len(), 1);
+            assert_eq!(w.app.read(cx).settings.schedule_receipts[&home]["new"].id, first);
+            w.saved(cx);
+            w.save_schedule(cx);
+            assert_eq!(w.app.read(cx).later_sent.len(), 2);
+            assert_ne!(w.app.read(cx).settings.schedule_receipts[&home]["new"].id, first);
+        });
+    }
+
+    #[gpui::test]
+    fn unconfirmed_schedule_restores_the_same_request(cx: &mut TestAppContext) {
+        let (w, cx) = list(serde_json::json!([]), cx);
+        w.update_in(cx, |w, window, cx| {
+            let sc = Schedule {
+                id: "sch-1".into(),
+                prompt: "Check builds".into(),
+                machine: "studio".into(),
+                ..Default::default()
+            };
+            w.open_edit_schedule_loaded(sc, window, cx);
+            w.save_schedule(cx);
+            let home = w.app.read(cx).chat_home();
+            let row = w.app.read(cx).settings.schedule_receipts[&home]["sch-1"].clone();
+            assert!(!row.current(row.at + 841.));
+            w.app.update(cx, |a, _| {
+                let saved = serde_json::to_vec(&a.settings.schedule_receipts).unwrap();
+                a.settings.schedule_receipts = serde_json::from_slice(&saved).unwrap();
+                a.busy.remove("schedule:sch-1");
+            });
+            w.creating = None;
+            w.home = "another home".into();
+            w.restore_schedule(window, cx);
+            assert!(w.creating.is_none());
+            w.home = home.clone();
+            w.restore_schedule(window, cx);
+            assert_eq!(w.creating.as_ref().unwrap().draft(cx).fields[0], "Check builds");
+            w.save_schedule(cx);
+            assert_eq!(w.app.read(cx).settings.schedule_receipts[&home]["sch-1"].id, row.id);
         });
     }
 

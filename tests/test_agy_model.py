@@ -167,6 +167,14 @@ class WindowsListTest(ChatBase):
             self.assertNotIn('models', self.sb.agy_wire(time.time()))
             self.assertTrue(self.sb.agy_models_due(time.time(), '2.0.0'))
             self.assertEqual(self.sb.agy_pick(None), {})
+            self.assertTrue(self.sb.agy_pick('gemini-4-neon'), 'a start never waits for the new list')
+
+    def test_late_background_probe_cannot_replace_refresh(self):
+        self.sb.agy_models_look(self.exe, self.ver)
+        before = self.sb._agy_models_cached()
+        self.sb.agy_models_look(self.exe, self.ver, probe=123,
+                                run=lambda *a, **kw: mock.Mock(returncode=0, stdout='old-model\tOld'))
+        self.assertEqual(self.sb._agy_models_cached(), before)
 
     def test_login_change_retires_the_list_and_a_late_result(self):
         self.sb.agy_models_look(self.exe, self.ver)

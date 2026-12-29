@@ -164,6 +164,14 @@ def model_list(params):
 
 
 class CodexAgentTest(CodexBase):
+    def test_short_model_pages_and_repeated_cursor(self):
+        from unittest.mock import Mock
+        server = Mock()
+        server.call.side_effect = [{'data': [{'id': f'model-{i}'}], 'nextCursor': str(min(i, 4))} for i in range(6)]
+        rows = self.sb.codex_model_list(server)
+        self.assertEqual([r['id'] for r in rows], [f'model-{i}' for i in range(6)])
+        self.assertEqual([call.args[1]['cursor'] for call in server.call.call_args_list], [None, '0', '1', '2', '3', '4'])
+
     def test_model_list_is_kept_reported_and_taken(self):
         self.add()
         FakeServer.answers.update({'account/read': {'account': {'type': 'chatgpt', 'planType': 'plus'}, 'requiresOpenaiAuth': True},

@@ -855,14 +855,9 @@ impl BoardView {
                     }
                     window.activate_window();
                 }
-                AppEvent::SendAsleep(key) if this.solo.is_none() => {
-                    this.send_asleep(key.clone(), cx);
-                    window.activate_window();
-                }
                 AppEvent::OpenTerm { .. }
                 | AppEvent::OpenLimitSwitch { .. }
                 | AppEvent::OpenAsleep(_)
-                | AppEvent::SendAsleep(_)
                 | AppEvent::OpenTalk { .. }
                 | AppEvent::OpenJobTerm { .. }
                 | AppEvent::NewIn { .. }
@@ -1083,9 +1078,6 @@ impl BoardView {
         subs.push(cx.observe(&waiting, |_, _, cx| cx.notify()));
         let limit_switch = cx.new(|cx| crate::limit_switch::LimitSwitch::new(app.clone(), cx));
         subs.push(cx.observe(&limit_switch, |_, _, cx| cx.notify()));
-        subs.push(cx.subscribe(&foryou, |v: &mut BoardView, _, ev: &crate::foryou::SendAsleep, cx| {
-            v.send_asleep(ev.0.clone(), cx)
-        }));
         let kept_harbor = app.read(cx).settings.harbor;
         let mut v = BoardView {
             expanded_cold: Default::default(),
@@ -1895,18 +1887,6 @@ impl BoardView {
         self.open_terminal(key, false, cx);
         if let Some(tb) = self.tab.checked_sub(1).and_then(|i| self.tabs.get(i)) {
             tb.read(cx).for_you(cx).update(cx, |l, cx| l.open_soon(cx));
-        }
-    }
-
-    /// What was ticked and answered for a sleeping chat is to go to it: it opens, and asks whether to start it.
-    fn send_asleep(&mut self, key: String, cx: &mut Context<Self>) {
-        // (a floating sheet would lie over the question, which has the keyboard)
-        self.float_to_tab(cx);
-        self.open_terminal(key.clone(), true, cx);
-        if let Some(tb) = self.tab.checked_sub(1).and_then(|i| self.tabs.get(i))
-            && tb.read(cx).key.as_deref() == Some(key.as_str())
-        {
-            tb.clone().update(cx, |t, cx| t.send_answers(cx));
         }
     }
 

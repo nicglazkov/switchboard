@@ -14,6 +14,22 @@ use super::*;
 use crate::settings::Section;
 use crate::state::{AppState, SignInState, Told, UNFINISHED};
 
+pub(super) fn device_notice(read: Option<bool>, had_list: bool) -> Option<&'static str> {
+    match read {
+        None => Some("Checking devices…"),
+        Some(false) if had_list => Some("Couldn’t refresh devices. Showing the last list."),
+        Some(false) => Some("Couldn’t load devices. Switchboard will try again."),
+        Some(true) => None,
+    }
+}
+
+#[test]
+fn device_errors_distinguish_first_read_from_old_list() {
+    assert_ne!(device_notice(Some(false), false), device_notice(Some(false), true));
+    assert!(device_notice(Some(false), false).is_some());
+    assert_eq!(device_notice(Some(true), true), None);
+}
+
 /// How to update the helper on a computer.
 const HOW_TO_UPDATE: &str = "https://nicglazkov.github.io/switchboard/updates/#update-the-helper-on-a-computer";
 
@@ -1090,6 +1106,7 @@ impl BoardView {
             0 => "Open Switchboard on your phone or tablet to read chats and answer questions.",
             _ => "Remove a device here or in Settings > Devices to block its access to your chats.",
         };
+        let sub = if s.shot { sub } else { device_notice(s.device_read, s.devices_loaded).unwrap_or(sub) };
         let body = if n == 0 {
             let tip = ui::wrap(hostsetup::find_tip(s.os)).text_size(crate::ui::font(13.)).line_height(relative(1.5));
             tip.text_color(t.ink2).into_any_element()

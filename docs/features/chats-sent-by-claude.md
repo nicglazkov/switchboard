@@ -75,9 +75,9 @@ under **Settings > Chats > Sub-chats**. Until you do, they are:
 
 | Where | At a time |
 |---|---|
-| Started by one chat | 5 |
-| On one computer | 5 |
-| On all your computers | 12 |
+| Started by one chat and its descendants | 100 |
+| On one computer | 100 |
+| On all your computers | 100 |
 
 A number can be 1 to 1000, or **No limit**. All these chats use your plan, so many at once use it up faster and can make a
 computer slow. Your budget still counts. A computer can have its own number, on its page under **Settings > Computers**. A
@@ -198,7 +198,7 @@ It isn't hidden like a sent task, and the apps can show it under its parent. Old
   mode, OpenCode allow-all policy, GitHub Copilot `allow_all`), without changing your own settings files. Deny rules you
   wrote yourself in an agent's own settings still count.
 - **Sub-chats of sub-chats**: a sub-chat can start sub-chats of its own and send tasks with `run_on`. Each shows under
-  its own parent. The number limits in Settings count the whole tree so it can't grow without end.
+  its own parent. Settings count active work across the whole tree. You can choose **No limit**.
 - **Folder**: it works in its parent's folder unless asked for another shared folder. In the same folder both chats can
   change the same files, so the parent is told about it.
 - **Limits**: 100 chats in a tree can work at a time unless you [set another number](#how-many-work-at-a-time), with tasks
@@ -242,7 +242,8 @@ a yes). Passing a question on to you with `pass_on` is the last resort.
 If macOS may ask before it opens the program on that Mac, nothing starts. The chat is told what to do there: run the program
 once in Terminal and choose Open.
 
-Ask the same chat for the same thing twice within an hour and it finds the chat that's already there. Antigravity has to be
+Ask the same chat for the same thing twice within an hour and it finds the chat that's already there.
+If a repeat request loses its reply, call `check` with the ID you received. Use the original ID it returns for follow-up messages. Antigravity has to be
 turned on in the settings, and on Windows it needs the Switchboard node. OpenCode and GitHub Copilot have to be turned on too, and
 don't run on Windows yet.
 

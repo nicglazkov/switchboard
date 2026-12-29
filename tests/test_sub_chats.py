@@ -423,6 +423,11 @@ class BurstTest(Base):
             # An older helper ignores the extra tickets. Never use the leader's answer for them.
             self.assertEqual([app._read_start('desk', t)[0]['sid'] for t in tickets[:2]], tickets[:2])
 
+        with mock.patch.object(app, '_call', side_effect=read) as call:
+            app._read_start('desk', tickets[0])
+            self.assertNotIn('also', call.call_args.args[1])
+            self.assertIsNone(app._start_polls['desk', tickets[1]])
+
     def test_overlapping_read_does_not_charge_the_same_wait_twice(self):
         app = self.make()
         app.poll_every = 3
@@ -479,10 +484,15 @@ class OnceTest(Base):
             return hashlib.sha256(json.dumps(['Review the diff.'] + [None] * n).encode()).hexdigest()[:24]
         self.assertEqual(rec['key'], old_key(6))
         rec['key'] = old_key(7)
+        alias = 'd-abcdef012345'
+        self.start(id=alias)  # discard the answer
+        self.assertEqual(self.check(alias)['id'], r['id'])
+        self.no(404, self.check, alias, sid=OTHER)
         again = self.start()  # a restarted helper has no id to repeat
         self.assertEqual((again['id'], again['again']), (r['id'], True))
         self.until(r['id'], 'working')
         self.make(self.f, self.state)  # nor does a restarted server forget
+        self.assertEqual(self.check(alias)['id'], r['id'])
         self.assertEqual(self.start()['id'], r['id'])
         self.assertEqual(len(self.starts()), 1)
         self.assertNotEqual(self.start(name='Another')['id'], r['id'])
@@ -557,7 +567,11 @@ class RightsTest(Base):
             self.assertEqual(self.rights(codex(**now), ask=True), [['--permission-mode', claude]], now)
             self.assertEqual(self.rights(codex(**now), 'codex', ask=True), other or now, now)
 
-    def test_no_sub_chats_of_sub_chats_and_no_tasks_from_them(self):
+    def test_documented_work_defaults_and_unlimited_override(self):
+        self.assertEqual(subchats.limits({}), dict(chat=100, computer=100, all=100, line=100, lines=300))
+        self.assertEqual(subchats.limits({'chat': 0})['chat'], 0)
+
+    def test_sub_chats_can_start_chats_and_tasks_in_the_same_tree(self):
         """Sub-chats and sent tasks may start sub-chats and send tasks too; they show under their own parent and count in the whole tree."""
         app = self.make()
         app.post('/api/prefs', {'sub_limits': {'chat': 3}}, APP)
@@ -2586,6 +2600,11 @@ class HelperTest(unittest.TestCase):
         out, bad = self.tool('start_chat', {'task': 'x'}, error=self.error('not found', code=404))
         self.assertIn('needs an update', out['error'])
         self.assertTrue(self.tool('start_chat', {'task': ' '})[1])
+
+    def test_check_recovers_the_id_for_follow_up(self):
+        out, bad = self.tool('check', {'id': 'd-0123456789ab'}, {'ok': True, 'state': 'done', 'id': 'd-abcdef012345'})
+        self.assertFalse(bad)
+        self.assertEqual(out['id'], 'd-abcdef012345')
 
     def test_tell_chat_and_check(self):
         out, bad = self.tool('tell_chat', {'id': 'd-0123456789ab', 'text': 'Go on.'}, {'ok': True, 'id': 'd-0123456789ab', 'state': 'working'})

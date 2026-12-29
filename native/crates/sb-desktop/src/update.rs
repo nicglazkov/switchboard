@@ -24,6 +24,47 @@ const HEALTHY_AFTER: Duration = Duration::from_secs(20);
 /// Cancelled or abandoned update downloads older than this are swept at launch (#268).
 const STALE_DOWNLOAD_AGE: Duration = Duration::from_secs(7 * 86400);
 
+// Fixed notices only. Installer diagnostics can contain private paths.
+fn mark_failure(path: &Path) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, b"1");
+}
+
+fn finish_saves() {
+    if !crate::save::finish()
+        && let Some(state) = up::state_path()
+    {
+        mark_failure(&state.with_extension("save-incomplete"));
+    }
+}
+
+fn quit_notice(state: &Path) -> Option<String> {
+    let mut notes = Vec::new();
+    for (ext, words) in [
+        ("save-incomplete", "Your last edit may be missing. Check your drafts."),
+        ("install-failed", "The update didn’t install on quit. Try again in Settings > Updates."),
+    ] {
+        if std::fs::remove_file(state.with_extension(ext)).is_ok() {
+            notes.push(words);
+        }
+    }
+    (!notes.is_empty()).then(|| notes.join(" "))
+}
+
+#[test]
+fn quit_notices_are_independent_and_shown_once() {
+    let dir = std::env::temp_dir().join(sb_core::talk::new_id());
+    let state = dir.join("update.json");
+    mark_failure(&state.with_extension("save-incomplete"));
+    mark_failure(&state.with_extension("install-failed"));
+    let text = quit_notice(&state).unwrap();
+    assert!(text.contains("edit") && text.contains("update"));
+    assert!(quit_notice(&state).is_none());
+    std::fs::remove_dir(dir).unwrap();
+}
+
 /// When the download is done: install now and reopen, or wait for quit.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Then {
@@ -98,6 +139,13 @@ impl AppState {
         .detach();
         // A new version that didn't start was put back: said once, and kept for Settings > Updates.
         if let Some(state) = up::state_path() {
+            if let Some(note) = quit_notice(&state) {
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    let _ = this.update(cx, |s, cx| s.toast(note, None, true, cx));
+                })
+                .detach();
+            }
             let st = up::load_state(&state);
             self.rolled_back = st.bad_build.is_some().then(|| st.bad_version.unwrap_or_default());
             if let Some(v) = up::take_rollback_news(&state) {
@@ -118,13 +166,18 @@ impl AppState {
         }
         cx.on_app_quit(|s, _| {
             s.typed_flush();
-            crate::save::finish();
+            finish_saves();
             // A clean quit counts as a healthy run too.
             healthy();
             if let Upd::OnQuit(st) = &s.upd {
                 match swap(st) {
                     Ok(_) => log::info!("update: {} installed on quit", st.offer.version),
-                    Err(e) => log::error!("update on quit: {e}"),
+                    Err(e) => {
+                        if let Some(state) = up::state_path() {
+                            mark_failure(&state.with_extension("install-failed"));
+                        }
+                        log::error!("update on quit: {e}");
+                    }
                 }
             }
             async {}
@@ -166,10 +219,12 @@ impl AppState {
                     return;
                 }
                 let Ok(list) = pending else {
-                    if !app.pending_updates.is_empty() {
-                        app.pending_warning = Some("Couldn’t check updates. Showing the last list.".into());
-                        cx.notify();
-                    }
+                    app.pending_warning = Some(if app.pending_updates.is_empty() {
+                        "Couldn’t check for computer updates.".into()
+                    } else {
+                        "Couldn’t check updates. Showing the last list.".into()
+                    });
+                    cx.notify();
                     return;
                 };
                 app.pending_warning = list
@@ -308,7 +363,7 @@ impl AppState {
         };
         // The new version reads the settings as it opens, before this one has quit.
         self.typed_flush();
-        crate::save::finish();
+        finish_saves();
         self.upd = match swap(&st) {
             Ok(app) => match open_app(&app) {
                 Ok(()) => {
@@ -710,13 +765,15 @@ pub fn offer_title(o: &Offer) -> String {
 impl BoardView {
     /// The header's "Update ready" pill, when there is a newer build.
     pub fn update_chip(&self, c: &Ctx) -> Option<AnyElement> {
-        if c.app.pending_updates.is_empty() && !show_offer(c.app) {
+        if c.app.pending_updates.is_empty() && !show_offer(c.app) && c.app.pending_warning.is_none() {
             return None;
         }
         let t = c.t;
         let failed = matches!(c.app.upd, Upd::Failed(_)) || c.app.pending_updates.iter().any(|i| i.state == "failed");
         let label = if failed {
             "Update failed".into()
+        } else if c.app.pending_warning.is_some() {
+            "Check updates".into()
         } else if !show_offer(c.app) {
             "Computer updates".into()
         } else {
@@ -759,7 +816,7 @@ impl BoardView {
         if !self.update_open {
             return None;
         }
-        if !show_offer(c.app) && c.app.pending_updates.is_empty() {
+        if !show_offer(c.app) && c.app.pending_updates.is_empty() && c.app.pending_warning.is_none() {
             return None;
         }
         let t = c.t;

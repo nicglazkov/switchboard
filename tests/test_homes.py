@@ -189,5 +189,11 @@ class Homes(unittest.TestCase):
             self.assertNotIn('-NoTasks', argv)
             self.assertEqual(selfupdate.windows_install(Path(tmp), True, False, state, Mock())[0], 0)
             argv_on = launch.call_args.args[0]
+            launch.return_value.wait.return_value = 9
+            for line, known in [('the new server did not start', True), ('unknown', False)]:
+                launch.return_value.stdout = ['install-server: ' + line + ' private-detail']
+                code, tail = selfupdate.windows_install(Path(tmp), True, False, state, Mock())
+                self.assertEqual((code, bool(tail)), (9, known))
+                self.assertNotIn('private-detail', str(tail))
             self.assertIn('-Logon', argv_on)
             self.assertNotIn('-NoLogon', argv_on)

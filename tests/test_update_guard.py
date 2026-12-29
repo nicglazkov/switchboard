@@ -14,6 +14,15 @@ SHA = 'a' * 64
 
 
 class UpdateGuardTest(unittest.TestCase):
+    def test_ninety_interrupted_windows_downloads_leave_one_stage(self):
+        recovery = self.d / 'work-recovery'
+        recovery.mkdir()
+        with mock.patch.object(selfupdate.sys, 'platform', 'win32'):
+            for day in range(90):
+                stage = selfupdate.own_folder(self.d)
+                (stage / 'partial').write_bytes(bytes(256 + day))
+                self.assertEqual(set(self.d.glob('work-*')), {stage, recovery})
+
     def test_only_abandoned_staging_is_collected(self):
         personal = self.d / 'work-personal'
         personal.mkdir()

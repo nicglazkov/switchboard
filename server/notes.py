@@ -40,7 +40,7 @@ def _title(s):
 def _waiting(s):
     """Claude waits on the person in this chat. It does until they answer or dismiss it, or until it has waited a day
     (derive() calls it parked then). A cache gone cold changes what an answer costs, not whether one is wanted."""
-    if s.get('sent') and s.get('status') != 'waiting':
+    if s.get('sent') and s.get('status') != 'waiting' and not s.get('at_prompt'):
         # A task a chat sent (run_on) reports to that chat. A question in its last message is the chat's to read;
         # only a prompt it is stopped at (a permission, a question mid-turn) waits for the person.
         return False

@@ -286,6 +286,13 @@ class GuardEventTest(unittest.TestCase):
         self.assertIsNone(self.run_hook(self.ups('fix the lights')))   # cold + big: pass used here
         self.assertFalse((self.sb.paths()['state'] / 'S1.pass').exists())
 
+    def test_an_app_message_is_not_a_command_on_the_held_prompt(self):
+        for text in ('fresh', 'go'):
+            self.assertIsNotNone(self.run_hook(self.ups('an earlier prompt before ' + text)))
+            self.sb.agreed_put(text, 'j1', self.now)
+            self.assertIsNone(self.run_hook(self.ups(text)))
+            self.assertFalse(self.sb.agreed_take(text, self.now))
+
     def test_a_message_someone_agreed_to_passes_once(self):
         self.sb.agreed_put(' carry on ', 'j1', self.now)
         self.assertIsNotNone(self.run_hook(self.ups('something else')))

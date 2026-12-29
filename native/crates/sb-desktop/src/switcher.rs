@@ -685,16 +685,11 @@ impl NewSheet {
                 model_idx += 1;
             }
         }
-        if self.scroll_acct.replace(false)
-            && let Some(i) = picked_acct
-        {
-            self.acct_scroll.scroll_to_item(i);
-        }
-        if self.scroll_model.replace(false)
-            && let Some(i) = picked_model
-        {
-            self.model_scroll.scroll_to_item(i);
-        }
+        // Scroll only after both lists have laid out their children, even on the first opening.
+        let account = picked_acct.filter(|_| self.scroll_acct.replace(false));
+        let model = picked_model.filter(|_| self.scroll_model.replace(false));
+        let acct_scroll = self.acct_scroll.clone();
+        let model_scroll = self.model_scroll.clone();
         let right = div()
             .flex_none()
             .w(px(276.))
@@ -777,7 +772,25 @@ impl NewSheet {
                     .items_start()
                     .when(self.offers("account", cx), |d| d.child(left))
                     .when(self.offers("model", cx), |d| d.child(right)),
-            );
+            )
+            .when(account.is_some() || model.is_some(), |d| {
+                d.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |_, _, window, cx| {
+                            if let Some(i) = account {
+                                acct_scroll.scroll_to_item(i);
+                            }
+                            if let Some(i) = model {
+                                model_scroll.scroll_to_item(i);
+                            }
+                            window.defer(cx, |window, _| window.refresh());
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            });
         let panel = if au::reduce_motion() {
             panel.into_any_element()
         } else {
@@ -970,12 +983,9 @@ mod tests {
                 group.len() // one heading before the first account
             });
             v.run_until_parked();
-            // The first opening only measures the lists, so look at the second one.
-            for _ in 0..3 {
-                let trigger = v.debug_bounds("start-switcher").unwrap();
-                v.simulate_click(trigger.center(), Default::default());
-                v.run_until_parked();
-            }
+            let trigger = v.debug_bounds("start-switcher").unwrap();
+            v.simulate_click(trigger.center(), Default::default());
+            v.run_until_parked();
             let panel = v.debug_bounds("start-switcher-menu").unwrap();
             assert!(panel.top() >= v.debug_bounds("start-switcher").unwrap().bottom() - px(1.));
             assert!(panel.bottom() <= px(640. - MENU_MARGIN + 1.));

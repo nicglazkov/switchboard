@@ -11,6 +11,19 @@ use std::time::{Duration, Instant};
 const OUTPUT_CHANGED: &str = "The audio output changed. Check your headphones and press Resume.";
 type Speaker = Arc<Mutex<Option<OwnedChild>>>;
 
+#[cfg(any(windows, test))]
+fn ready_in(rx: &Receiver<bool>, limit: Duration) -> bool {
+    rx.recv_timeout(limit) == Ok(true)
+}
+
+#[test]
+fn stalled_synthesis_has_a_separate_start_deadline() {
+    let (tx, rx) = mpsc::channel();
+    assert!(!ready_in(&rx, Duration::ZERO));
+    tx.send(true).unwrap();
+    assert!(ready_in(&rx, Duration::ZERO));
+}
+
 struct Playback {
     speaker: Speaker,
     expected: Option<String>,
@@ -71,9 +84,18 @@ impl Monitor {
                 } = next;
                 // Wait for synthesis setup before checking the route and releasing text.
                 #[cfg(windows)]
-                if !matches!(BufReader::new(ready).lines().next(), Some(Ok(line)) if line == "ready") {
-                    let _ = result.send("EI couldn’t speak. You can still type.".into());
-                    continue;
+                {
+                    let (tx, rx) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _ =
+                            tx.send(matches!(BufReader::new(ready).lines().next(), Some(Ok(line)) if line == "ready"));
+                    });
+                    if !ready_in(&rx, Duration::from_secs(5)) {
+                        let child = speaker.lock().unwrap().take();
+                        drop(child); // closes stdout and releases the reader
+                        let _ = result.send("EI couldn’t speak. You can still type.".into());
+                        continue;
+                    }
                 }
                 if speaker.lock().unwrap().is_none() {
                     continue;

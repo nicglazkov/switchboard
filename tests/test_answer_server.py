@@ -141,6 +141,81 @@ class AnswerServerTest(unittest.TestCase):
                       {'machine': 'desk', 'sid': SID, 'text': 'yes', 'id': 'message-2'}, APP))
         self.assertFalse(self.m.got('resume'))
 
+    def test_personal_send_wakes_with_whole_chat_and_passes_cold_guard(self):
+        for ua in (APP, 'SwitchboardDesktop/1'):
+            app = self.chat(status='stopped')
+            body = dict(machine='desk', sid=SID, text='Keep going', id='message-1', wake=True)
+            receipt = app.post('/api/message', body, ua)
+            self.assertEqual(self.wait(app, receipt['job'])['state'], 'done')
+            req, = self.m.got('resume')
+            self.assertEqual((req['sid'], req['prompt'], req['agreed'], req['cut']), (SID, 'Keep going', True, False))
+            app.fleet.state['desk']['online'] = False
+            self.assertEqual(app.post('/api/message', body, ua)['job'], receipt['job'])
+            self.fails(503, app, '/api/message', dict(body, id='message-2'), ua)
+
+    def test_personal_receipt_survives_normal_job_cleanup(self):
+        app = self.chat()
+        body = dict(machine='desk', sid=SID, text='One', id='message-1', wake=True)
+        job = app.post('/api/message', body, APP)['job']
+        self.wait(app, job)
+        now = app.clock() + 22 * 3600
+        app.clock = lambda: now
+        app.feat.told_since = lambda: 0
+        with app.jobs_lock:
+            self.assertTrue(app._jobs_save())
+        self.assertEqual(app.post('/api/message', body, APP)['job'], job)
+        self.assertEqual(len(self.m.got('resume')), 1)
+
+    def test_phone_posts_again_while_first_job_is_launching(self):
+        app = self.chat(status='busy')
+        app._drive = lambda jid: None
+        body = dict(machine='desk', sid=SID, text='One', id='message-1', wake=True)
+        first = app.post('/api/message', body, APP)['job']
+        app.jobs[first]['started'] = True
+        second = app.post('/api/message', dict(body, text='Two', id='message-2'), APP)['job']
+        self.assertNotEqual(first, second)
+        self.assertEqual(app.jobs[second]['plan']['after_messages'], [first])
+        self.assertTrue(app.jobs[second]['plan']['wait_idle'])
+        self.assertFalse(self.m.got('resume'))
+
+    def test_phone_answer_receipt_even_when_the_question_has_gone(self):
+        for kind in ('permission', 'question'):
+            app = self.chat(status='waiting', asks=[dict(id=QID)])
+            self.m.said['asks'] = dict(asks=[dict(id=QID, kind=kind, questions=[{}])])
+            body = dict(machine='desk', sid=SID, id='message-1', text='yes', wake=True, when='idle')
+            first = app.post('/api/message', body, APP)
+            self.assertEqual(self.wait(app, first['job'])['state'], 'done')
+            self.m.said['asks'] = dict(asks=[])
+            self.assertEqual(app.post('/api/message', body, APP)['job'], first['job'])
+            answer, = self.m.got('answer')
+            if kind == 'permission':
+                self.assertEqual((answer['choice'], answer['message']), ('deny', 'yes'))
+            else:
+                self.assertEqual(answer['answers'], [dict(pick=[], text='yes')])
+            self.assertFalse(self.m.got('resume'))
+
+    def test_declined_typed_answer_falls_through_once_only_when_definitely_unsent(self):
+        for before in (True, False):
+            app = self.chat(status='idle', asks=[dict(id=QID)])
+            self.m.said['asks'] = dict(asks=[dict(id=QID, kind='permission', choices=['allow', 'deny'])])
+            self.m.said['answer'] = dict(ok=False, error='Question closed', before_send=before)
+            body = dict(machine='desk', sid=SID, id='message-1', text='Use a copy', wake=True, when='idle')
+            first = app.post('/api/message', body, APP)['job']
+            job = self.wait(app, first)
+            self.assertEqual(job['state'], 'done' if before else 'error')
+            self.assertEqual(app.post('/api/message', body, APP)['job'], first)
+            self.assertEqual(len(self.m.got('answer')), 1)
+            self.assertEqual(len(self.m.got('resume')), int(before))
+
+    def test_phone_queues_at_a_native_question_without_pressing_a_key(self):
+        app = self.chat(status='waiting', agent='codex')
+        app._drive = lambda jid: None
+        body = dict(machine='desk', sid=SID, id='message-1', text='yes', wake=True, when='idle')
+        plan = app.jobs[app.post('/api/message', body, APP)['job']]['plan']
+        self.assertTrue(plan['wait_idle'])
+        self.assertNotIn('answer_first', plan['said'][0])
+        self.assertFalse(self.m.got('answer'))
+
     def test_a_message_resumes_the_chat_once(self):
         app = self.chat(launch={'flags': [['--permission-mode', 'plan']]})
         body = {'machine': 'desk', 'sid': SID, 'text': 'One\nTwo', 'id': 'message-1'}

@@ -327,13 +327,13 @@ usage that will expire unused protects nothing.
   can't extend full access, and look patterns up once at the start on Linux and Windows. They don't say if an approved command can still
   read a denied path. So nothing we could write is certain to mean the same. `agy acp` takes no settings file, and its deny
   rules live in the person's own one, which we don't change. Look again when Codex calls profiles stable.
-- 2026-12-25: What a chat needs from its user is a list on the server, under the chat that made it (#652). A chat that carries
-  on another one shows that one's items, so nothing is moved when an id changes. The agent has one tool, `user_todo`, and its
-  own route that can't tick. One tool with four actions costs about 250 tokens in each chat, and four tools would cost more.
+- 2026-12-29: For you is a private reminder list (#652). A chat can use `user_todo` to add a reminder.
+  It cannot read the list or learn what the person did. Apps save changes through a separate route so an older server
+  cannot add them to a message. Reminders stay with their source chat when a new chat carries it on.
 - 2026-12-25: A finished reply is searched for requests with fixed words only, no model (#652). It takes a list under a heading
   like "What I need from you" and sentences that start with "Please run" and the like. It skips anything with an "if", quotes,
-  code, tables, how-tos and questions. A message of just "done" ticks the only open item. A "yes" ticks nothing, because it may
-  answer something else. It stops at a letter ("Hi Sam,"), skips a sub-chat's reply, and adds nothing to a list of five or more,
+  code, tables, how-tos and questions. Chat messages never tick an item.
+  It stops at a letter ("Hi Sam,"), skips a sub-chat's reply, and adds nothing to a list of five or more,
   so the agent has room for its own items.
 - 2026-12-25: A chat Switchboard starts may use `user_todo` without a question first (#652). It only changes Switchboard's own
   list, and nothing that starts or writes to a chat is allowed this way. Claude Code gets the one tool as an allow rule in

@@ -49,6 +49,12 @@ class Chats(CodexBase):
         os.utime(p, (at, at))
         return p
 
+    def test_completed_messages_clear_failure_but_tools_do_not(self):
+        rows = [ev('turn_failed', codex_error_info='unauthorized')]
+        for kind in ('CommandExecution', 'UserMessage', 'AgentMessage'):
+            path = self.write(rows + [ev('item_completed', 1, item={'type': kind})])
+            self.assertEqual('turn_error' in self.sb.codex_tail_info(path), kind == 'CommandExecution')
+
     def test_retry_is_still_working_and_only_the_final_failure_is_shown(self):
         lines = [ev('task_started'), ev('error', 1, message='Reconnecting', will_retry=True),
                  ev('turn_failed', 2, codex_error_info='unauthorized')]

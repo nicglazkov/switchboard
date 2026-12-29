@@ -107,8 +107,6 @@ pub struct Asleep {
     main: Option<FocusHandle>,
     /// The person asked for the question themselves: it gets the keyboard from any button of the tab.
     asked: bool,
-    /// What was ticked and answered on this chat's list waits for the answer, and for the chat to be up.
-    answers: bool,
     /// The keyboard was in that list, or in its line, on the last frame.
     listed: bool,
     /// A key pressed at the card right after the keyboard came to it was meant for what had it before.
@@ -190,7 +188,6 @@ impl TermTab {
         self.ended_at = None;
         self.asleep.tried = None;
         self.asleep.put_away = false;
-        self.asleep.answers = false;
         self.rest(true, cx);
         self.changed(cx);
     }
@@ -334,7 +331,7 @@ impl TermTab {
                 let retry = c.offers.is_empty() && !c.message_starts(self.is_acp(cx));
                 // written to while the server was thinking: the question waits until the message is sent
                 let writing = self.asleep.page.as_ref().is_some_and(|(p, _)| p.read(cx).writing());
-                if writing && !self.asleep.send && !self.asleep.answers {
+                if writing && !self.asleep.send {
                     self.asleep.open = false;
                 }
                 self.asleep.grab = self.asleep.open;
@@ -400,9 +397,7 @@ impl TermTab {
     /// The terminal is there: what is left in the box goes into it, not sent.
     pub(super) fn asleep_opened(&mut self, cx: &mut Context<Self>) {
         let (focused, job) = (self.asleep.focused, self.asleep.job.take());
-        let answers = self.asleep.answers;
-        let was = std::mem::replace(&mut self.asleep, Asleep { focused, job, answers, ..Default::default() });
-        self.answers_in(cx);
+        let was = std::mem::replace(&mut self.asleep, Asleep { focused, job, ..Default::default() });
         self.tell_unsettled(cx);
         let Some(chat) = self.key.clone() else { return };
         if let Some((p, _)) = was.page {
@@ -656,7 +651,6 @@ impl TermTab {
 
     /// The list changed: the chat may be up, by a message or from another device.
     pub(super) fn asleep_list(&mut self, cx: &mut Context<Self>) {
-        self.answers_in(cx);
         self.asleep.no_answer = false;
         if !self.can_start() {
             return;
@@ -709,32 +703,6 @@ impl TermTab {
         }
     }
 
-    /// "Send now" on this chat's list. The agent only hears it when it runs, so a sleeping chat asks first.
-    pub(crate) fn send_answers(&mut self, cx: &mut Context<Self>) {
-        if self.stopped() || self.can_start() {
-            self.ask_again();
-            self.asleep.quiet.pause();
-        } else if self.ended() {
-            self.ask_asleep(cx);
-            self.asleep.asked = true;
-            self.asleep.quiet.pause();
-        }
-        self.asleep.answers = true;
-        self.answers_in(cx);
-        cx.notify();
-    }
-
-    /// The chat is up: what waited goes to it.
-    fn answers_in(&mut self, cx: &mut Context<Self>) {
-        if !self.asleep.answers || !matches!(self.phase, Phase::Open) || self.listed(cx).is_none_or(|(up, _)| !up) {
-            return;
-        }
-        self.asleep.answers = false;
-        if let Some(key) = self.key.clone() {
-            self.foryou.update(cx, |f, cx| f.send_all(&key, cx));
-        }
-    }
-
     fn ask_again(&mut self) {
         self.asleep.asked = true;
         self.asleep.tried = None;
@@ -756,14 +724,7 @@ impl TermTab {
         let can = p.can_send(cx) && self.sid.as_ref() == Some(&p.sid);
         if sends && can && !p.typed().trim().is_empty() {
             self.asleep.open = false;
-            self.asleep.answers = false; // (they go along with it)
             page.update(cx, |p, cx| p.send_now(cx));
-            return cx.notify();
-        }
-        if self.asleep.answers && way == Way::Whole && wakes && can {
-            self.asleep.open = false;
-            self.asleep.answers = false;
-            page.update(cx, |p, cx| p.send_answers(cx));
             return cx.notify();
         }
         self.start_way(way, cx);
@@ -793,7 +754,6 @@ impl TermTab {
         }
         self.asleep.tried = None;
         self.asleep.send = false;
-        self.asleep.answers = false;
         (self.asleep.open, self.asleep.grab, self.asleep.put_away) = (false, false, true);
         let page = self.asleep_page(cx);
         page.update(cx, |p, cx| p.focus(window, cx));
@@ -824,7 +784,6 @@ impl TermTab {
             return;
         }
         self.asleep.open = false;
-        self.asleep.answers = false; // (they go along with the message)
         self.asleep_page(cx).update(cx, |p, cx| {
             p.add_text(text, cx);
             p.focus(window, cx);
@@ -1482,19 +1441,19 @@ mod tests {
     }
 
     #[gpui::test]
-    fn what_blocks_waits_until_the_card_is_gone(cx: &mut TestAppContext) {
+    fn a_legacy_reminder_never_adds_a_waiting_line(cx: &mut TestAppContext) {
         let (tab, _, cx) = asleep_tab("claude", cx);
         let list = needy(&tab, json!([]), cx);
         let one = json!([{"id": "yes", "text": "May it go up?", "answer": "yesno", "blocks": true, "at": 1}]);
         list.update(cx, |l, cx| l.fill(KEY, one, cx));
         cx.run_until_parked();
-        assert!(cx.debug_bounds("fy-line").is_some());
+        assert!(cx.debug_bounds("fy-line").is_none());
         says(&tab, offers("whole", &["whole"]), cx);
         assert!(matches!(face(&tab, cx), Face::Ask(_)));
         assert!(cx.debug_bounds("fy-line").is_none(), "one question at a time");
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
-        assert!(cx.debug_bounds("fy-line").is_some());
+        assert!(cx.debug_bounds("fy-line").is_none());
     }
 
     #[gpui::test]
@@ -1507,7 +1466,7 @@ mod tests {
         says(&tab, offers("whole", &["whole"]), cx);
         assert!(matches!(face(&tab, cx), Face::Ask(_)));
         assert!(in_list(&list, cx) && !at_main(&tab, cx), "the card doesn't take it");
-        // Enter is an answer to the agent, and starts nothing
+        // Enter marks the reminder done and starts nothing
         list.update(cx, |l, _| l.wake());
         let n = list.read_with(cx, |l, cx| l.went(KEY, cx));
         press_enter(cx);
@@ -1537,154 +1496,6 @@ mod tests {
         app.read_with(cx, |a, _| assert_eq!(a.open_starts(a.snap.session(KEY).unwrap()).len(), 1));
         says(&tab, offers("whole", &["whole"]), cx);
         assert!(top(cx) > px(60.), "it stands above the page, and the card doesn't cover it");
-    }
-
-    #[gpui::test]
-    fn send_now_asks_before_it_starts_a_sleeping_chat(cx: &mut TestAppContext) {
-        let (tab, _, cx) = asleep_tab("claude", cx);
-        let list = needy(&tab, json!([]), cx);
-        says(&tab, offers("summary", &["whole", "summary"]), cx);
-        cx.simulate_keystrokes("escape");
-        cx.run_until_parked();
-        let send = |cx: &mut VisualTestContext| {
-            list.update_in(cx, |l, window, cx| {
-                l.show(window, cx);
-                l.send(&[KEY.to_string()], window, cx)
-            });
-            cx.run_until_parked();
-        };
-        let waits = |cx: &mut VisualTestContext| tab.read_with(cx, |t, _| (t.asleep.answers, t.asleep.tried));
-        send(cx);
-        assert!(matches!(face(&tab, cx), Face::Ask(_)) && at_main(&tab, cx), "the question, with the keyboard");
-        assert!(!list.read_with(cx, |l, _| l.is_open()));
-        assert_eq!(waits(cx), (true, None), "nothing started");
-        press_enter(cx);
-        assert_eq!(waits(cx), (true, None), "nor by the second press of a double Enter");
-        // no: it sleeps on, and nothing goes out later
-        cx.simulate_keystrokes("escape");
-        cx.run_until_parked();
-        assert_eq!((face(&tab, cx), waits(cx)), (Face::Quiet, (false, None)));
-        // yes, whole: the message that wakes it takes them along, and what is in the box stays
-        let page = page_of(&tab, cx);
-        send(cx);
-        page.update(cx, |p, cx| p.add_text("later", cx));
-        tab.update(cx, |t, cx| t.choose(Way::Whole, cx));
-        assert_eq!(waits(cx), (false, None));
-        page.read_with(cx, |p, _| assert!(p.sending(false) && p.typed() == "later"));
-    }
-
-    #[gpui::test]
-    fn answers_wait_until_a_chat_from_a_summary_is_up(cx: &mut TestAppContext) {
-        let (tab, _, cx) = asleep_tab("claude", cx);
-        needy(&tab, json!([]), cx);
-        says(&tab, offers("summary", &["whole", "summary"]), cx);
-        tab.update(cx, |t, cx| t.send_answers(cx));
-        cx.run_until_parked();
-        tab.update(cx, |t, cx| {
-            t.choose(Way::Summary, cx);
-            assert_eq!((t.asleep.tried, t.asleep.answers), (Some(Way::Summary), true));
-            (t.phase, t.key, t.sid) = (Phase::Open, Some("studio:b".into()), Some("b".into()));
-            t.asleep_opened(cx);
-            assert!(t.asleep.answers, "the list doesn't have it as running yet");
-            let raw = json!({"machines": [{"name": "studio", "label": "Studio", "online": true, "sessions": [
-                {"sid": "b", "title": "One", "agent": "claude", "kind": "background", "status": "idle"}]}]});
-            t.app.update(cx, |a, _| {
-                a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.)
-            });
-            t.asleep_list(cx);
-            assert!(!t.asleep.answers, "now they went");
-        });
-    }
-
-    /// A chat's list has its sub-chats' things too: the question is about the chat that sleeps.
-    #[gpui::test]
-    fn send_now_for_a_sleeping_sub_chat_asks_about_that_one(cx: &mut TestAppContext) {
-        let app = cx.update(crate::state::init_for_test);
-        cx.update(crate::term::bind_keys);
-        let (v, cx) = cx.add_window_view(|window, cx| crate::view::BoardView::new(None, window, cx));
-        for (up, sheet) in [(true, false), (false, false), (true, true), (false, true)] {
-            let raw = json!({"machines": [{"name": "studio", "label": "Studio", "online": true, "sessions": [
-                {"sid": "a", "title": "One", "kind": "background", "status": if up { "idle" } else { "stopped" }},
-                {"sid": "b", "title": "Two", "kind": "background", "status": "stopped",
-                 "parent": {"machine": "studio", "sid": "a"},
-                 "todo": {"open": 0, "unsent": 1, "rev": 1}}]}]});
-            app.update(cx, |a, _| {
-                a.live = true;
-                a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.);
-            });
-            let first = cx.update(|_, cx| cx.new(|cx| TermTab::new(Start::Stopped(KEY.into()), cx)));
-            first.update(cx, |t, _| {
-                t.asleep.asking = true;
-                if up {
-                    t.phase = Phase::Open;
-                }
-            });
-            v.update(cx, |v, cx| {
-                (v.tabs, v.tab, v.float) = (vec![], 0, None);
-                if sheet {
-                    v.place(first.clone(), crate::place::Place::Float, cx);
-                } else {
-                    (v.tabs, v.tab) = (vec![first.clone()], 1);
-                }
-            });
-            assert_eq!(v.read_with(cx, |v, _| v.float.is_some()), sheet);
-            let list = first.read_with(cx, |t, cx| t.for_you(cx));
-            let sub = app.read_with(cx, |a, _| a.snap.session("studio:b").unwrap().parent.clone());
-            assert_eq!(sub.as_deref(), Some(KEY));
-            list.update_in(cx, |l, window, cx| l.send(&["studio:b".to_string()], window, cx));
-            cx.run_until_parked();
-            first.read_with(cx, |t, _| assert!(!t.asleep.answers && t.asleep.tried.is_none(), "not this one ({up})"));
-            let (tabs, at) = v.read_with(cx, |v, _| (v.tabs.clone(), v.tab));
-            assert_eq!((tabs.len(), at), (2, 2), "the sub-chat opens in front ({up})");
-            assert!(v.read_with(cx, |v, _| v.float.is_none()), "nothing lies over the question");
-            tabs[1].read_with(cx, |t, _| {
-                assert_eq!(t.key.as_deref(), Some("studio:b"));
-                assert!(t.sleeping() && t.asleep.open && t.asleep.answers, "it asks ({up})");
-                assert_eq!(t.asleep.tried, None);
-            });
-        }
-    }
-
-    #[gpui::test]
-    fn send_now_asks_each_sleeping_chat_once(cx: &mut TestAppContext) {
-        let app = cx.update(crate::state::init_for_test);
-        cx.update(crate::term::bind_keys);
-        app.update(cx, |a, _| {
-            a.live = true;
-            let raw = json!({"machines":[{"name":"work", "label":"Work", "online":true,
-                "sessions":[{"sid":"a","agent":"claude","active":1791782300,"status":"stopped","kind":"background","title":"One"},
-                            {"sid":"b","agent":"claude","active":1791782300,"status":"stopped","kind":"background","title":"Two"}]}]});
-            a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.);
-        });
-        let (v, cx) = cx.add_window_view(|window, cx| crate::view::BoardView::new(None, window, cx));
-        cx.run_until_parked();
-        let list = v.read_with(cx, |v, _| v.foryou.clone());
-        list.update_in(cx, |l, window, cx| l.send(&["work:a".into(), "work:b".into(), "work:a".into()], window, cx));
-        cx.run_until_parked();
-        v.read_with(cx, |v, cx| {
-            assert_eq!(v.tabs.len(), 2);
-            for tab in &v.tabs {
-                let t = tab.read(cx);
-                assert!(t.asleep.answers && t.asleep.open && t.asleep.tried.is_none());
-            }
-        });
-    }
-
-    #[gpui::test]
-    fn send_now_on_the_board_opens_the_chat_with_the_question(cx: &mut TestAppContext) {
-        let app = cx.update(crate::state::init_for_test);
-        cx.update(crate::term::bind_keys);
-        board(&app, "stopped", "claude", cx);
-        let (v, cx) = cx.add_window_view(|window, cx| crate::view::BoardView::new(None, window, cx));
-        cx.run_until_parked();
-        let list = v.read_with(cx, |v, _| v.foryou.clone());
-        list.update_in(cx, |l, window, cx| l.send(&[KEY.to_string()], window, cx));
-        cx.run_until_parked();
-        let tab = v.read_with(cx, |v, _| v.tabs[0].clone());
-        tab.read_with(cx, |t, _| {
-            assert!(t.sleeping() && t.asleep.open && t.asleep.answers);
-            assert_eq!(t.asleep.tried, None);
-        });
     }
 
     #[gpui::test]

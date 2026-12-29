@@ -306,6 +306,7 @@ class SubChats:
         # What the person is asked about, by the id of its task: {'kind': 'start' or 'tell', 'body', 'machine', 'sid' (the
         # parent's), 'needs': [[key, words]], 'q': {the question}, 'at', 'over'?: why nothing came of it}. And what they
         # said: {"<parent> <key>": {'yes', 'at'}}, and by the id of the question
+        self.repeated = {}
         self.held, self.said, self.asksm = {}, {}, durable.Memory(app.state_dir / 'subasks.json', self._take_asks)
         # Launches that ended without anyone knowing which chat they made, when that chat may have a sub-chat's limits: {job: as in
         # _launches, 'closed': since when it can't start any more, 'settled': it has its answer now}. The answers of launches like that: {"machine/sid": {'old', 'start', 'at'}}.
@@ -356,6 +357,7 @@ class SubChats:
 
     def _take_asks(self, d, status):
         good = lambda k, *keys: {a: b for a, b in ((d or {}).get(k) or {}).items() if isinstance(b, dict) and all(x in b for x in keys)}
+        self.repeated = good('repeated', 'id', 'machine', 'sid', 'at')
         self.held, self.said = good('held', 'kind', 'body', 'machine', 'sid', 'needs', 'q', 'at'), good('said', 'yes', 'at')
 
     def _asks_held(self):  # caller holds lock
@@ -363,7 +365,8 @@ class SubChats:
         self.held = {k: h for k, h in self.held.items() if now - h['at'] < HELD_KEEP}
         if len(self.said) > SAID_KEEP:
             self.said = dict(sorted(self.said.items(), key=lambda kv: -kv[1]['at'])[:SAID_KEEP])
-        return {'held': self.held, 'said': self.said}
+        self.repeated = {k: r for k, r in self.repeated.items() if now - r['at'] < HELD_KEEP}
+        return {'held': self.held, 'said': self.said, 'repeated': self.repeated}
 
     def _take(self, d, status):
         self.links = {k: v for k, v in (d or {}).items() if isinstance(v, dict) and isinstance(v.get('sid'), str)
@@ -1937,12 +1940,34 @@ class SubChats:
             raise self.HttpError(409, f'{what}, which is the most at a time. The user can change that in Settings. '
                                       + ('Wait with check until one is done.' if k == 'chat' else 'Try again in a few minutes.'))
 
+    def repeated_id(self, did, src):
+        # Resolve before the ordinary reader checks. An alias never grants access.
+        with self.lock:
+            self.asksm.open()
+            r = self.repeated.get(did)
+            if r and isinstance(src, dict) and (r['machine'], r['sid']) == (src.get('machine'), src.get('sid')):
+                return r['id']
+        return did
+
+    def _remember_repeat(self, did, original, name, sid):
+        if did == original:
+            return
+        try:
+            with self.lock, self.asksm.change(self._asks_held):
+                self.repeated[did] = dict(id=original, machine=name, sid=sid, at=self.app.clock())
+        except OSError:
+            self.log('Could not save the repeated task ID.')
+            # Still return the existing task and keep check working until restart.
+            with self.lock:
+                self.repeated[did] = dict(id=original, machine=name, sid=sid, at=self.app.clock())
+
     def _again(self, name, sid, keys, did_now):
         """The same chat asked for a second time under another id: an answer that got lost, or a model that repeats itself."""
         now = self.app.clock()
         with self.lock:
             held = next((k for k, h in self.held.items() if k != did_now and h.get('key') in keys and not h.get('over') and self._theirs(h, name, sid)), None)
         if held:
+            self._remember_repeat(did_now, held, name, sid)
             return self._waiting(held)
         for did, rec in sorted(self._all(name, sid).items(), key=lambda kv: -kv[1]['created']):
             if rec.get('key') not in keys:
@@ -1952,6 +1977,7 @@ class SubChats:
                     raise self.HttpError(409, f'You started this before, and nobody knows what became of it. {UNSURE}')
                 continue
             if now - rec['created'] < SAME_FOR or self._works(rec):
+                self._remember_repeat(did_now, did, name, sid)
                 return dict(self.dispatch._answer(did, rec), agent=rec.get('agent'), name=rec.get('name'), folder=rec.get('folder'), again=True,
                             note='You started this chat before, so this is the same one and nothing new was started. '
                                  + ("Your last message didn't reach it. Send it again with tell_chat. " if rec.get('unsent') else '') +

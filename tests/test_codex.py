@@ -1110,12 +1110,21 @@ class ChatsTest(CodexBase):
                     self.sb.rpc_codex('resume', {'sid': SID_X, 'relaunch': True}, NOW, self.sb.codex_find(SID_X), runner=self.run)
                 self.assertEqual(self.run.alive, {run})
 
-    def test_a_cmd_shim_gets_the_first_message_on_one_line(self):
+    def test_npm_wrapper_preserves_the_first_message(self):
         self.add()
-        with mock.patch.object(self.sb, 'codex_exe', return_value='C:/npm/codex.cmd'):
-            r = self.start(prompt='Check this:\n\nand that')
+        folder = self.tmp / 'npm'
+        js = folder / 'node_modules' / '@openai' / 'codex' / 'bin' / 'codex.js'
+        js.parent.mkdir(parents=True)
+        js.touch()
+        (folder / 'node.exe').touch()
+        with mock.patch.object(self.sb, 'codex_exe', return_value=str(folder / 'codex.cmd')):
+            r = self.start(prompt='Check this:\n\n    and  that')
         res = json.loads((self.tmp / 'sbhome' / 'queue' / f'{r["job"]}.result.json').read_text())
-        self.assertEqual(self.sb.codex_run_get(res['bg_id'])['prompt'], 'Check this: and that')
+        rec = self.sb.codex_run_get(res['bg_id'])
+        self.assertEqual(rec['prompt'], 'Check this:\n\n    and  that')
+        argv = self.sb.codex_argv(rec, str(folder / 'codex.cmd'))
+        self.assertEqual(argv[:2], [str(folder / 'node.exe'), str(js)])
+        self.assertEqual(argv.count(rec['prompt']), 1)
 
     def test_start_keeps_the_first_message_as_one_verbatim_argument(self):
         self.add()

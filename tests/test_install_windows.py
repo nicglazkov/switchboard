@@ -325,7 +325,7 @@ esac
         (self.base.parent / 'Temp').write_text('not a folder')
         code, out = self.install(self.kit('1.0.0'), SB_DESKTOP_RECEIPT='/bin/false', SB_DESKTOP_RECEIPT_VERSION='4')
         self.assertEqual(code, 0, out)
-        self.assertIn('Undo is unavailable', out)
+        self.assertIn('Undo is unavailable. Could not lock setup.', out)
         self.assertEqual(self.answer(), '1.0.0')
 
     def test_older_desktop_is_not_started(self):
@@ -790,6 +790,15 @@ class Again(Windows):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.answer(), '2.0.0')
         self.assertIn(f'SWITCHBOARD_HUB_LISTEN=0.0.0.0:{was[2]}', (self.base / 'SwitchboardHub.vbs').read_text('utf-16'))
+
+    def test_custom_server_folder_and_restart_command(self):
+        folder = self.tmp / 'Other home'
+        code, out = self.install(self.kit('1.0.0'), '-NoTasks', '-NoStart', SWITCHBOARD_BASE=str(folder))
+        self.assertEqual(code, 0, out)
+        self.assertIn(f'Server folder: {folder}', out)
+        command = folder / 'switchboard.ps1'
+        self.assertTrue(command.is_file())
+        self.assertIn(f'powershell -File "{command}" start', out)
 
     def test_new_home_enables_keys_once_without_an_offer(self):
         for version in ('1.0.0', '2.0.0'):

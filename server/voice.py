@@ -981,8 +981,8 @@ class Voice:
         account = options.get('account') if dest else c.get('account')
         setup = (m.get('agent_setup') or {}).get(agent) or m.get(agent) or {}
         check = getattr(getattr(self.app.feat, 'auto', None), '_agent_ok', None)
-        if (isinstance(setup, dict) and (setup.get('signed_in') is False or setup.get('here') is False
-                or setup.get('state') in ('missing', 'signed_out'))) or (check and not check(m, agent, account)):
+        if (isinstance(setup, dict) and ((setup.get('signed_in') is False and not account) or setup.get('here') is False
+                or setup.get('state') == 'missing' or (setup.get('state') == 'signed_out' and not account))) or (check and not check(m, agent, account)):
             return 'Check installation and sign-in on that computer.'
         return ''
 
@@ -2169,12 +2169,12 @@ class Voice:
                 new = dict(machine=pick['machine'], folder=pick.get('folder') or '', computer=pick.get('label') or pick['machine'],
                            title=(pick.get('folder') or 'the main folder').replace('/', ' slash '))
                 return self.confirm(owner, dict(a, new=new, label=self.label(new)), a['what'], lead='Another computer fits better now. ')
-            result = self.app.post('/api/new', dict(machine=c['machine'], folder=c['folder'], prompt=board_text(self.app, c['machine'], a['text']) + SPOKEN * owner[3], **a['options']), ua, peer=peer)
+            result = self.app.post('/api/new', dict(machine=c['machine'], folder=c['folder'], prompt=board_text(self.app, c['machine'], a['text']), **a['options']), ua, peer=peer)
         elif 'project' in a:
             c = a['project']
             if self.project_pick(self.projects(a['name']), a['text']) != c or self.projects(a['label']) != [c]:
                 return stale
-            result = self.app.post('/api/new', dict(machine=c['machine'], folder=c['folder'], prompt=board_text(self.app, c['machine'], a['text']) + SPOKEN * owner[3], **a['options']), ua, peer=peer)
+            result = self.app.post('/api/new', dict(machine=c['machine'], folder=c['folder'], prompt=board_text(self.app, c['machine'], a['text']), **a['options']), ua, peer=peer)
         else:
             chats = self.chats()
             matches = self.matches(chats, a['name'])
@@ -2306,8 +2306,6 @@ class Voice:
         return reply('', watch=True, ticket=token)
 
 
-# A new chat has no spoken style yet, so its first message asks for it.
-SPOKEN = '\n\n(I’m asking out loud. Please use one or two short sentences and ask at most one question.)'
 LONG = 19_000       # a message is at most 20,000 characters, so a longer one goes as a file
 LONGEST = 400_000   # hours of talking
 

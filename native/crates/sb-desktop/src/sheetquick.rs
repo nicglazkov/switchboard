@@ -364,7 +364,7 @@ impl NewSheet {
 
     fn accepts_transfer(&self, m: &sb_core::Machine, cx: &App) -> bool {
         if let Some(extra) = &self.extra {
-            return self.machine == m.name
+            return (self.is_auto() || self.machine == m.name)
                 && extra.ready(m)
                 && m.agent_features[&extra.key].iter().any(|v| v == "new_attachments");
         }
@@ -409,23 +409,27 @@ impl NewSheet {
                     .aria_label(label.clone())
                     .child(label)
                     .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
+                        let app = s.app.read(cx);
+                        if s.upload_batches > 0
+                            || (!s.is_auto() && s.machine != name)
+                            || !s.queued_files.as_ref().is_some_and(|q| q.home == app.chat_home())
+                        {
+                            return;
+                        }
+                        let Some(m) = app.snap.machine(&name).filter(|m| m.online == Some(true)) else {
+                            s.attachment_error("That computer is offline.".into());
+                            cx.notify();
+                            return;
+                        };
+                        if !s.accepts_transfer(m, cx) {
+                            return;
+                        }
                         let folder = if s.is_auto() {
                             let Some((folder, false)) = s.target(cx) else { return };
                             Some(folder)
                         } else {
                             None
                         };
-                        let app = s.app.read(cx);
-                        if s.upload_batches > 0
-                            || (!s.is_auto() && s.machine != name)
-                            || !app
-                                .snap
-                                .machine(&name)
-                                .is_some_and(|m| m.online == Some(true) && s.accepts_transfer(m, cx))
-                            || !s.queued_files.as_ref().is_some_and(|q| q.home == app.chat_home())
-                        {
-                            return;
-                        }
                         let Some(q) = s.queued_files.take() else { return };
                         if let Some(folder) = folder {
                             s.set_machine(name.clone(), cx);
@@ -1003,6 +1007,12 @@ mod tests {
             m.agent_features.insert("claude".into(), vec!["new_chat".into()]);
             m.agent_features.get_mut("sample").unwrap().push("new_attachments".into());
             assert!(s.accepts_transfer(m, cx));
+            assert!(s.reset_choice(cx).is_none());
+            s.pick_auto(cx);
+            assert!(s.accepts_transfer(m, cx));
+            m.agent_features.get_mut("sample").unwrap().pop();
+            m.agent_features.get_mut("claude").unwrap().push("new_attachments".into());
+            assert!(!s.accepts_transfer(m, cx));
             s.machine = "other".into();
             assert!(!s.accepts_transfer(m, cx));
             s.machine = m.name.clone();

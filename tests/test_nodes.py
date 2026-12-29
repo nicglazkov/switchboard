@@ -11,6 +11,19 @@ import fleet, nodes, server  # noqa: E402
 MACH = [{'name': 'desk', 'label': 'Desk', 'target': 'me@x', 'os': 'mac'}]
 
 
+class LostAnswer(unittest.TestCase):
+    def test_child_exit_and_corrupt_reply_are_uncertain(self):
+        for message in ('sb.py exited -1 with no answer', "sb.py's answer couldn't be read (bad JSON)", 'No such account'):
+            answer = dict(ok=False, error=message)
+            with mock.patch.object(nodes, 'hub_call', return_value=answer) as call:
+                if message.startswith('sb.py'):
+                    with self.assertRaises(fleet.MaybeDelivered):
+                        nodes.transport(nodes.PREFIX + 'work', {'verb': 'start'}, 30)
+                else:
+                    self.assertEqual(nodes.transport(nodes.PREFIX + 'work', {'verb': 'start'}, 30), answer)
+                self.assertEqual(call.call_count, 1)
+
+
 class FakeHub:
     def __init__(self):
         self.nodes = [{'name': 'lab', 'label': 'Lab box', 'os': 'linux', 'online': True}]

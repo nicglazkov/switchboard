@@ -3,7 +3,6 @@ import ast
 from pathlib import Path
 import re
 import unittest
-from tests.test_voice import SPOKEN
 from tests.test_voice_words import setup
 
 CASES = """offer|run|sure;Uh, sure;yeah go for it;please do;Go right ahead;yeah, sounds good;yes please;of course;go for it, thanks;Absolutely;okay then;make it so;yes?;sure?;Sure, I guess;I think so;Yes, I think so;Yeah, make it so please;I guess so;yes, start it;let’s do that;mm-hm;you bet;by all means;yes indeed;alright;uh huh
@@ -120,7 +119,7 @@ class SpokenWalk(unittest.TestCase):
                     sent = board.sent[0]
                     self.assertEqual(sent['machine'], 'laptop')
                     self.assertEqual(sent.get('agent'), 'codex' if expected == 'codex' else None)
-                    self.assertEqual(sent['prompt'].removesuffix(SPOKEN), 'run lint')
+                    self.assertEqual(sent['prompt'], 'run lint')
                     continue
                 self.assertFalse(board.sent)
                 if expected in ('keep', 'agent', 'status', 'added', 'desk', 'laptop', 'new',
@@ -158,7 +157,7 @@ class SpokenWalk(unittest.TestCase):
                 self.assertTrue(result['say'].strip())
                 self.assertEqual(len(board.sent), int(expected == 'run'))
                 if expected == 'run':
-                    self.assertEqual(board.sent[0]['prompt'].removesuffix(SPOKEN), 'run lint')
+                    self.assertEqual(board.sent[0]['prompt'], 'run lint')
                 elif expected in ('codex', 'agent', 'keep', 'added'):
                     self.assertEqual(action['text'], 'run lint')
                 elif expected not in ('new', 'quiet'):
@@ -178,7 +177,7 @@ class SpokenWalk(unittest.TestCase):
                 self.assertFalse(board.sent)
                 self.assertEqual(action['text'], 'run lint')
                 board.board('Absolutely sure?', result['ticket'])
-                self.assertEqual([m['prompt'].removesuffix(SPOKEN) for m in board.sent], ['run lint'])
+                self.assertEqual([m['prompt'] for m in board.sent], ['run lint'])
 
     def test_two_new_chats_leave_both_requests_for_review(self):
         for words in ('Start a chat to write tests and start another chat to review them',
@@ -279,4 +278,4 @@ class SpokenWalk(unittest.TestCase):
         offer = b.board(task, q['ticket'])
         self.assertFalse(b.sent)
         b.board('sure', offer['ticket'])
-        self.assertEqual(b.sent[0]['prompt'].removesuffix(SPOKEN), task)
+        self.assertEqual(b.sent[0]['prompt'], task)

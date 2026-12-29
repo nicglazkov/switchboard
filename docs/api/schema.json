@@ -2276,7 +2276,23 @@
       },
       "response": {
         "items": "list",
+        "note": "str",
         "ok": "bool"
+      },
+      "observed": true
+    },
+    "POST /api/todo/private": {
+      "version": 1,
+      "body": {
+        "machine": "str",
+        "sid": "str",
+        "id": "str",
+        "do": "str"
+      },
+      "response": {
+        "item": "object",
+        "ok": "bool",
+        "todo": "object"
       },
       "observed": true
     },
@@ -2911,6 +2927,9 @@
       "features.py"
     ],
     "/api/todo/agent": [
+      "features.py"
+    ],
+    "/api/todo/private": [
       "features.py"
     ],
     "/api/todo/send": [
@@ -3660,6 +3679,7 @@
     },
     "POST /api/todo/agent": {
       "items": "list",
+      "note": "str",
       "ok": "bool"
     },
     "POST /api/todo/send": {
@@ -3963,6 +3983,11 @@
     },
     "POST /api/action": {
       "ok": "bool"
+    },
+    "POST /api/todo/private": {
+      "item": "object",
+      "ok": "bool",
+      "todo": "object"
     },
     "POST /api/live": {
       "done": "bool",

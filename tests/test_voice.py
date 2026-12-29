@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
-from voice import SPOKEN, Voice, aloud, answered, last_spoken_text, spoken_reply  # noqa: E402
+from voice import Voice, aloud, answered, last_spoken_text, spoken_reply  # noqa: E402
 
 
 class Conversation(unittest.TestCase):
@@ -360,7 +360,7 @@ class Conversation(unittest.TestCase):
         self.assertIn('main folder on Laptop', moved['say'])
         self.assertFalse(self.sent)
         self.board('perfect', moved['ticket'])
-        self.assertEqual((self.sent[0]['machine'], self.sent[0]['prompt']), ('lap', 'Explain how a compiler works' + SPOKEN))
+        self.assertEqual((self.sent[0]['machine'], self.sent[0]['prompt']), ('lap', 'Explain how a compiler works'))
         self.board('yes, with Codex on the laptop', ask())
         self.assertEqual((self.sent[1]['machine'], self.sent[1]['agent']), ('lap', 'codex'))
         self.board('sure and compare it to my laptop', ask())  # said about the request, not as a choice
@@ -490,7 +490,7 @@ class Conversation(unittest.TestCase):
         self.assertIn('Start a new chat', offer['say'])
         self.assertFalse(self.sent)
         self.board('yes', offer['ticket'])
-        self.assertEqual([m['prompt'] for m in self.sent], [topic + SPOKEN])
+        self.assertEqual([m['prompt'] for m in self.sent], [topic])
 
     def test_other_one_and_repeat_do_not_become_messages(self):
         for phrase in ('Tell the other one to stop', 'What did it say?', 'Never mind.'):
@@ -588,7 +588,7 @@ class Conversation(unittest.TestCase):
         t = self.board('Explain how a compiler works')['ticket']
         self.board('yes', t)
         self.board('yes', t)
-        self.assertEqual(self.sent, [dict(machine='other', folder='src', prompt='Explain how a compiler works' + SPOKEN)])
+        self.assertEqual(self.sent, [dict(machine='other', folder='src', prompt='Explain how a compiler works')])
 
     def test_board_uncertain_job_keeps_the_request(self):
         self.post = lambda *args, **kwargs: dict(ok=True, job='test')
@@ -660,7 +660,7 @@ class Conversation(unittest.TestCase):
         t = self.say(request, op='board', defaults=defaults)['ticket']
         self.board('yes', t)
         self.assertEqual(self.sent, [dict(machine='desk', folder='src', agent='codex',
-                                          model='chosen', account='work', prompt=request + SPOKEN)])
+                                          model='chosen', account='work', prompt=request)])
 
     def test_board_handoff_is_only_after_yes_and_lock_blocks_approval(self):
         proposal = self.board('Open Launch')

@@ -1787,13 +1787,13 @@ def todo_decorate(d):
             if i == 0:
                 TODO_ITEMS[sid] = [
                     {'id': 'td-1', 'text': 'Check the migration status before deploying the schema change.',
-                     'command': 'npx prisma migrate status', 'blocks': True, 'at': now - 900,
+                     'command': 'npx prisma migrate status', 'blocks': False, 'at': now - 900,
                      'state': 'open', 'sent': False, 'rev': 1},
-                    {'id': 'td-2', 'text': 'Should the export keep the old column names?',
-                     'answer': 'yesno', 'blocks': False, 'at': now - 420,
+                    {'id': 'td-2', 'text': 'Review the column names in the export.',
+                     'blocks': False, 'at': now - 420,
                      'state': 'open', 'sent': False, 'rev': 1},
                     {'id': 'td-3', 'text': 'Add the staging API key to .env.local',
-                     'blocks': False, 'at': now - 1800, 'state': 'done', 'sent': False, 'rev': 1},
+                     'blocks': False, 'at': now - 1800, 'state': 'done', 'sent': True, 'rev': 1},
                 ]
             else:
                 TODO_ITEMS[sid] = [
@@ -1815,20 +1815,18 @@ def todo_get(machine, sid):
     if items is None:
         now = time.time()
         items = [{'id': 'td-default-1', 'text': 'Review the updated test fixtures before merging.',
-                  'blocks': True, 'at': now - 300, 'state': 'open', 'sent': False, 'rev': 1}]
+                  'blocks': False, 'at': now - 300, 'state': 'open', 'sent': False, 'rev': 1}]
     return {'ok': True, 'items': items}
 
 
 def todo_post(body):
-    sid, tid, op = body.get('sid'), body.get('id'), body.get('op')
+    sid, tid, op = body.get('sid'), body.get('id'), body.get('do')
     for items in ([TODO_ITEMS[sid]] if sid in TODO_ITEMS else TODO_ITEMS.values()):
         for it in items:
             if it['id'] == tid:
-                if op in ('done', 'answer', 'dismiss', 'open'):
-                    it['state'] = 'answered' if op == 'answer' else op
-                    if body.get('said'):
-                        it['said'] = body['said']
-                    it['sent'] = False
+                if op in ('done', 'dismiss'):
+                    it['state'] = 'done' if op == 'done' else 'dismissed'
+                    it['sent'] = True
                 return {'ok': True, 'item': it}
     return {'ok': True, 'item': None}
 
@@ -2495,10 +2493,10 @@ class H(BaseHTTPRequestHandler):
                 return self._json(accounts_post(body))
             except HttpError as e:
                 return self._json({'ok': False, 'error': e.msg}, e.code)
-        if p == '/api/todo':
+        if p in ('/api/todo', '/api/todo/private'):
             return self._json(todo_post(body))
         if p == '/api/todo/send':
-            return self._json({'ok': True, 'state': 'next', 'job': None})
+            return self._json({'ok': True, 'state': 'none', 'job': None})
         if p.startswith('/api/master/'):
             return self._json(master_get(p.split('/')[3]))
         if p == '/api/prep':

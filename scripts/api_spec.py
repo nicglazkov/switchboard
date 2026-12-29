@@ -301,6 +301,11 @@ def _probe(tmp, http=None):
                                   dict(kind='at', at=app.clock() + 3600))
         return app.get('/api/later/' + item['later'])
 
+    def reminder():
+        app.post('/api/todo/agent', {'from': CHAT, 'do': 'add', 'text': 'Look at the pictures'})
+        item = app.get('/api/todo')['chats'][0]['items'][0]
+        return app.post('/api/todo/private', dict(EXAMPLES['todo/private'], id=item['id']), ua=desktop)
+
     def tell_parent():
         dispatch = app.feat.dispatch
         child = EXAMPLES['subchats/tell_parent']['from']
@@ -446,6 +451,7 @@ def _probe(tmp, http=None):
         ('POST /api/subchats/tell_parent', tell_parent),
         ('POST /api/subchats/<did>/tell', lambda: app.post('/api/subchats/d-123456789abc/tell', EXAMPLES['subchats/<did>/tell'])),
         ('POST /api/action', lambda: app.post('/api/action', EXAMPLES['action'], ua=desktop)),
+        ('POST /api/todo/private', reminder),
         ('POST /api/live', lambda: app.post('/api/live', dict(EXAMPLES['live'], job=next(iter(app.jobs))))),
     ])
     with patch.object(server.nodes_mod, 'control_call', control), \
@@ -504,7 +510,7 @@ EXAMPLES = {
                                source_sha256='a'*64, expected=dict(laptop=None)),
     'shared_files/undo': dict(id='claude:CLAUDE.md'),
     'event': dict(event='ping', machine='studio', session_id=SID, why='stop'),
-    'todo/send': CHAT, 'todo/agent': {'from': CHAT, 'do': 'list'},
+    'todo/private': dict(CHAT, id='example', do='done'), 'todo/send': CHAT, 'todo/agent': {'from': CHAT, 'do': 'list'},
     'updates/later': dict(id='server', target='1.0'),
     'continue': dict(CHAT, to='laptop', folder='example', preview=True),
     'refresh': {}, 'live': dict(job='example', token='d'*64),

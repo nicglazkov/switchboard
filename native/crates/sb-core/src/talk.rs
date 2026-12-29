@@ -500,6 +500,7 @@ pub struct Sending {
     /// The chat shows the same text since it went out, so it isn't drawn twice. Only its own job settles it.
     pub seen: bool,
     confirmed: bool,
+    echo: Option<String>,
 }
 
 /// How long a message in doubt may go again under its id. A chat's computer knows an id for a day.
@@ -671,7 +672,14 @@ impl Page {
             // A replacement transcript may no longer contain the terminal echo.
             for s in &mut self.out {
                 if s.id.starts_with("tty-") {
-                    s.seen = false;
+                    s.seen = s.echo.as_ref().is_some_and(|id| {
+                        t.items.iter().any(|i| {
+                            i.k == "user"
+                                && i.id.as_ref() == Some(id)
+                                && i.text.as_deref().is_some_and(|text| text.trim() == s.text)
+                                && i.request_id.as_deref().is_none_or(|r| r.is_empty() || r == s.id)
+                        })
+                    });
                 }
             }
             self.start = t.start;
@@ -709,6 +717,13 @@ impl Page {
                         _ => text.ends_with(&format!("Not sent: {}", s.text)),
                     }
             });
+            if let Some(index) = at
+                && i.k == "user"
+                && request.is_none()
+                && self.out[index].id.starts_with("tty-")
+            {
+                self.out[index].echo = i.id.clone().filter(|id| !id.is_empty());
+            }
             match at {
                 // Terminal echoes affect presentation only, even if they arrive after the timeout.
                 Some(at) if self.out[at].state == SendState::Unsure && request.is_none() => {
@@ -779,8 +794,14 @@ impl Page {
         if !self.can_send() || text.is_empty() {
             return None;
         }
-        let s =
-            Sending { id: new_id(), text: text.to_string(), state: SendState::Going, seen: false, confirmed: false };
+        let s = Sending {
+            id: new_id(),
+            text: text.to_string(),
+            state: SendState::Going,
+            seen: false,
+            confirmed: false,
+            echo: None,
+        };
         self.out.push(s.clone());
         Some(s)
     }
@@ -794,6 +815,7 @@ impl Page {
                 state: SendState::Unsure,
                 seen: false,
                 confirmed: false,
+                echo: None,
             });
         }
     }
@@ -908,6 +930,20 @@ impl Page {
     pub fn row_item_id(&self, n: usize) -> Option<&str> {
         let &(item, _) = self.rows.get(n)?;
         self.items[item].id.as_deref().filter(|id| !id.is_empty())
+    }
+
+    /// An offset can be reused after a transcript is trimmed. Check the original text as well.
+    pub fn reminder_row(&self, id: &str, source: Option<&crate::todo::ReplySource>) -> Option<usize> {
+        use sha2::{Digest, Sha256};
+        (0..self.row_count()).find(|&n| {
+            if self.row_item_id(n) != Some(id) {
+                return false;
+            }
+            let Some(Row::Said(text)) = self.row(n) else { return false };
+            source.is_none_or(|s| {
+                self.row_offset(n) == Some(s.at) && format!("{:x}", Sha256::digest(text.as_bytes())) == s.digest
+            })
+        })
     }
 
     pub fn rows(&self) -> Vec<Row<'_>> {
@@ -1140,6 +1176,12 @@ mod tests {
             assert_eq!(p.out()[0].state, SendState::Unsure);
             assert!(!p.can_send());
             assert!(p.send_again().is_none());
+            for id in ["1", "another"] {
+                p.take(Some(50), slice(serde_json::json!({"reset":true,"end":50,"items":[said("user",id,"go on")]})));
+                assert_eq!(p.out()[0].seen, id == "1");
+                assert_eq!(p.out()[0].state, SendState::Unsure);
+                assert!(p.send_again().is_none());
+            }
             p.take(Some(50), slice(serde_json::json!({"reset":true,"end":0,"items":[]})));
             assert!(!p.out()[0].seen);
             assert_eq!(p.forget().as_deref(), Some("go on"));

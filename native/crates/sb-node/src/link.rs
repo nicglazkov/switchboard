@@ -730,6 +730,7 @@ async fn rpc_capped(cfg: &NodeConfig, req: &Value, timeout: u64, output_max: usi
     // (on a timeout the child goes with `work`: kill_on_drop)
     let (status, stdout, stderr) = match tokio::time::timeout(Duration::from_secs(timeout.max(1)), work).await {
         Err(_) => return json!({"ok": false, "error": format!("sb.py didn't answer in {timeout} s")}),
+        Ok(Err(_) | Ok(None)) if req["verb"] == "start" => return json!({}),
         Ok(Err(e)) => return json!({"ok": false, "error": format!("sb.py failed ({e})")}),
         Ok(Ok(None)) => {
             let mb = output_max as f64 / (1 << 20) as f64;
@@ -737,6 +738,9 @@ async fn rpc_capped(cfg: &NodeConfig, req: &Value, timeout: u64, output_max: usi
         }
         Ok(Ok(Some(o))) => o,
     };
+    if req["verb"] == "start" {
+        return start_answer(&stdout);
+    }
     let (v, dropped) = decode_rpc_output(status.success(), status.code(), &stdout, &stderr);
     if dropped > 0 {
         log(format!(
@@ -745,6 +749,28 @@ async fn rpc_capped(cfg: &NodeConfig, req: &Value, timeout: u64, output_max: usi
         ));
     }
     v
+}
+
+// An empty result means MaybeDelivered to nodes.py. Keep the original job on
+// the caller instead of turning an exit diagnostic into a refusal or retry.
+fn start_answer(stdout: &[u8]) -> Value {
+    stdout
+        .split(|b| *b == b'\n')
+        .rev()
+        .find(|line| !line.iter().all(u8::is_ascii_whitespace))
+        .and_then(|line| serde_json::from_slice::<Value>(line).ok())
+        .filter(|v| v["ok"].is_boolean() && v["node_busy"] != true)
+        .unwrap_or_else(|| json!({}))
+}
+
+#[test]
+fn unanswered_start_is_uncertain_but_refusal_is_definite() {
+    for raw in ["", "noise", "{", "null", r#"{"ok":false,"node_busy":true}"#] {
+        assert_eq!(start_answer(raw.as_bytes()), json!({}));
+    }
+    let refusal = json!({"ok": false, "error": "no folder"});
+    assert_eq!(start_answer(refusal.to_string().as_bytes()), refusal);
+    assert_eq!(start_answer(b"info\n{\"ok\":true}\n")["ok"], true);
 }
 
 /// Decodes `sb.py` process output into a JSON reply and dropped-row count.

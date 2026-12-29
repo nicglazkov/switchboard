@@ -379,7 +379,7 @@ class BoardWords(unittest.TestCase):
         self.assertFalse(c.sent)
         c.board('yes', proposal['ticket'])
         self.assertEqual(c.sent, [dict(machine='laptop', folder='atlas', agent='codex',
-                                      prompt='check prices.' + test_voice.SPOKEN)])
+                                      prompt='check prices.')])
 
     def test_never_read_another_chat_or_private_text(self):
         c = setup()
@@ -412,7 +412,7 @@ class BoardWords(unittest.TestCase):
         self.assertFalse(c.sent)
         c.board('yes', offer['ticket'])
         self.assertEqual(c.sent, [dict(machine='laptop', folder='', agent='codex',
-                                      prompt='run lint.' + test_voice.SPOKEN)])
+                                      prompt='run lint.')])
 
     def test_change_of_mind_retires_the_proposal(self):
         c = setup()

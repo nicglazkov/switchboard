@@ -480,6 +480,16 @@ class ContinueMoveServerTest(unittest.TestCase):
         app.fleet.poll()
         return app, m
 
+    def test_model_only_edit_keeps_only_supported_effort(self):
+        from unittest import mock
+        app, _ = self.setup_pair()
+        p = dict(src_agent='codex', changes=[{'model': 'chosen'}])
+        with mock.patch.object(server.models_mod, 'codex_view', return_value={'models': [{'id': 'chosen', 'efforts': ['low']}]}):
+            for level in ('low', 'high'):
+                req = {}
+                app._attach_move_opts('tower', 'codex', 'codex', p, req, {'model': 'old', 'effort': level}, 'test')
+                self.assertEqual(req, dict(model='chosen', **({'effort': level} if level == 'low' else {})))
+
     def test_codex_move_uses_edits_that_joined_while_waiting(self):
         app, _ = self.setup_pair()
         move = dict(src='desk', sid=SID, dst='tower', src_agent='codex', dst_agent='codex',

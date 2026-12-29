@@ -350,6 +350,33 @@ class DaemonTest(SightBase):
 
 
 class NodeHelperTest(SightBase):
+    def test_hand_back_between_queue_and_claim_reads(self):
+        jid = 'abcd123456ef'
+        path = self.q() / (jid + '.json')
+        get = self.sb._jget
+        def read(p):
+            if p == path and not p.exists():
+                self.sb._jput(path, {'created': time.time()})
+                return None
+            return get(p)
+        with mock.patch.object(self.sb, '_jget', read), mock.patch.object(self.sb, 'tend_launcher', return_value=True):
+            self.assertEqual(self.sb.rpc_jobs('job', {'id': jid}, time.time(), None)['state'], 'queued')
+
+    def test_lone_claim_needs_recovery_not_a_second_launch(self):
+        jid = '123456abcdef'
+        claim = self.q() / (jid + '.claimed')
+        self.sb._jput(claim, {'created': time.time()})
+        with self.node():
+            result = self.sb.rpc_jobs('job', {'id': jid}, time.time(), None)
+            self.assertEqual(result['state'], 'queued')
+            self.assertEqual(self.spawned, [1])
+        with mock.patch.object(self.sb, '_run_job') as launch:
+            self.sb.launch_queue()
+            launch.assert_not_called()
+        self.assertEqual(self.result(jid)['state'], 'error')
+        self.assertFalse(claim.exists())
+        self.assertFalse((self.q() / (jid + '.json')).exists())
+
     def beat(self, **kw):
         self.sb._jput(self.q() / '.launcher', dict({'pid': os.getpid(), 'ts': time.time()}, **kw))
 

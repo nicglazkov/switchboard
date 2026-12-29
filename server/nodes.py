@@ -89,7 +89,9 @@ def transport(target, req, timeout, hub=None, sleep=time.sleep, clock=time.monot
             if not isinstance(r, dict) or not r:
                 raise fleet_mod.MaybeDelivered("The computer's answer could not be read.")
             # The node answered, but its child did not. A start may already be on disk.
-            if r.get('ok') is False and re.fullmatch(r"sb[.]py didn't answer in [0-9]+ s", str(r.get('error'))):
+            if r.get('ok') is False and re.fullmatch(
+                    r"sb[.]py (?:didn't answer in [0-9]+ s|exited -?[0-9]+ with no answer)|sb[.]py's answer couldn't be read [(].*[)]",
+                    str(r.get('error')), re.S):
                 raise fleet_mod.MaybeDelivered(r['error'])
             if r.get('node_busy') is not True or r.get('ok') is not False:
                 return r

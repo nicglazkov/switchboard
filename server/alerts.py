@@ -246,7 +246,8 @@ class Alerts:
 
     def _waiting(self, k, m, s, active, now, prefs, quiet):
         words, last, q, w = words_of(s), s.get('last_ts') or 0, which(s), self.asked.get(k)
-        if w and w.get('told') and self._another(w, q, active, last):
+        # Before delivery only a known ID change starts a fresh wait.
+        if w and (w.get('told') or (w.get('id') and q['id'])) and self._another(w, q, active, last):
             w = None
             if (self.open.get(k) or {}).get('kind') == ASK:
                 self._close(k, now)  # that one is answered

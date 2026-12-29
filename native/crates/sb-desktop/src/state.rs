@@ -422,6 +422,9 @@ pub fn find_shells(cx: &mut App) {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) schedule_receipts:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, ScheduleReceipt>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) outstanding: Vec<Work>,
     #[serde(default)]
@@ -771,8 +774,6 @@ pub enum AppEvent {
     /// A sleeping chat the board doesn't have (from History, or the chat a summary was made of): its conversation,
     /// and the question whether to start it.
     OpenAsleep(Asleep),
-    /// "Send now" on another chat's list, for this one, which is asleep: it opens and asks whether to start it.
-    SendAsleep(String),
     /// v2, from Files: a new session in that folder.
     NewIn {
         machine: String,
@@ -1048,6 +1049,22 @@ impl ReviewWait {
             return true;
         }
         false
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ScheduleReceipt {
+    pub body: serde_json::Value,
+    pub draft: serde_json::Value,
+    pub id: String,
+    pub at: f64,
+    #[serde(skip)]
+    warned: bool,
+}
+
+impl ScheduleReceipt {
+    pub fn current(&self, now: f64) -> bool {
+        (0.0..840.0).contains(&(now - self.at))
     }
 }
 
@@ -5031,30 +5048,73 @@ impl AppState {
 
     /// Creates, updates, pauses, runs, or deletes a schedule (server/schedules.py, #165).
     pub fn schedules_op(&mut self, body: serde_json::Value, cx: &mut Context<Self>) {
+        self.submit_schedule(body, None, cx);
+    }
+
+    pub(crate) fn submit_schedule(
+        &mut self,
+        body: serde_json::Value,
+        draft: Option<serde_json::Value>,
+        cx: &mut Context<Self>,
+    ) {
         let key = body["id"].as_str().unwrap_or("new").to_string();
         let busy = format!("schedule:{key}");
         if !self.busy.insert(busy.clone()) {
             return;
         }
         self.schedules_took.remove(&key);
-        let Some(id) = self.retry_id(&busy, body.clone()) else {
+        let home = self.chat_home();
+        let now = Self::now();
+        let mut retry = false;
+        let id = if draft.is_none() {
+            self.retry_id(&busy, body.clone())
+        } else if let Some(old) = self.settings.schedule_receipts.get_mut(&home).and_then(|rows| rows.get_mut(&key)) {
+            if old.body == body && old.current(now) {
+                retry = true;
+                Some(old.id.clone())
+            } else if old.warned {
+                Some(talk::new_id())
+            } else {
+                // Keep the original draft on disk until a new request replaces it.
+                old.warned = true;
+                None
+            }
+        } else {
+            Some(talk::new_id())
+        };
+        let Some(id) = id else {
             self.busy.remove(&busy);
             self.toast("The previous change may have arrived. Check the schedule before retrying.", None, true, cx);
             self.refresh(cx);
             cx.notify();
             return;
         };
+        // An unchanged retry already has its durable receipt. Keep its first timestamp.
+        let write = draft.filter(|_| !retry).and_then(|draft| {
+            let row = ScheduleReceipt { body: body.clone(), draft, id: id.clone(), at: now, warned: false };
+            self.settings.schedule_receipts.entry(home.clone()).or_default().insert(key.clone(), row);
+            self.track_settings()
+        });
         let receipt = id.clone();
         #[cfg(test)]
         self.later_sent.push(body.clone());
         cx.notify();
         self.call_prefs(
             cx,
-            move |core| core.schedules_receipt(&body, &id),
+            move |core| {
+                crate::save::before_send(write)?;
+                core.schedules_receipt(&body, &id)
+            },
             move |st, res, cx| {
                 st.busy.remove(&busy);
                 if !matches!(talk::outcome(&res), talk::Outcome::Unsure) {
                     st.finish_retry(&busy, &receipt);
+                    if let Some(rows) = st.settings.schedule_receipts.get_mut(&home)
+                        && rows.get(&key).is_some_and(|row| row.id == receipt)
+                    {
+                        rows.remove(&key);
+                        st.save_settings();
+                    }
                 }
                 match res {
                     Ok(receipt) => {

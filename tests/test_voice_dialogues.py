@@ -3,7 +3,6 @@ import re
 import unittest
 
 from tests.test_voice_words import setup
-from tests.test_voice import SPOKEN
 
 
 class BoardDialogues(unittest.TestCase):
@@ -28,7 +27,7 @@ class BoardDialogues(unittest.TestCase):
         actual = []
         for sent in board.sent:
             if 'prompt' in sent:
-                actual.append((sent['machine'], sent.get('agent'), sent['prompt'].removesuffix(SPOKEN)))
+                actual.append((sent['machine'], sent.get('agent'), sent['prompt']))
             else:
                 actual.append((sent['sid'], sent.get('text', sent.get('when'))))
         self.assertEqual(actual, list(expected))
@@ -318,7 +317,7 @@ class BoardDialogues(unittest.TestCase):
         self.assertFalse(board.sent)
         board.board('yes', offer['ticket'])
         self.assertEqual(board.sent, [dict(machine='laptop', agent='codex', folder='',
-                                           prompt='Explain the build' + SPOKEN)])
+                                           prompt='Explain the build')])
 
     def test_free_computer_does_not_override_a_stop_or_skip_a_new_destination(self):
         board = setup()
@@ -528,7 +527,7 @@ class BoardGuide(unittest.TestCase):
         self.assertEqual(self.b.voice.tickets[offer['ticket']][2]['text'], words)
         self.assertFalse(self.b.sent)
         self.b.board('Yes', offer['ticket'])
-        self.assertEqual(self.b.sent[0]['prompt'].removesuffix(SPOKEN), words)
+        self.assertEqual(self.b.sent[0]['prompt'], words)
 
     def test_previous_turn_is_not_the_current_answer(self):
         call = self.b._call
