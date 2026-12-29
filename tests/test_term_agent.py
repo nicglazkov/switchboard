@@ -185,7 +185,7 @@ class TermModeTest(unittest.TestCase):
         sid = 'aaaaaaaa-1111-2222-3333-444444444444'
         bg = 'c03ef0d9'
         path = Path(self.tmp) / 'messages.jsonl'
-        for text in ('review /this', 'one\ntwo\tthree', 'look @/work/screen.png', 'long ' * 3500):
+        for text in ('review /this', '1. Review the plan', 'one\ntwo\tthree', 'look @/work/screen.png', 'long ' * 3500):
             with self.subTest(text=text[:12]):
                 path.write_bytes(b'')
                 read, output = os.pipe()
@@ -269,7 +269,7 @@ os.read(0, 1)
     def test_busy_box_rejects_a_menu_draft_and_incomplete_redraw(self):
         view = self.sb._AttachScreen()
         frame = '──────\r\n❯ {}\r\n──────\r\n  ? for shortcuts'
-        for text, expected in (('draft', 'draft'), ('1. Yes', None), ('', '')):
+        for text, expected in (('draft', 'draft'), ('你好 世界', '你好 世界'), ('1. Yes', None), ('', '')):
             raw = ('\x1b[?2004h\x1b[H\x1b[2J' + frame.format(text)).encode()
             for byte in raw:
                 view.feed(bytes([byte]))
@@ -278,6 +278,35 @@ os.read(0, 1)
         self.assertIsNone(view.box())
         view.feed(b'\x1b[?2026l\r\n  Enter to confirm')
         self.assertIsNone(view.box())
+
+    def test_busy_attach_does_not_submit_a_different_draft_with_the_same_letters(self):
+        same = self.sb._same_draft
+        self.assertTrue(same('look at\nthis verylong\nword', 'look at this  verylongword'))  # as the box wraps it
+        self.assertFalse(same('now\nhere it is', 'now here it was'))
+        for draft in ('he llo', 'hello there'):
+            out = []
+            with mock.patch.object(self.sb, '_attach_question', return_value=False):
+                result = self.sb._attach_submit('sid', 'hello', io.BytesIO(), mock.Mock(return_value=draft),
+                                                out.append, self.fail)
+            self.assertEqual((result, out), ('later', []))
+
+    def test_our_own_paste_goes_out_however_the_box_draws_it(self):
+        class Entered(Exception):
+            pass
+        for text, drawn in (('Cafe\u0301 now', 'Cafe now'), ('नमस्ते', 'नमसत'), ('Ship it \u2764\ufe0f now', 'Ship it \u2764  now'),
+                            ('long word', 'long\nword'), ('ab', 'a b')):
+            out = []
+            with mock.patch.object(self.sb, '_attach_question', return_value=False), self.assertRaises(Entered):
+                self.sb._attach_submit('sid', text, io.BytesIO(), mock.Mock(side_effect=['', drawn]), out.append,
+                                       mock.Mock(side_effect=Entered))
+            self.assertEqual(out, [b'\x1b[200~' + text.encode() + b'\x1b[201~'])
+        self.assertTrue(self.sb._same_draft('नमसत', 'नमस्ते'))
+
+    def test_a_tab_is_drawn_as_a_space(self):
+        view = self.sb._AttachScreen()
+        view.feed('\x1b[?2004h──────\r\n❯ two\tthree\r\n──────'.encode())
+        self.assertTrue(self.sb._same_draft(view.box(), 'two\tthree'))
+        self.assertFalse(self.sb._same_draft(view.box(), 'twothree'))
 
     def test_busy_attach_never_answers_a_question_or_retypes_after_enter(self):
         for frames, questions, expected, writes in (

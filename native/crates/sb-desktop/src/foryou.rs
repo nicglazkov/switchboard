@@ -75,6 +75,7 @@ pub struct Todos {
     core: std::sync::Arc<sb_core::Core>,
     app: Entity<AppState>,
     lists: HashMap<String, List>,
+    pruned_at: Option<f64>,
     // A short-lived navigation request, shared by the board and the tab at this home.
     jump: RefCell<Option<(Item, Instant)>>,
 }
@@ -100,6 +101,7 @@ impl Todos {
             core,
             scope_id: scope_id.clone(),
             lists: HashMap::new(),
+            pruned_at: None,
             jump: RefCell::new(None),
         });
         cx.global::<Shared>().1.borrow_mut().insert(scope_id, t.clone());
@@ -108,8 +110,31 @@ impl Todos {
 
     /// Reads the lists of these chats again where the board says they changed.
     fn look(&mut self, keys: &[String], cx: &mut Context<Self>) {
+        let app = self.app.read(cx);
+        if app.chat_home() != self.scope_id {
+            return;
+        }
+        let snap = &app.snap;
+        // Right after a change of home the board is still empty: that says nothing about the lists kept here.
+        if !snap.machines.is_empty() && self.pruned_at != Some(snap.fetched_at) && !self.lists.is_empty() {
+            self.pruned_at = Some(snap.fetched_at);
+            // A vanished row never appears in keys again. Keep requests until their callbacks run.
+            let live: HashSet<_> = snap
+                .machines
+                .iter()
+                .flat_map(|m| &m.sessions)
+                .filter(|s| s.todo.is_some())
+                .map(|s| s.key.as_str())
+                .collect();
+            self.lists.retain(|key, l| {
+                live.contains(key.as_str()) || l.loading || l.marks.values().any(|m| matches!(m, Mark::Going { .. }))
+            });
+        }
         for k in keys {
             let Some(now) = self.app.read(cx).snap.session(k).map(|s| s.todo.clone()) else { continue };
+            if now.is_none() && !self.lists.contains_key(k) {
+                continue;
+            }
             let l = self.lists.entry(k.clone()).or_default();
             if l.loading {
                 continue;
@@ -208,10 +233,18 @@ impl Todos {
     /// The counts of one chat, with what was pressed here a moment ago.
     /// Every number on the board and in a chat comes from here, so they always agree.
     fn count(&self, key: &str, cx: &App) -> Count {
-        let row = self.row(key, cx);
-        if self.lists.get(key).is_some_and(|l| l.loaded && (l.row == row || self.saving(key))) {
-            let live = self.shown(key).into_iter().map(|s| s.item);
-            return todo::count(&live.collect::<Vec<_>>());
+        self.row_count(key, self.row(key, cx))
+    }
+
+    fn row_count(&self, key: &str, row: Option<Count>) -> Count {
+        if let Some(l) = self.lists.get(key).filter(|l| l.loaded && (l.row == row || self.saving(key))) {
+            // Both possible actions close the reminder. Counting needs no copies of text or commands.
+            if l.marks.is_empty() {
+                return todo::count(&l.items);
+            }
+            let open =
+                l.items.iter().filter(|i| i.open() && !matches!(l.marks.get(&i.id), Some(Mark::Going { .. }))).count();
+            return Count { open: open as u32, ..Count::default() };
         }
         row.unwrap_or_default()
     }
@@ -532,14 +565,24 @@ impl ForYou {
         if !snap.features.iter().any(|f| f == "private_todo") {
             return Vec::new();
         }
-        let has = snap.sessions().into_iter().filter(|s| s.todo.is_some());
-        match &self.scope {
-            None => Vec::new(),
-            Some(Scope::All) => has.map(|s| s.key.clone()).collect(),
-            Some(Scope::Chat(k)) => {
-                let subs = has.filter(|s| s.key != *k && s.parent.as_ref() == Some(k)).map(|s| s.key.clone());
-                std::iter::once(k.clone()).chain(subs).collect()
-            }
+        let Some(scope) = &self.scope else { return Vec::new() };
+        let mut has: Vec<_> = snap
+            .machines
+            .iter()
+            .flat_map(|m| &m.sessions)
+            .filter(|s| {
+                s.todo.is_some()
+                    && match scope {
+                        Scope::All => true,
+                        Scope::Chat(k) => s.key != *k && s.parent.as_ref() == Some(k),
+                    }
+            })
+            .collect();
+        has.sort_by(|a, b| b.active.total_cmp(&a.active));
+        let keys = has.into_iter().map(|s| s.key.clone());
+        match scope {
+            Scope::All => keys.collect(),
+            Scope::Chat(k) => std::iter::once(k.clone()).chain(keys).collect(),
         }
     }
 
@@ -601,6 +644,10 @@ impl ForYou {
         self.selected.clear();
         (self.go, self.at) = (None, None);
         self.full.clear();
+        self.handles.borrow_mut().retain(|id, _| id.starts_with("l-"));
+        self.review.clear();
+        self.receipts.clear();
+        self.review_home = None;
         if let Some(f) = self.before.take() {
             f.focus(window, cx);
         }
@@ -1686,7 +1733,7 @@ pub fn on_row(s: &Session, cx: &App) -> Option<Count> {
     let active =
         cx.try_global::<Shared>().and_then(|shared| shared.1.borrow().get(&shared.0.read(cx).chat_home()).cloned());
     let n = match active {
-        Some(t) => t.read(cx).count(&s.key, cx),
+        Some(t) => t.read(cx).row_count(&s.key, s.todo.clone()),
         None => s.todo.clone()?,
     };
     (n.open > 0).then_some(n)
@@ -1763,6 +1810,26 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_new_board_releases_old_lists_but_keeps_inflight_work(cx: &mut TestAppContext) {
+        let (f, todos, cx) = page(three(), cx);
+        let app = f.read_with(cx, |f, _| f.app.clone());
+        app.update(cx, |a, _| {
+            a.snap.fetched_at += 1.;
+            a.snap.machines[0].sessions.iter_mut().find(|s| s.key == KEY).unwrap().todo = None;
+        });
+        todos.update(cx, |t, cx| {
+            for n in 0..200 {
+                t.lists.insert(format!("studio:old{n}"), List::default());
+            }
+            t.lists.entry("studio:pending".into()).or_default().loading = true;
+            t.look(&[KEY.into()], cx);
+            assert!(!t.lists.contains_key(KEY));
+            assert!(t.lists.contains_key("studio:pending"));
+            assert!(!t.lists.keys().any(|k| k.starts_with("studio:old")));
+        });
+    }
+
+    #[gpui::test]
     fn closing_the_list_discards_a_pending_reply(cx: &mut TestAppContext) {
         let mut rows = three();
         rows[0]["reply"] = "3.0".into();
@@ -1773,7 +1840,9 @@ mod tests {
             f.show(window, cx);
             f.show_reply(item, cx);
             assert!(f.reply.is_some());
+            let _ = f.handle("row", cx);
             f.close(window, cx);
+            assert!(!f.handles.borrow().contains_key("row"));
         });
         cx.run_until_parked();
         assert!(f.read_with(cx, |f, _| f.reply.is_none()));

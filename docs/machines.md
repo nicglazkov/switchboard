@@ -90,7 +90,7 @@ The line runs the helper's installer, which does four things:
 1. Finds a Python to run the helper with: Switchboard's own, or the computer's Python 3.9 or newer.
 2. Downloads `sb.py` and `switchboard-node` from your home computer, on port 8131, and checks each against the
    home computer's list of SHA-256 sums.
-3. Sets `sb.py` up in Claude Code's settings. A helper that is already there is kept, unless you add `--update`.
+3. Sets `sb.py` up in Claude Code's settings. A helper that is already there is kept, unless you add `--update` on Mac or Linux, or `-Update` in PowerShell.
 4. Links the computer and sets `switchboard-node` to start when you log in: a LaunchAgent on a Mac, a systemd
    user service on Linux, a logon task on Windows. None of them needs an administrator.
 
@@ -127,7 +127,7 @@ For a laptop that leaves home, use an address that works everywhere. See
 
 ## Add a computer over ssh {#over-ssh}
 
-Over ssh, the home computer logs in to the computer with a key that can run the helper and nothing else.
+The home computer needs the OpenSSH client, including `ssh-keygen` and `ssh-keyscan`. With SSH (remote login), it logs in to the computer with a key that can run the helper and nothing else.
 
 ### Prerequisites
 

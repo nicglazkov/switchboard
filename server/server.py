@@ -1,5 +1,5 @@
 """Switchboard: every Claude session on every machine, in one page. LAN + Tailscale only, no login."""
-import base64, gzip, hashlib, ipaddress, json, os, re, socket, socketserver, subprocess, sys, threading, time, traceback, uuid
+import base64, errno, gzip, hashlib, ipaddress, json, os, re, socket, socketserver, subprocess, sys, threading, time, traceback, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -607,6 +607,7 @@ class App:
         self._queue_worker = self._queue_again = False
         self._refresh_cv, self._refresh_on, self._refresh_n, self._refresh_done = threading.Condition(), False, 0, 0
         self.chrome_lock = threading.Lock()
+        self._mode_lock = threading.Lock()
         self.devices_lock = threading.Lock()  # devices.json and widget_tokens.json: read, change and save as one step
         self.phones = phones_mod.Phones(self, HttpError)  # whose each push token is
         self.alerts = alerts_mod.Alerts(self, HttpError, log)  # a chat asks or finishes; main starts it
@@ -1304,11 +1305,11 @@ class App:
         account = body.get('account')
         extra = models_mod.account_ids(reports, account) if isinstance(account, str) and account else []
         if model is not None and not flags_mod.model_ok(model, names + extra):
-            raise HttpError(400, 'unknown model')
+            raise HttpError(400, 'This choice is unavailable. Choose another model.')
         if mode not in MODES:
             raise HttpError(400, 'unknown mode')
         if effort not in EFFORTS and effort not in levels:
-            raise HttpError(400, 'unknown effort')
+            raise HttpError(400, 'This choice is unavailable. Choose another effort level.')
         try:  # the chips and Other flags (flags.py); the machine checks them again against its own Claude Code
             fl = flags_mod.parse(body.get('flags'), body.get('other'), names, levels)
         except flags_mod.FlagError as e:
@@ -1846,7 +1847,7 @@ class App:
         effort = body.get('effort') or f.get('effort')
         if not isinstance(effort, (str, type(None))) or not self.model_ok(model, self._chat_account(name, sid)) or \
                 (not self.effort_ok(effort) and effort != 'ultracode'):
-            raise HttpError(400, 'unknown model or effort')
+            raise HttpError(400, 'This choice is unavailable. Check the model and effort level.')
         m, s = self._session(name, sid, look=True)
         label = m.get('label') or name
         if 'relaunch' not in ((self.fleet.state.get(name) or {}).get('features') or []):  # an older agent would just resume
@@ -2042,8 +2043,10 @@ class App:
             req['typed'] = True
         try:
             ans = self._call(name, req, timeout=30)
-        except HttpError:
-            # Delivery may be uncertain. Never fall through to a second send.
+        except HttpError as error:
+            # A plain transport timeout can also follow an accepted answer.
+            if error.code == 502 and '(timed out)' in str(error):
+                error.maybe_delivered = True
             raise
         self._poll_soon(name, 0.3)
         self.alerts.soon(0)
@@ -2078,7 +2081,7 @@ class App:
         if old:
             return old
         if personal and (self.fleet.state.get(name) or {}).get('online') is False and body.get('wake') is not False:
-            raise HttpError(503, 'Computer offline.', {'before_send': True})
+            raise HttpError(503, 'Computer offline.', {'before_send': True, 'kind': 'computer_offline'})
         features = (self.fleet.state.get(name) or {}).get('features') or []
         legacy_send = personal and mid and body.get('wake') is True and 'relaunch' in features and 'busy' in features
         if not legacy_send:
@@ -2530,7 +2533,7 @@ class App:
                 raise HttpError(409, f'Update Switchboard on {self._label(dst)} to move {MOVE_AGENT_NAMES.get(dst_agent, dst_agent)} chats.')
         if dst_agent == 'claude':
             if not self.model_ok(model, body.get('account') if isinstance(body.get('account'), str) else self._chat_account(src, sid)):
-                raise HttpError(400, 'unknown model')
+                raise HttpError(400, 'This choice is unavailable. Choose another model.')
         # the chat keeps its account where it goes: the one asked for, else its own. Never another by itself.
         if body.get('account'):
             acct = self.feat.account_arg(body['account'])
@@ -2872,13 +2875,14 @@ class App:
             plan['tried_attach'] = True
             if not self._jobs_save():
                 job.update(started=False, out=None)
+                plan.pop('tried_attach', None)
                 return False
             req = dict(verb='busy_send', sid=sid, text=turns[0]['text'])
         try:
             result = self._call(name, req)
             outcome = result.get('delivery')
         except HttpError as e:
-            outcome = 'unclear' if e.maybe_delivered else 'queue'
+            outcome = 'unclear' if e.maybe_delivered or '(timed out)' in str(e) else 'later'
         if outcome == 'sent':
             return True
         if outcome not in ('queue', 'later'):
@@ -2886,8 +2890,11 @@ class App:
             error.maybe_delivered = True
             raise error
         # The helper never pressed Enter. Keep the same job, position and message id.
-        if outcome == 'later':
-            # Nothing was written: someone's draft is in the box, or it was being drawn. Try again soon.
+        # Older helpers also said queue for a temporary refusal. A menu or shell
+        # command, however, must never be submitted with the terminal's Enter key.
+        first = re.match(r'[\s\u200b-\u200f\u2060\ufe00-\ufe0f\ufeff]*(\S*)', req['text'])[1]
+        menu = first.startswith('!') or (first.startswith('/') and '/' not in first[1:])
+        if outcome == 'later' or not menu:
             with self.jobs_lock:
                 job['plan'].pop('tried_attach', None)
                 job['attach_tries'] = tries = job.get('attach_tries', 0) + 1
@@ -2905,7 +2912,7 @@ class App:
         commands alone have been all there is for LASTING_WAIT. Before, a chat that had left a dev server running
         waited the whole 4 hours and then failed, while the app showed a step that had not begun.
 
-        Every wait ends, and the job's note says what it waits on and when it stops waiting. A second request for
+        Ordinary personal sends also survive a long disconnection. The job's note says why it waits. A second request for
         the same thing that says "now" ends the wait at once (_submit sets `go`). How long it has waited is kept in
         the job (wait_from, wait_cmds), so a restart of the server does not start the wait over (_take_jobs)."""
         begun = self.clock()
@@ -2930,7 +2937,8 @@ class App:
                     terminal_hold = True
                     hold = 'The chat is open in another terminal.'
             predecessor = None
-            for previous in (self.jobs.get(jid, {}).get('plan') or {}).get('after_messages', []):
+            order = tuple((self.jobs.get(jid, {}).get('plan') or {}).get('after_messages', []))
+            for previous in order:
                 if self.jobs.get(previous, {}).get('state', 'done') not in ('done', 'error'):
                     predecessor = previous
                     hold = {'compact': 'Waiting for the chat summary.', 'relaunch': 'Waiting for the chat to restart.'}.get(
@@ -2959,7 +2967,9 @@ class App:
                     raise HttpError(409, 'Check Codex approvals before sending. Nothing was sent.')
             job = self.jobs.get(jid, {})
             if not hold and (job.get('go') or (prior and not job['plan'].get('wait_idle'))):
-                return self._go(jid)
+                if self._go(jid, order) is False:
+                    continue
+                return
             try_attach = (not hold and not guarded and not prior and job.get('kind') == 'message'
                           and not job['plan'].get('tried_attach')
                           and any(t.get('busy_send') for t in job['plan'].get('said') or []))
@@ -2994,10 +3004,13 @@ class App:
                     and self._send_during_turn(jid, name, sid)):
                 return True
             if not b['live'] or (lasting_ok and self._stays_up(b)):
-                return self._go(jid)
+                if self._go(jid, order) is False:
+                    continue
+                return
+            personal = any(x.get('personal') for x in (job.get('plan') or {}).get('said', [])) and not guarded
             if b.get('unknown'):
                 blind = self.clock() if blind is None else blind
-                if self.clock() - blind > RELAUNCH_WAIT:
+                if not personal and self.clock() - blind > RELAUNCH_WAIT:
                     raise HttpError(409, f"{self._label(name)} hasn't answered for 15 minutes, so nothing changed. "
                                          "Try again when it's back.")
             else:
@@ -3007,8 +3020,7 @@ class App:
                 return self._go(jid)  # it never ended: a command that stays up
             limit = RELAUNCH_WAIT if only_reply and blind is None else CHILD_WAIT
             # A long turn is not a failure to deliver a personal message.
-            personal = any(x.get('personal') for x in (job.get('plan') or {}).get('said', [])) and not guarded
-            if personal and blind is None and not waiting_approval:
+            if personal and not waiting_approval:
                 limit += max(0, self.clock() - start)
             if self.clock() - start > limit:
                 if hold:
@@ -3016,7 +3028,7 @@ class App:
                 raise HttpError(409, ('Claude was still replying after 15 minutes' if only_reply else
                                       f"{b['summary'] or 'Its work was still running.'} That was still true after 4 hours")
                                 + ", so nothing changed. Try again when it's done, or pick Now.")
-            if personal and blind is None and not waiting_approval:
+            if personal and not waiting_approval:
                 ends = ''
             elif blind is not None:
                 ends = 'It waits up to 15 minutes for an answer.'
@@ -3038,8 +3050,10 @@ class App:
                     else:
                         reason = 'Waiting for the current reply.' if only_reply else 'Waiting for work in this chat to finish.'
             note = f"{reason} {ends}".strip()
-            self._set(jid, state='queued', step='waiting', note=note, wait_to=start + limit, wait_cmds=cmds, terminal_hold=terminal_hold)
-            self._wait_on(jid, name, sid, asked, ended, was, prior if waiting_approval else predecessor)
+            self._set(jid, state='queued', step='waiting', note=note, wait_to=start + limit, wait_cmds=cmds, terminal_hold=terminal_hold,
+                      reconnecting=personal and blind is not None)
+            self._wait_on(jid, name, sid, asked, ended, was,
+                          prior if waiting_approval else predecessor or b.get('starting_job'))
 
     def _row_status(self, name, sid):
         rows = (self.fleet.state.get(name) or {}).get('sessions') or []
@@ -3051,6 +3065,8 @@ class App:
         share. Then it asks a few times in a row, since the word can come a moment before Claude is done. Without
         any of that it asks once a minute. Before, every waiting action asked for everything every 3 seconds."""
         slow = WAIT_CHECKS * self.poll_every
+        could_attach = 'busy_send' in ((self.fleet.state.get(name) or {}).get('features') or [])
+        could_idle = self._idle_send(name)
         while True:
             self.sleep(min(self.poll_every, QUICK_POLL))
             j, now, key = self.jobs.get(jid, {}), self.clock(), (name, sid)
@@ -3058,15 +3074,24 @@ class App:
                 return
             if j.get('cancel') or j.get('go'):
                 return
-            if j.get('attach_at') and now >= j['attach_at'] and not prior and (
-                    self._row_status(name, sid) == 'busy' or self._row_status(name, sid) == 'idle' and self._idle_send(name)):
+            machine = self.fleet.state.get(name) or {}
+            if (not prior and 'busy_send' in (machine.get('features') or [])
+                    and (not could_attach or (was == 'idle' and not could_idle and self._idle_send(name)))):
+                return
+            if j.get('reconnecting') and machine.get('online') and (machine.get('asked') or 0) > asked:
+                return
+            if (j.get('attach_at') and now >= j['attach_at'] and not prior and not j.get('terminal_hold')
+                    and not j['plan'].get('tried_attach') and (
+                        self._row_status(name, sid) == 'busy' or self._row_status(name, sid) == 'idle' and self._idle_send(name))
+                    and (self.fleet.state.get(name) or {}).get('online')):
                 return
             owned = any(t.get('owned_send') for t in (j.get('plan') or {}).get('said', []))
-            current = self._row_status(name, sid) if was == 'busy' or owned else was
+            track = was == 'busy' or owned or (j.get('plan') or {}).get('wait_awake')
+            current = self._row_status(name, sid) if track else was
             released = (owned and j.get('terminal_hold') and
                         not any(r.get('sid') == sid and r.get('kind') == 'interactive'
                                 for r in (self.fleet.state.get(name) or {}).get('sessions') or []))
-            if released or self._ended.get(key) != ended or ((was == 'busy' or owned) and current != was):
+            if released or self._ended.get(key) != ended or current != was:
                 with self.jobs_lock:  # (a new key while the jobs are being saved would stop the save)
                     j['check_soon'] = now + WAIT_SOON
                 break
@@ -3081,7 +3106,7 @@ class App:
         if mine:
             self.fleet.poll_one(name)  # nobody has asked for the list lately
 
-    def _go(self, jid):
+    def _go(self, jid, order=None):
         """The job stops waiting and goes ahead. Under jobs_lock, so a cancel lands either before this (and the job
         never runs) or after it (and is told it is too late). On disk before anything is sent: a job that may have
         reached its computer is never taken up again after a restart."""
@@ -3089,6 +3114,8 @@ class App:
             j = self.jobs.get(jid, {})
             if j.get('cancel'):
                 raise HttpError(409, 'Cancelled. Nothing was changed.')
+            if order is not None and tuple(j['plan'].get('after_messages', [])) != order:
+                return False  # a send passed us during the idle check. Check again after it.
             j['started'] = True
             if not self._jobs_save():
                 raise HttpError(500, "Switchboard couldn't write to its disk, so nothing changed. Try again.")
@@ -3377,6 +3404,10 @@ class App:
         the change by itself within seconds. "only" is refused until the readiness report says ready, unless
         "force" is true. Nothing is written when this server cannot restart itself: the answer then names the
         command to run on the home computer."""
+        with self._mode_lock:
+            return self._change_keys_mode(body)
+
+    def _change_keys_mode(self, body):
         want, cfg = body.get('keys'), self.server_cfg
         if not isinstance(want, str) or want not in keys_mod.MODES or cfg is None:
             raise HttpError(400, 'Say how computers connect: "off", "both" or "only".')
@@ -3396,18 +3427,38 @@ class App:
                 nodes_mod.node_status()
             except OSError as e:
                 if 'not reachable' in str(e):
+                    command = (r'& "$env:LOCALAPPDATA\Switchboard\switchboard.ps1" link'
+                               if serverctl.mode() == 'windows' else 'switchboard link')
                     raise HttpError(409, 'Keys need switchboard-node on this home computer, and it is not running here. '
-                                         'Link this computer to its own server first: switchboard link',
-                                    {'command': 'switchboard link'})
-        try:
-            keys_mod.set_mode(cfg.path, want)
+                                         f'Link this computer to its own server first: {command}',
+                                    {'command': command})
+
+        previous = None
+
+        def change_mode():
+            nonlocal previous
+            previous = keys_mod.set_mode(cfg.path, want)
             log(f'keys: set to "{want}" (it was "{cfg.keys}"); restarting')
             if want == keys_mod.ONLY:
                 unannounce()  # nothing on the network should still say this server is here while it restarts
-            serverctl.restart()
-        except (RuntimeError, PermissionError) as e:
-            raise HttpError(409, str(e))
-        except OSError as e:
+
+        try:
+            serverctl.restart(before=change_mode)
+        except subprocess.TimeoutExpired:
+            # systemd may already have accepted the restart.
+            raise HttpError(500, 'The setting was saved. Check whether the server restarted before trying again.')
+        except (RuntimeError, OSError) as e:
+            if previous is not None:
+                # Nothing launched. Don't leave a surprise change for the next boot.
+                try:
+                    keys_mod.set_mode(cfg.path, previous)
+                except (RuntimeError, OSError) as undo:
+                    raise HttpError(500, f"Restart failed. Check the saved connection setting on the home computer ({undo}).")
+                if want == keys_mod.ONLY and previous != keys_mod.ONLY:
+                    announce(cfg)
+                raise HttpError(500, 'The restart could not start. The previous connection setting was restored.')
+            if isinstance(e, (RuntimeError, PermissionError)):
+                raise HttpError(409, str(e))
             raise HttpError(500, f"The server couldn't change that ({e}).")
         return {'ok': True, 'keys': want, 'restarting': True}
 
@@ -3860,9 +3911,10 @@ class App:
                 'it has no good copy, so every setting is at its default and the opt-in settings are off until you save Settings again'))
         if status == durable.BROKEN:
             return  # a file that was lost says nothing about what was on: nothing is turned on, nothing written
-        d = self.prefs()
+        d = self.prefs(raw)
         existing = status != durable.ABSENT
-        opts, done, ran = options_mod.migrate(d, existing)
+        # Preserve explicit off choices. prefs() fills in missing keys with False.
+        opts, done, ran = options_mod.migrate(raw, existing)
         if options_mod.NOTIFY_QUIET_MIGRATION not in done:
             chosen = {k for k in raw['notify_chosen'] if isinstance(k, str)} if isinstance(raw.get('notify_chosen'), list) else set()
             if existing and isinstance(raw.get('notify'), dict):
@@ -3879,7 +3931,7 @@ class App:
         if not existing:
             d.update({options_mod.ANSWERED: True, options_mod.UNSENT: list(options_mod.SENT), options_mod.SLEEP_UNSET: True})
         self._save_json('prefs.json', dict(raw, **d))
-        log('options: ' + ('this server ran before this change, so every opt-in setting stays on' if existing
+        log('options: ' + ('kept saved choices and applied defaults for missing settings' if existing
                            else 'a new server, or one that lost prefs.json: every opt-in setting starts off'))
 
     def _model_reports(self):
@@ -3911,12 +3963,12 @@ class App:
         out = {'model': d.get('model') or None, 'effort': d.get('effort') or None, 'mode': d.get('mode') or 'normal',
                'flags': d.get('flags') or [], 'other': d.get('other') or ''}
         if not all(isinstance(out[k], (str, type(None))) for k in ('model', 'effort', 'mode')):
-            raise HttpError(400, 'unknown model, effort or mode')
+            raise HttpError(400, 'This choice is unavailable. Check the model, effort level and mode.')
         acct = d.get('account')  # a setup on an endpoint account (Silk Compute) may name one of its models
         if isinstance(acct, str) and fleet_mod.ACCOUNT_ID_RE.fullmatch(acct) and acct != fleet_mod.ACCOUNT_DEFAULT:
             out['account'] = acct
         if not self.model_ok(out['model'], out.get('account')) or not self.effort_ok(out['effort']) or out['mode'] not in MODES:
-            raise HttpError(400, 'unknown model, effort or mode')
+            raise HttpError(400, 'This choice is unavailable. Check the model, effort level and mode.')
         try:
             flags_mod.parse(out['flags'], out['other'], *self.reported())
         except flags_mod.FlagError as e:
@@ -4191,6 +4243,12 @@ class App:
     def _set(self, jid, **kw):
         with self.jobs_lock:
             j = self.jobs[jid]
+            # ACP can wait for another turn without passing through _wait_idle.
+            # Claim dispatch in the same write as out, serialized with Cancel.
+            if kw.get('out') is not None and (j.get('plan') or {}).get('in_turn'):
+                if j.get('cancel'):
+                    raise HttpError(409, 'Cancelled. Nothing was changed.')
+                kw['started'] = True
             changed = {k for k in kw if k not in j or j[k] != kw[k]}
             moved = j.get('live') and changed & {'step', 'note', 'state'}
             j.update(kw)
@@ -4223,6 +4281,9 @@ class App:
             sid = j.get('sid')
             link = f'switchboard://session/{"-" if hide else j["machine"]}/{sid}' if sid and SID_RE.fullmatch(sid) else None
             where = 'another computer' if hide else self._label(j['machine'])
+            if j.get('unchecked'):
+                return {'step': "Couldn't verify the chat. Check Chats.", 'progress': 1.0,
+                        'done': True, 'unchecked': True, 'failed': False, 'link': link}
             return {'step': (not hide and j.get('name')) or DONE_TITLES[j['kind']].format(where=where, target=self._handover_target(j, hide=hide)), 'progress': 1.0,
                     'done': True, 'failed': False, 'link': link}
         if j.get('state') == 'error':
@@ -4363,8 +4424,20 @@ class App:
             if (status != durable.RECOVERED and j.get('kind') == 'message' and j.get('out', True) is None and not j.get('cancel')
                     and not j.get('inner') and 0 <= now - num(j.get('created')) < 86400
                     and any(isinstance(x, dict) and x.get('personal') for x in ((j.get('plan') or {}).get('said') or []))):
-                if not j.get('started'):
-                    j['plan'].pop('tried_attach', None)  # Enter was never pressed: it may go into the running turn after all
+                j['started'] = False
+                j.pop('attach_at', None)
+                plan = j['plan']
+                plan.pop('tried_attach', None)  # Enter was never pressed
+                # Older versions put the deferred job ahead of an ordinary send.
+                if not plan.get('wait_awake') and isinstance(plan.get('after_messages'), list):
+                    for key in list(plan['after_messages']):
+                        other = self.jobs.get(key, {}) if isinstance(key, str) else {}
+                        if (other.get('kind') == 'message' and other.get('state') not in ('done', 'error')
+                                and (other.get('plan') or {}).get('wait_awake') and not other.get('started')
+                                and isinstance(other['plan'].get('after_messages', []), list)
+                                and other.get('out', True) is None and not other.get('inner')):
+                            plan['after_messages'].remove(key)
+                            other['plan'].setdefault('after_messages', []).append(jid)
                 self._resume.append((self._drive, jid))
                 continue
             # _reach saves out before sending. Only a recent, explicitly unsent
@@ -4551,9 +4624,20 @@ class App:
                                          if other.get('state') not in ('done', 'error') and (other.get('plan') or {}).get('in_turn')
                                          and other['plan']['req']['verb'] == 'resume'
                                          and self._chat_of(other['kind'], other['machine'], other['plan']) == (machine, req['sid'])]
+                # ACP skips _one_job, but a deferred send must yield here too.
+                if (kind == 'message' and not plan['after_changes'] and not plan.get('wait_awake')
+                        and any(t.get('personal') for t in plan.get('said', []))):
+                    plan['passes'] = [key for key, other in self.jobs.items()
+                                      if other.get('kind') == 'message' and other.get('state') not in ('done', 'error')
+                                      and not other.get('cancel') and other['plan'].get('wait_awake')
+                                      and not other.get('started') and other.get('out') is None and not other.get('inner')
+                                      and self._chat_of('message', other['machine'], other['plan']) == (machine, req['sid'])]
             self.feat.library.plan_tools(kind, machine, plan)  # the tools the chat starts with
             self.jobs[jid] = {'kind': kind, 'machine': machine, 'plan': plan, 'title': title, 'state': 'queued',
                               'step': 'sent', 'created': now, 'watched': 0 if start_id else now, 'out': None}
+            # Reverse only the dependency on an explicitly deferred message. Save both together.
+            for deferred in (plan or {}).pop('passes', []):
+                self.jobs[deferred]['plan'].setdefault('after_messages', []).append(jid)
             receipt = getattr(self.start_receipt, 'current', None)
             if receipt and kind == 'start':
                 self.jobs[jid]['request_receipt'] = receipt
@@ -4608,6 +4692,10 @@ class App:
             incoming = (plan or {}).get('said') or []
             earlier = j['plan'].get('said') or []
             if kind == j['kind'] == 'message' and incoming and incoming[0].get('personal') and not plan.get('wait_awake'):
+                if (j['plan'].get('wait_awake') and not j.get('started')
+                        and j.get('out') is None and not j.get('inner')):
+                    plan.setdefault('passes', []).append(jid)
+                    continue
                 # Each phone send owns a receipt, including while its predecessor is already launching.
                 plan.setdefault('after_messages', []).append(jid)
                 continue
@@ -4734,6 +4822,8 @@ class App:
                 if k == jid:
                     break
                 p = j.get('plan') or {}
+                if p.get('wait_awake') and jid in p.get('after_messages', []):
+                    continue  # this deferred message now follows us
                 if p.get('in_turn') and (j.get('state') not in ('done', 'error') or k in changes) \
                         and self._chat_of(j['kind'], j['machine'], p) == chat:
                     before.append(k)
@@ -4741,6 +4831,8 @@ class App:
         for k in before:
             while True:
                 with self.jobs_lock:
+                    if self.jobs[jid].get('cancel'):
+                        raise HttpError(409, 'Cancelled. Nothing was changed.')
                     j = dict(self.jobs.get(k) or {'state': 'error' if k in changes else 'done'})
                 if j.get('state') == 'error' and k in changes:
                     raise HttpError(409, "Couldn't change the model. Your message wasn't sent. Choose a model and try again.")
@@ -4805,7 +4897,9 @@ class App:
                     raise err
                 if e.code != 502 or wait is None:
                     raise
-                self._set(jid, step='retrying', note=str(e))
+                # A definite connection failure is still unsent during the backoff.
+                pending = j.get('kind') == 'message' and req.get('verb') in ('resume', 'say')
+                self._set(jid, step='retrying', note=str(e), **({'out': None} if pending else {}))
                 self.sleep(wait)
 
     def _watch(self, jid, name, inner, step=None, voice=False):
@@ -4875,9 +4969,16 @@ class App:
                     r = self._call(name, {'verb': 'job', 'id': inner}, timeout=30)
                 if r.get('state') in ('done', 'error'):
                     return r
+                progress = step or r.get('step') or r.get('state') or 'queued'
+                note = r.get('note') if isinstance(r.get('note'), str) else None
+                if self.jobs.get(jid, {}).get('kind') == 'message' and self.clock() - began >= 15:
+                    # Phones display the explanation on a waiting step. A helper can keep
+                    # returning just running/queued for the entire half-hour watch.
+                    progress = 'waiting'
+                    if not note or note.strip().rstrip('.…') in ('', 'Working', 'Sending', 'Sent'):
+                        note = 'Waiting for the computer to confirm delivery.'
                 self._set(jid, state='running' if r.get('state') == 'running' else 'queued',
-                          step=step or r.get('step') or r.get('state') or 'queued',
-                          **({'note': r['note']} if isinstance(r.get('note'), str) else {}))
+                          step=progress, **({'note': note} if note is not None else {}))
             except HttpError as e:
                 if e.code != 502:
                     return {'state': 'error', 'error': str(e), 'unclear': True}
@@ -4894,7 +4995,25 @@ class App:
                 delay = max(0, delay - max(0, self.clock() - received))
             self.sleep(delay)
 
+    def _launch_raced(self, jid, j, res):
+        # The launcher can see a new reply even after the helper accepted a ticket.
+        if (j['kind'] != 'message' or res.get('state') != 'error' or res.get('unclear')
+                or res.get('unstarted') is not True or res.get('before_send') is not True
+                or res.get('still_busy') is not True or not j['plan'].get('wait_idle')
+                or not any(t.get('owned_send') for t in j['plan'].get('said', []))):
+            return False
+        with self.jobs_lock:
+            self.jobs[jid]['plan'].pop('tried_attach', None)
+        if not self._set(jid, inner=None, inner_at=None, started=False, out=None, state='queued',
+                         step='waiting', note='Waiting for the current reply.'):
+            raise HttpError(507, 'Could not save the message.')
+        return True
+
     def _drive(self, jid):
+        while self._drive_once(jid):
+            pass
+
+    def _drive_once(self, jid):
         with self.jobs_lock:
             j = json.loads(json.dumps(self.jobs[jid]))
         try:
@@ -4920,7 +5039,8 @@ class App:
                         raise
                     done = None
                 if done:
-                    return self._finish(jid, {'state': 'done', 'sid': sid})
+                    # A card answer need not create a user turn in the transcript.
+                    return self._finish(jid, {'state': 'done', 'sid': sid, 'answered': True})
                 # Refresh a stale waiting row now. The idle gate still protects a replacement prompt.
                 if self._row_status(name, sid) == 'waiting':
                     self._poll_soon(name, 0)
@@ -4972,17 +5092,34 @@ class App:
                     req['queue_if_busy'] = True
                 raced = False
                 while True:
-                    receipt = self._reach(jid, name, req)
+                    if j['kind'] == 'message' and self.jobs[jid].get('cancel'):
+                        raise HttpError(409, 'Cancelled. Nothing was changed.')
+                    try:
+                        receipt = self._reach(jid, name, req)
+                    except HttpError as error:
+                        # Lost the computer between checking the chat and submitting.
+                        # _reach marks even a plain timeout as possibly delivered.
+                        if (error.code != 502 or error.maybe_delivered or j['kind'] != 'message'
+                                or req.get('verb') not in ('resume', 'say')
+                                or not any(t.get('owned_send') for t in turns)):
+                            raise
+                        if not self._set(jid, started=False, out=None, step='waiting',
+                                         note='Waiting for the computer to reconnect.'):
+                            raise HttpError(507, 'Could not save the message.')
+                        return True
                     inner = receipt.get('job')
                     if inner or not req.get('queue_if_busy') or receipt.get('still_busy') is not True:
                         break
                     # Only a proven pre-send race can come back here: a turn began after the idle check.
-                    if not self._set(jid, out=None, step='waiting', note='Waiting for the current reply.'):
+                    with self.jobs_lock:
+                        self.jobs[jid]['plan'].pop('tried_attach', None)
+                    if not self._set(jid, started=False, out=None, step='waiting', note='Waiting for the current reply.'):
                         raise HttpError(507, 'Could not save the message.')
                     if raced:
                         self.sleep(self.poll_every)
                     raced = True
-                    self._wait_idle(jid, name, req['sid'])
+                    if self._wait_idle(jid, name, req['sid']):
+                        return self._finish(jid, {'state': 'done', 'sid': req['sid']})
             if inner is None:  # a verb that is done when it answers (stop)
                 res = {'state': 'done'}
             else:
@@ -4992,6 +5129,8 @@ class App:
                     res = self._watch(jid, name, inner, voice=True)
                 else:
                     res = self._watch(jid, name, inner)
+                if self._launch_raced(jid, j, res):
+                    return True
             if j['kind'] == 'continue' and res.get('state') == 'done':
                 self._superseded(plan, name, res)
                 res = self._continued_done(plan, name, res)
@@ -5016,6 +5155,8 @@ class App:
             j = dict(self.jobs[jid])
         try:
             res = self._watch(jid, j['machine'], j.get('inner') or self._landed(jid, j))
+            if self._launch_raced(jid, j, res):
+                return self._drive(jid)
             if j['kind'] == 'continue' and res.get('state') == 'done' and (j.get('plan') or {}).get('src'):
                 self._superseded(j['plan'], j['machine'], res)  # as _drive does: the old chat steps aside
                 res = self._continued_done(j['plan'], j['machine'], res)
@@ -5462,6 +5603,8 @@ class App:
                     if not any(w in low for w in ('unchanged', 'still there', 'nothing is lost', 'nothing changed', 'nothing was moved')):
                         keep['error'] = keep['error'].rstrip() + ' The old chat is still there, unchanged and usable.'
             if j.get('kind') == 'message':
+                if state == 'done' and res.get('answered') is True:
+                    keep['answered'] = True
                 j.pop('note', None)  # a waiting explanation is no longer true
             j.update(keep, state=state, step=state, finished=now)  # not the last watch's "queued"
             watched = now - j.get('watched', 0) <= WATCH_GRACE
@@ -5518,7 +5661,10 @@ class App:
                 title = 'Message may not have been sent' if j.get('maybe_sent') else title
                 body = f'{j.get("title") or where}: {j["error"].removeprefix(self._unsent(j, j.get("maybe_sent")))}'
         if any((x.get('by') or {}).get('app') == 'queue' for x in (j.get('plan') or {}).get('said') or ()):  # it waited for its limit (carryon.py)
-            title = 'Chat carried on' if state == 'done' else 'Chat may not have carried on' if j.get('maybe_sent') else "Chat didn't carry on"
+            if j.get('unchecked') or j.get('maybe_sent'):
+                title = 'Chat may not have carried on'
+            else:
+                title = 'Chat carried on' if state == 'done' else "Chat didn't carry on"
         url = f'/s/{j["machine"]}/{j["sid"]}' if state == 'done' and j.get('sid') and SID_RE.fullmatch(j['sid']) else '/'
         if state == 'error' and ((j.get('plan') or {}).get('req') or {}).get('sid'):
             url = f'/s/{j["machine"]}/{j["plan"]["req"]["sid"]}'
@@ -5555,8 +5701,8 @@ class App:
             if not j:
                 raise HttpError(404, 'unknown job')
             return {'ok': True, **{k: j.get(k) for k in ('state', 'step', 'note', 'error', 'url', 'name', 'sid', 'bg_id', 'kind', 'picked', 'by',
-                                                          'missing_tools', 'dropped_flags', 'maybe_sent', 'need', 'stopped', 'carried', 'not_carried')
-                                   if k not in ('need', 'stopped', 'carried', 'not_carried') or j.get(k)},
+                                                          'missing_tools', 'dropped_flags', 'maybe_sent', 'need', 'stopped', 'carried', 'not_carried', 'unchecked', 'answered')
+                                   if k not in ('need', 'stopped', 'carried', 'not_carried', 'unchecked', 'answered') or j.get(k)},
                     'machine': j['machine'], 'label': self._label(j['machine'])}
         r = self._call(self._machine(name), {'verb': 'job', 'id': jid})
         if r['state'] != 'queued':
@@ -6402,9 +6548,15 @@ def make_handler(app):
             except durable.Broken as e:
                 log(f'not saved: {e}')
                 code, data = 503, {'ok': False, 'error': str(e)}
-            except Exception:
+            except Exception as exc:
                 log('error: ' + traceback.format_exc())
-                code, data = 500, {'ok': False, 'error': 'server error'}
+                why = 'server error'
+                if isinstance(exc, OSError):
+                    if exc.errno == errno.ENOSPC or getattr(exc, 'winerror', None) in (39, 112):
+                        why = "The home server's disk is full. Free up space there and check what was saved."
+                    elif exc.errno == errno.EROFS:
+                        why = "The home server's disk is read-only. Check write access and what was saved."
+                code, data = 500, {'ok': False, 'error': why}
             try:
                 self._send(code, data, pack=pack and code == 200)
             except OSError:  # the app went away: nobody is left to tell

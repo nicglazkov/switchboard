@@ -282,14 +282,24 @@ class Projects:
             n = m['name']
             if not self._able(n):
                 continue
-            here = _chat_folders(m)
-            new = {f for f in here if self.project_of(n, f) is None} - self.tried.get(n, set())
             with self.lock:
-                age = now - ((self.seen.get(n) or {}).get('asked') or 0)
-                if n in self.busy or not (force or age >= EVERY or new and age >= SOON):
+                asked = (self.seen.get(n) or {}).get('asked') or 0
+                if n in self.busy or (not force and now - asked < SOON):
+                    continue
+                tried = self.tried.get(n, set())
+            here = _chat_folders(m)
+            if not force and now - asked < EVERY:
+                candidates = here - tried
+                if not candidates:
+                    continue
+                table = self.table()
+                if all(self.project_of(n, f, table) is not None for f in candidates):
+                    continue
+            with self.lock:
+                if n in self.busy or (not force and ((self.seen.get(n) or {}).get('asked') or 0) != asked):
                     continue
                 self.busy.add(n)
-            self.tried[n] = here
+                self.tried[n] = here
             t = threading.Thread(target=self._refresh_one, args=(n,), daemon=True)
             try:
                 t.start()

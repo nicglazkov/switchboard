@@ -1970,15 +1970,22 @@ pub fn normalize(raw: &ApiSessions, fetched_at: f64) -> Snapshot {
                     // An older home could turn a reminder into a waiting chat, or tag a real question
                     // with its id. Ignore only the synthetic wait and keep genuine questions usable.
                     let mut clean;
-                    let s = if s.ask.as_ref().is_some_and(|a| a.todo.is_some()) {
+                    let s = if s.ask.as_ref().is_some_and(|a| a.todo.is_some() || a.source.as_deref() == Some("todo")) {
                         clean = s.clone();
                         if s.ask.as_ref().and_then(|a| a.source.as_deref()) == Some("todo") {
                             clean.ask = None;
-                            if clean.needs.as_deref() == s.ask.as_ref().and_then(|a| a.summary.as_deref()) {
+                            let summary = s.ask.as_ref().and_then(|a| a.summary.as_deref());
+                            if clean.needs.as_deref().map(str::trim) == summary.map(str::trim) {
                                 clean.needs = None;
                             }
-                            if clean.needs.is_none() && s.status.as_deref() != Some("waiting") && s.asks.is_empty() && s.held != Some(true) {
-                                clean.activity = Some("quiet".into());
+                            if clean.needs.is_none()
+                                && matches!(s.activity.as_deref(), Some("needs" | "parked"))
+                                && s.status.as_deref() != Some("waiting")
+                                && s.asks.is_empty()
+                                && s.held != Some(true)
+                            {
+                                // Recompute from the real status, including a running turn.
+                                clean.activity = None;
                             }
                         } else if let Some(ask) = &mut clean.ask {
                             ask.todo = None;
@@ -2896,6 +2903,25 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_reminder_without_an_id_does_not_hide_a_running_turn() {
+        let raw: ApiSessions = serde_json::from_value(serde_json::json!({
+            "machines": [{"name": "studio", "sessions": [
+                {"sid": "a", "activity": "needs", "status": "busy", "active": NOW,
+                 "needs": " Task ", "ask": {"source": "todo", "summary": "Task"}},
+                {"sid": "b", "activity": "working", "status": "idle",
+                 "ask": {"source": "todo", "todo": "1", "summary": "Task"}}
+            ]}]
+        }))
+        .unwrap();
+        let snap = normalize(&raw, NOW);
+        for key in ["studio:a", "studio:b"] {
+            let row = snap.session(key).unwrap();
+            assert!(row.ask.is_none() && row.needs.is_none());
+            assert_eq!(row.activity, Activity::Working);
+        }
+    }
+
+    #[test]
     fn an_old_checklist_cannot_make_a_chat_wait_or_hide_a_real_question() {
         let mut raw: ApiSessions = serde_json::from_value(serde_json::json!({
             "features": ["todo"], "machines": [{"name": "studio", "sessions": [
@@ -2904,7 +2930,8 @@ mod tests {
                 {"sid": "b", "activity": "needs", "status": "waiting",
                  "ask": {"kind": "open", "summary": "Choose", "todo": "2"}}
             ]}]
-        })).unwrap();
+        }))
+        .unwrap();
         let snap = normalize(&raw, NOW);
         let a = snap.session("studio:a").unwrap();
         assert!(a.todo.is_none() && a.ask.is_none() && a.needs.is_none() && !a.waiting);

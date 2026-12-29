@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 import durable
+import fleet
 from syncfiles import scan_secret
 
 
@@ -361,10 +362,17 @@ class Failover:
     def _token(fid, side):
         return hashlib.sha256((fid + side).encode()).hexdigest()[:32]
 
-    def _queue_release(self, fork, side):
-        target = dict(machine=fork[side + '_machine'], folder=fork.get(side + '_folder') or '')
+    def _queue_release(self, fork, side, reinstalled=False):
+        # A retry or choosing a copy cannot undo a receipt. Only a guard
+        # installed by a concurrent reconnect can make that receipt stale.
+        if not reinstalled and fork.get(side + '_release_confirmed'):
+            return
+        target = dict(machine=fork[side + '_machine'], folder=fork.get(side + '_guard_folder') or fork.get(side + '_folder') or '')
         if side == 'orig':
             target['sid'] = fork['orig_sid']
+        if fork.get(side + '_released'):
+            target.update(fork_id=fork['id'], side=side)
+            fork.pop(side + '_release_confirmed', None)
         self.data['releases'][self._token(fork['id'], side)] = target
 
     def release_guard(self, body):
@@ -374,17 +382,20 @@ class Failover:
         with self.lock:
             self.mem.need()
             with self.mem.change(lambda: self.data):
+                matched = None
                 for fork in self.data['forks'].values():
+                    if body.get('fork_id') is not None and body['fork_id'] != fork['id']:
+                        continue
                     for side in ('orig', 'dst'):
                         if (fork.get(side + '_machine'), fork.get(side + '_sid')) == (machine, sid):
-                            self._queue_release(fork, side)
+                            matched = fork['id']
                             fork[side + '_released'] = True
-                            line = f" Direct pushes from {fork[side + '_label']} are not paused."
-                            if line not in fork['warning']:
-                                fork['warning'] += line
+                            self._queue_release(fork, side)
         self._release()
         self.app.bump()
-        return {'ok': True}
+        with self.lock:
+            current = self.data['forks'].get(matched)
+            return {'ok': matched is not None, 'fork': dict(current) if current else None}
 
     def reconnect(self):
         if not self.reconnecting.acquire(False):
@@ -409,6 +420,8 @@ class Failover:
                         if not result.get('ok') or type(result.get('paused')) is not bool:
                             continue
                         paused = result['paused']
+                        if paused and isinstance(result.get('folder'), str) and result['folder']:
+                            f['orig_guard_folder'] = result['folder']
                     except Exception:
                         continue
                 with self.lock:
@@ -418,8 +431,10 @@ class Failover:
                             self._queue_release(f, 'orig')
                         continue
                     with self.mem.change(lambda: self.data):
+                        if f.get('orig_guard_folder'):
+                            current['orig_guard_folder'] = f['orig_guard_folder']
                         if current.get('orig_released') or current['state'] == 'resolved':
-                            self._queue_release(current, 'orig')
+                            self._queue_release(current, 'orig', reinstalled=paused)
                         if current['state'] == 'resolved':
                             continue
                         current.update(orig_woke=True, woke_at=self.app.clock())
@@ -448,10 +463,17 @@ class Failover:
                     if not target.get('sid'):
                         continue
                     result = self.app._call(m, dict(req, sid=target['sid']), timeout=8)
-                if result.get('ok'):
+                if result.get('ok') and result.get('paused') is not True:
                     with self.lock:
+                        if self.data['releases'].get(token) is not target:
+                            continue
+                        fork = self.data['forks'].get(target.get('fork_id'))
                         with self.mem.change(lambda: self.data):
                             self.data['releases'].pop(token, None)
+                            if fork and result.get('paused') is False:
+                                fork[target['side'] + '_release_confirmed'] = True
+                    if fork:
+                        self.app.bump()
             except Exception:
                 continue
 
@@ -677,7 +699,9 @@ class Failover:
 
     def _pick_destination(self, orig_machine, ckpt, requested_dst=None):
         def ready(m):
-            return self._has_snap(m) and {'start_id'}.issubset(self._state(m).get('features') or ())
+            state = self._state(m)
+            return (self._has_snap(m) and 'start_id' in (state.get('features') or ())
+                    and fleet.allows_start(state, ckpt.get('agent') or 'claude'))
 
         if requested_dst:
             dst = self.app._machine(requested_dst)
@@ -685,6 +709,8 @@ class Failover:
                 raise self.HttpError(400, 'Choose a different computer to carry on.')
             if not self._has_snap(dst):
                 raise self.HttpError(409, f'{self._label(dst)} is offline or needs an update to carry on.')
+            if not fleet.allows_start(self._state(dst), ckpt.get('agent') or 'claude'):
+                raise self.HttpError(409, f'{self._label(dst)} cannot start this agent. Choose another computer.')
             return dst, self._resolve_dst_folder(dst, ckpt)
 
         # Prefer an online computer that already has a copy of the same project
@@ -906,6 +932,9 @@ class Failover:
         }
         saved = False
         try:
+            state = self._state(dst)
+            if 'start_id' not in (state.get('features') or ()) or not fleet.allows_start(state, ckpt.get('agent') or 'claude'):
+                raise self.HttpError(409, f'{self._label(dst)} can no longer start this chat.')
             if self._online(orig) and (not self._session_row(orig, sid) or self._is_mid_step(orig, sid)):
                 raise self.HttpError(409, 'The original chat may be working. Check it before carrying on.')
             with self.lock:

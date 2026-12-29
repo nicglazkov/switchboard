@@ -1,5 +1,8 @@
 """Checks on the release inputs. No installer runs here."""
 from pathlib import Path
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 
@@ -8,6 +11,72 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def source(path):
     return (ROOT / path).read_text(encoding='utf-8')
+
+
+@unittest.skipUnless(shutil.which('bash'), 'Bash required')
+class ReleaseRetries(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.work = Path(temp.name)
+
+    def shell(self, script):
+        return subprocess.run(['bash', '-euc', """
+W=. LOGS=. DRY=0 V=1.2.3
+stop() { exit 1; }
+sha() { cat "$1"; }
+""" + script], cwd=self.work, capture_output=True, text=True)
+
+    def test_missing_windows_receipt_stops_the_build(self):
+        receipt = self.work / 'dist/Switchboard-windows.zip.build'
+        receipt.parent.mkdir()
+        receipt.write_text('old')
+        script = source('native/scripts/build-windows.sh')
+        copy = script.split(' dist/Switchboard-windows.zip\n', 1)[1].split('scp -q "$H:$D/dist/switchboard-node.exe"', 1)[0]
+        result = self.shell('H=host D=dir\nscp() { return 42; }\n' + copy)
+        self.assertEqual(result.returncode, 42, result.stderr)
+        self.assertFalse(receipt.exists())
+
+    def release(self, name='release.sh'):
+        path = ROOT / 'scripts/agents/release' / name
+        if not path.exists():
+            self.skipTest('private release script absent')
+        return path.read_text(encoding='utf-8')
+
+    def test_retry_certifies_only_the_manifest_it_started_with(self):
+        script = self.release()
+        start = script.rsplit('mkdir -p "$W" "$LOGS"\n', 1)[1].split('again=(', 1)[0]
+        passed = script[script.index('passed() {'):script.index('# A script of ours')]
+        for step in ('check', 'try', 'symbols', 'updates', 'rehearse'):
+            with self.subTest(step=step):
+                stamp = self.work / ('passed-' + step)
+                begin = passed + 'STEP=' + step + '\necho old > release.sha256\n' + start
+                ok = self.shell(begin + 'passed "$STEP"')
+                self.assertEqual(ok.returncode, 0, ok.stderr)
+                self.assertEqual(stamp.read_text(), 'old\n')
+                changed = self.shell(begin + 'echo new > release.sha256\npassed "$STEP"')
+                self.assertEqual(changed.returncode, 1, changed.stderr)
+                self.assertFalse(stamp.exists())
+        self.assertLess(script.index('bash -n "$W/update-mac.sh"'), script.index('passed updates'))
+        self.assertLess(script.index('cat "$W/passed-updates"'), script.index('  run scp -q "$OUT/switchboard-node.exe"'))
+
+    def test_longer_version_does_not_pass_platform_checks(self):
+        script = self.release()
+        windows = next(line for line in script.splitlines() if 'a Windows file has another version' in line)
+        linux = next(line for line in script.splitlines() if 'the Linux app has another version' in line)
+        mac = self.release('on-mac.sh').split('for a in "Switchboard"', 1)[0].split('version() {', 1)[1]
+        helpers = self.release('on-linux.sh').split('for b in switchboard-node-linux', 1)[1].split('export HOME=', 1)[0]
+        for version, expected in [('1.2.3', 0), ('1.2.30', 1)]:
+            for setup, node in [(version, '1.2.3'), ('1.2.3', version)]:
+                (self.work / 'try-windows.log').write_text(f'{setup}\nswitchboard-node {node}\n')
+                self.assertEqual(self.shell(windows).returncode, expected)
+            (self.work / 'try-app.log').write_text('Switchboard ' + version + '\n')
+            self.assertEqual(self.shell(linux).returncode, expected)
+            stub = 'no() { exit 1; }\nfake() { echo "Switchboard ' + version + '"; }\n'
+            self.assertEqual(self.shell(stub + 'version() {' + mac + 'version fake').returncode, expected)
+            stub += 'helper() { echo "${b%-linux} ' + version + '"; }\n'
+            self.assertEqual(self.shell(stub + 'for b in switchboard-node-linux' +
+                                        helpers.replace('/p/$b --version', 'helper --version')).returncode, expected)
 
 
 class ReleaseInputs(unittest.TestCase):

@@ -4,7 +4,7 @@ This folder holds the machine-checked description of Switchboard's server HTTP A
 
 ## Files
 
-- `schema.json` -- Every `/api/*` route extracted from `server/*.py`, the top-level response fields and types captured from live in-process server calls, and the client wire field contracts checked for Rust (`sb-core`), Swift (`ios/Shared/Core`), and Kotlin (`android-native/core`).
+- `schema.json` -- Every `/api/*` route extracted from `server/*.py`, the top-level response fields and types captured from live in-process server calls, and the client wire field contracts checked for Rust (`sb-core`), Swift and Kotlin. The phone clients are outside the public repository.
 - `fixtures.json` -- Made-up data covering every chat and computer state (`waiting`, `busy`, `warm`, `cold`, `stalled`, `held`, `stopped`, `sub`, `offline`, `shared_files`, `project_notes`, and standard errors) for UI design work.
 
 ## Coverage

@@ -241,8 +241,8 @@ it in **Settings** too.
 - A Mac's helper can't start a connection to a local network address unless macOS lets it use the local
   network. Give a Mac the relay's public or Tailscale address, not an address on your home network.
 - A Windows home computer needs the hub for keys. The hub is installed on Windows only from a copy of
-  Switchboard that carries it. The desktop app can't switch keys on for a Windows home computer, and shows the
-  PowerShell command to run in its place. See [Install Switchboard](../install.md#a-windows-server).
+  Switchboard that carries it. For a standard installation, link the PC to its own server before turning keys on.
+  For a manual installation, use the PowerShell command. See [Install Switchboard](../install.md#a-windows-server).
 - A computer pairs with one home computer. To move it to another, pair it again there.
 
 ## Troubleshooting

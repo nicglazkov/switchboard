@@ -3,6 +3,57 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.56 (2026-12-29)
+
+### Added
+
+- Android: A chat stopped by a plan limit can continue by itself after the reset.
+- Android: You can start a sub-chat from a chat, read what each model is good at, and choose which notifications you get.
+- Android: Auto shows which computer a new chat goes to and why.
+- Android: Prepare a project on a computer, hand it over when a computer goes to sleep, and run a big job with several agents.
+- Android: Choose how Codex asks before it acts, switch a chat to another agent, and pick from the same color sets as on iPhone.
+- Android: Retry a picture that didn’t upload.
+- Android: Attach several files at once to a new chat, send it with Enter on a keyboard, and open one with Control, Shift and J.
+
+### Changed
+
+- With one computer, the apps no longer repeat its name everywhere.
+- The home computer does less work each time it refreshes the list of chats.
+- Quiet chats in History and a computer’s settings load faster.
+- iPhone: Setup shows a small picture for each step.
+- Android: The microphone and spoken answers recover better when the phone’s speech service stops halfway.
+- Voice shows exactly what the chat received and answered, code included.
+- A message that takes longer than usual says what it’s waiting for, on every screen.
+- Setup and the installers say what is missing and what to do next. Adding a computer no longer asks for Claude Code first.
+
+### Fixed
+
+- If a computer disconnects before your message goes out, Switchboard retries when it reconnects. If the message may have arrived, check the chat before sending it again.
+- A message set to wait for a quiet chat no longer holds back the ones you send after it.
+- Quick chat remembers the last model you used with Google’s agent.
+- A picture pasted while a chat is starting again reaches the chat.
+- A closed or stopped terminal says so when a paste couldn’t go in.
+- Releasing a push guard says for each copy whether it’s confirmed.
+- Files whose names differ only in how an accent is stored no longer overwrite each other when work moves to a Mac.
+- Windows: Codex installed with npm can start chats.
+- Uninstalling leaves files alone that only look like Switchboard’s own.
+- Switching to another home computer no longer leaves lists or notices from the first one on screen.
+- Files work with Auto in More options.
+- Voice: A long story you’re dictating stays open when the connection drops.
+- iPhone: A chat keeps its place after a voice call and while a message is being sent.
+- Settings you turned off stay off after an update from a very old version.
+- Windows: Setup no longer needs OpenSSH when computers are linked with a code.
+- A chat that couldn’t start says why, such as a full disk, a missing folder or an expired sign-in.
+- iPhone: Table cells with several lines, long lists, wide changes and tall pictures show in full, and long chat titles wrap.
+- iPhone: A chat no longer jumps to the end while you scroll.
+- Windows: If installing the home computer fails, your choice to start it at sign-in is put back.
+- A failed update shows up again after you chose Later, and a restart only counts as done once the server really restarted.
+- An answer to a question no longer looks undelivered after it went through.
+- iPhone and Android: If a permission opens while your message is being typed into a terminal, the message is held back and never answers it.
+- A picture pasted on the desktop goes straight into your message while the chat is still starting.
+- Android: Turning off a kind of notification also removes the ones already showing.
+- Moving a chat to another computer skips computers that can’t run its agent.
+
 ## 0.9.55 (2026-12-29)
 
 ### Added

@@ -31,11 +31,12 @@ impl SettingsView {
     pub(super) fn phones_load(&mut self, cx: &mut Context<Self>) {
         self.phones.ticket += 1;
         let ticket = self.phones.ticket;
-        let core = self.app.read(cx).core.clone();
+        let epoch = self.machine_home;
+        let core = self.app.read(cx).page_core.clone();
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.unpaired_phones() }).await;
             let _ = this.update(cx, |v, cx| {
-                if v.phones.ticket != ticket {
+                if epoch != v.app.read(cx).prefs_epoch || v.phones.ticket != ticket {
                     return;
                 }
                 match res {
@@ -59,11 +60,15 @@ impl SettingsView {
         self.phones.removing = Some(id.clone());
         self.phones.error = None;
         cx.notify();
-        let core = self.app.read(cx).core.clone();
+        let epoch = self.machine_home;
+        let core = self.app.read(cx).page_core.clone();
         cx.spawn(async move |this, cx| {
             let id2 = id.clone();
             let res = cx.background_executor().spawn(async move { core.remove_phone(&id2) }).await;
             let _ = this.update(cx, |v, cx| {
+                if epoch != v.app.read(cx).prefs_epoch {
+                    return;
+                }
                 v.phones.removing = None;
                 match res {
                     Ok(()) => {
@@ -102,6 +107,7 @@ impl SettingsView {
     }
 
     fn phones_row(&self, t: &Theme, p: &PushPhone, i: usize, cx: &Context<Self>) -> AnyElement {
+        let epoch = self.machine_home;
         let ctl = if self.phones.confirm.as_deref() == Some(p.id.as_str()) {
             let busy = self.phones.removing.as_deref() == Some(p.id.as_str());
             let id = p.id.clone();
@@ -109,7 +115,11 @@ impl SettingsView {
                 .text_color(t.bad)
                 .when(busy, |d| d.opacity(0.6))
                 .child(if busy { "Removing" } else { "Remove registration" })
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.phones_remove(id.clone(), cx)));
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if epoch == this.app.read(cx).prefs_epoch {
+                        this.phones_remove(id.clone(), cx);
+                    }
+                }));
             let no = ui::ghost(t, SharedString::from(format!("st-ph-no-{i}")), Some("Cancel"), None)
                 .h(crate::ui::font(28.))
                 .px(px(8.))
@@ -124,6 +134,9 @@ impl SettingsView {
                 .h(crate::ui::font(28.))
                 .px(px(8.))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if epoch != this.app.read(cx).prefs_epoch {
+                        return;
+                    }
                     this.phones.confirm = Some(id.clone());
                     this.phones.error = None;
                     cx.notify();
@@ -132,4 +145,41 @@ impl SettingsView {
         };
         Self::crow(t, p.name.clone(), Some(p.line.clone()), Some(ctl))
     }
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn changing_home_clears_phone_rows_and_confirmation(cx: &mut gpui::TestAppContext) {
+    let w = super::view_tests::settings(super::Section::Notifications, cx);
+    w.update(cx, |v, _, cx| {
+        v.phones.list.push(PushPhone { id: "old".into(), name: "Old".into(), line: String::new() });
+        v.phones.confirm = Some("old".into());
+        v.phones.removing = Some("old".into());
+        v.app.update(cx, |s, cx| {
+            s.prefs_epoch += 1;
+            cx.notify();
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    w.update(cx, |v, _, _| {
+        assert!(v.phones.list.iter().all(|p| p.id != "old"));
+        assert!(v.phones.confirm.is_none() && v.phones.removing.is_none());
+        assert!(v.phones.ticket > 0);
+    })
+    .unwrap();
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn phone_removal_uses_the_selected_home(cx: &mut gpui::TestAppContext) {
+    let w = super::view_tests::settings(super::Section::Notifications, cx);
+    w.update(cx, |v, _, cx| {
+        v.app.update(cx, |s, _| s.page_core = crate::state::core_for_test(|_| r#"{"ok":true}"#));
+        v.phones.list.push(PushPhone { id: "old".into(), name: "Old".into(), line: String::new() });
+        v.phones_remove("old".into(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    w.read_with(cx, |v, _| assert!(v.phones.list.is_empty() && v.phones.error.is_none())).unwrap();
 }

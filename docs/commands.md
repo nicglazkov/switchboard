@@ -126,8 +126,7 @@ curl -fsSL https://github.com/nicglazkov/switchboard/releases/latest/download/ge
 To pass flags to a piped script, add `-s --` after `bash`, then the flags.
 
 - `--kit URL|FILE`: the kit to install. The default is `SWITCHBOARD_KIT_URL` when that is set, or the address
-  written into the copy of `get-server.sh` you run. The copy in the newest release has none written in, so pass
-  `--kit` as shown.
+  written into the copy of `get-server.sh` you run. Pass `--kit` as shown to choose the release kit explicitly.
 - `--sha256 HEX`: the SHA-256 the kit must have. The default is the `.sha256` file beside the kit, when there is
   one.
 - Any other flag is passed on to `install-server.sh`.
@@ -228,7 +227,7 @@ a PowerShell form.
 - `--server ADDR` (`-Server`): the home computer's address or name.
 - `--code CODE` (`-Code`): the one-time code. With a code, the installer also installs `switchboard-node`.
 - `--pair CODE-OR-LINK` (`-Pair`): pairs the computer by device key. Needs `--node` or `--server`, and can't be
-  used with `--code`.
+  used with `--code`. For a standalone script without a server, supply the helper too with `--sb` or `-Sb`. See [commands from the kit](install.md#add-a-computer-with-a-code-or-a-link).
 - `--relay URL` (`-Relay`): the relay to use with `--pair`.
 - `--ssh-key "KEY"` (`-SshKey`): lets the home computer in over ssh with this public key, limited to the helper.
   It's refused when the path of the helper or its Python has a `$`, a `%`, a backtick or a curly quote in it. Use `--code` there.

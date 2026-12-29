@@ -63,7 +63,7 @@ tab. Remove asks first, and can delete the account's folder too.
    Compute. Antigravity, OpenCode and GitHub Copilot have one sign-in for each computer and no accounts to name, so Next
    goes on in [Install & sign in](#install-and-sign-in-on-your-computers).
 2. Name the account and pick one of eight colors. "Default" is taken by the default account. With more than one computer, pick the one it goes on. A Codex
-   account can only go on a computer that runs Codex chats, so not on Windows. A computer that can't take the account is
+   account needs a computer that runs Codex chats. If a Windows PC needs an update, update Switchboard there. A computer that can't take the account is
    listed with the reason. If the agent isn't on the computer you picked, the window shows the command that installs it and an
    Install button. A name can be used once on each computer, so the same
    account goes on a second computer by the same name.

@@ -9,6 +9,26 @@ DESKTOP = ROOT / 'native' / 'crates' / 'sb-desktop' / 'src'
 
 
 class Views(unittest.TestCase):
+    def test_machine_details_start_both_reads_without_waiting_for_either(self):
+        view = (DESKTOP / 'settings.rs').read_text(encoding='utf-8')
+        body = view.split('    fn load_machine(', 1)[1].split('\n    }', 1)[0]
+        tasks = body.split('cx.spawn(')[1:]
+        self.assertEqual(len(tasks), 2)
+        for method in ('machine_caps', 'machine_mcp'):
+            self.assertEqual(body.count(method + '('), 1)
+            task, = [t for t in tasks if method + '(' in t]
+            self.assertNotIn('.await', task.split(method, 1)[0])
+            self.assertIn('epoch != v.app.read(cx).prefs_epoch', task)
+
+    @unittest.skipUnless((IOS / 'Model/AppModel.swift').is_file(), 'iOS sources are absent from this export')
+    def test_phone_pressure_releases_old_conversations_and_pictures(self):
+        root = (IOS / 'RootView.swift').read_text(encoding='utf-8')
+        self.assertIn('model.releaseCaches()', root.split('didReceiveMemoryWarningNotification', 1)[1].split('}', 1)[0])
+        model = (IOS / 'Model/AppModel.swift').read_text(encoding='utf-8')
+        cleanup = model.split('func releaseCaches()', 1)[1].split('\n    }', 1)[0]
+        for action in ('TranscriptCache.clear()', 'releaseImages()', 'releasePreviews()', 'cachedHistory.removeAll()'):
+            self.assertIn(action, cleanup)
+
     @unittest.skipUnless((IOS / 'V4/V4Entries.swift').is_file(), 'iOS sources are absent from this export')
     def test_table_width_scan_is_outside_the_row_loop(self):
         block = (IOS / 'V4/V4Entries.swift').read_text(encoding='utf-8').split('struct TableBlock:', 1)[1]

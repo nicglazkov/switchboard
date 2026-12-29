@@ -306,13 +306,39 @@ class ModeRouteTest(unittest.TestCase):
         self.app = app_for(self.cfg, clock=lambda: self.now[0])
         self.app.cfg_dir = self.d / 'cfg'
         self.restarts = []
-        for name, value in (('why_not', lambda m=None: None), ('stuck', lambda m=None: None), ('restart', lambda: self.restarts.append(1) or {'ok': True})):
+        winhome = mock.Mock()
+        winhome.installed.return_value = True
+        winhome.shell.return_value = ['powershell']
+        for name, value in (('why_not', lambda m=None: None), ('stuck', lambda m=None: None),
+                            ('detach', lambda *args: self.restarts.append(1)), ('winhome', winhome)):
             p = mock.patch.object(serverctl, name, value)
             p.start()
             self.addCleanup(p.stop)
 
     def mode(self):
         return keys.read_mode(self.d / 'cfg' / 'server.json')
+
+    def test_unverified_windows_tasks_leave_the_saved_mode_alone(self):
+        with mock.patch.object(serverctl.sys, 'platform', 'win32'):
+            serverctl.winhome.login.return_value = None
+            with self.assertRaisesRegex(server.HttpError, 'sign-in tasks'):
+                self.app.post('/api/keys/mode', {'keys': 'off'})
+        self.assertEqual((self.mode(), self.restarts), ('both', []))
+
+    def test_failed_restart_launch_restores_the_saved_mode_and_discovery(self):
+        with mock.patch.object(serverctl, 'detach', side_effect=PermissionError('cannot start')), \
+                mock.patch.object(server, 'unannounce') as stop, mock.patch.object(server, 'announce') as resume:
+            with self.assertRaisesRegex(server.HttpError, 'restored'):
+                self.app.post('/api/keys/mode', {'keys': 'only', 'force': True})
+        self.assertEqual(self.mode(), 'both')
+        stop.assert_called_once_with()
+        resume.assert_called_once_with(self.cfg)
+
+    def test_uncertain_restart_does_not_rewrite_the_setting(self):
+        with mock.patch.object(serverctl, 'detach', side_effect=subprocess.TimeoutExpired('systemd-run', 20)):
+            with self.assertRaisesRegex(server.HttpError, 'Check whether'):
+                self.app.post('/api/keys/mode', {'keys': 'off'})
+        self.assertEqual(self.mode(), 'off')
 
     def test_off_and_back_on(self):
         self.assertEqual(self.app.post('/api/keys/mode', {'keys': 'off'}), {'ok': True, 'keys': 'off', 'restarting': True})
@@ -415,7 +441,12 @@ class ModeRouteTest(unittest.TestCase):
                 self.app.post('/api/keys/mode', {'keys': 'both'})
         self.assertEqual(e.exception.code, 409)
         self.assertIn('Keys need switchboard-node on this home computer', str(e.exception))
-        self.assertEqual(e.exception.extra, {'command': 'switchboard link'})
+        with mock.patch.object(nodes, 'node_status', side_effect=OSError('not reachable')):
+            for mode, expected in [('systemd', 'switchboard link'),
+                                   ('windows', r'& "$env:LOCALAPPDATA\Switchboard\switchboard.ps1" link')]:
+                with mock.patch.object(serverctl, 'mode', return_value=mode), self.assertRaises(server.HttpError) as missing:
+                    self.app.post('/api/keys/mode', {'keys': 'both'})
+                self.assertEqual(missing.exception.extra, {'command': expected})
         self.assertEqual((self.mode(), self.restarts), ('off', []))
         # a node that answers "keys are off" is a node: that is what it says until the mode changes
         self.control.fail = (503, {'ok': False, 'error': 'Keys are off on this computer.', 'kind': 'off'})
@@ -427,7 +458,7 @@ class ModeRouteTest(unittest.TestCase):
         self.control.devices[1]['last_seen'] = NOW
         self.now[0] += 8 * DAY
         with mock.patch.object(server, 'unannounce', lambda: order.append('unannounce')), \
-                mock.patch.object(serverctl, 'restart', lambda: order.append('restart')):
+                mock.patch.object(serverctl, 'detach', lambda *args: order.append('restart')):
             self.app.post('/api/keys/mode', {'keys': 'only'})
             self.assertEqual(order, ['unannounce', 'restart'])
             self.app.server_cfg = quiet(server.ServerConfig, self.d / 'cfg', self.d / 'state')[0]

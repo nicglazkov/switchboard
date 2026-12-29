@@ -45,15 +45,13 @@ STUBS = {
 for f in Switchboard-linux-x86_64 Switchboard-linux-x86_64.deb switchboard-node-linux switchboard-hub-linux; do echo "$f ${LEAK:-}" > dist/$f; done
 printf %s "$SB_BUILD" > dist/Switchboard-linux-x86_64.build
 set -- dist/Switchboard-linux-x86_64.tar.gz x''' + KIT_TAR,
-    'native/scripts/build-mac.sh': NOTE + r'''
+    'native/scripts/build-dmg.sh': NOTE + r'''
 echo "easy: lowest priority, 5 cores"; echo "easy: waiting for the build Mac, its load is 31.20, over 15"
 echo "easy: the build Mac is free, going on"; echo "until ${SB_MAC_EASY_UNTIL:-none}."
 python3 -c "
 import zipfile
 with zipfile.ZipFile('dist/Switchboard-mac.zip', 'w') as z: z.writestr('S.app/server-kit/python/p', 'x')"
-printf %s "$SB_BUILD" > dist/Switchboard-mac.zip.build; echo node > dist/switchboard-node-mac; echo hub > dist/switchboard-hub-mac''',
-    'native/scripts/build-dmg.sh': NOTE + r'''
-echo "until ${SB_MAC_EASY_UNTIL:-none}."
+printf %s "$SB_BUILD" > dist/Switchboard-mac.zip.build; echo node > dist/switchboard-node-mac; echo hub > dist/switchboard-hub-mac
 [ "${SB_SIGN_STEP:-}" = sign ] || echo "aa  app ${LEAK:-}" > dist/unsigned-mac.sha256
 for f in Switchboard-1.2.3.dmg switchboard-node-mac switchboard-hub-mac; do echo "$f$S" > dist/$f; done
 if [ -n "${SB_SIGN_IDENTITY:-}" ]; then
@@ -72,7 +70,10 @@ printf %s "$SB_BUILD" > dist/Switchboard-windows.zip.build''',
     'scripts/install/pack-server-kit.sh': NOTE + r'''
 mkdir -p ../dist/server-kit; cd ../dist/server-kit; echo get > get-server.sh; echo sum > switchboard-server-kit.tar.gz.sha256
 set -- switchboard-server-kit.tar.gz "$(cat ../../native/dist/switchboard-node-* | tr '\n' ' ')"''' + KIT_TAR,
-    'native/scripts/publish.sh': NOTE,
+    'native/scripts/publish.sh': NOTE + r'''
+test -f "$SB_BUDGET_PACKAGES/Switchboard-mac.zip" || exit 1
+test "$SB_BUDGET_LAST" = "$SB_RELEASE_DIR/published-budget.json"
+''',
 }
 CHANGELOG_PY = '''import sys
 REPO = 'https://github.com/example/public'
@@ -291,7 +292,7 @@ if '--snapshot' in sys.argv:
         self.real_settings()  # even with every key there
         said = self.release()
         calls = self.called()
-        self.assertEqual([c.split()[0] for c in calls], ['fmt', 'build-linux.sh', 'build-mac.sh', 'build-dmg.sh',
+        self.assertEqual([c.split()[0] for c in calls], ['fmt', 'build-linux.sh', 'build-dmg.sh',
                                                          'build-windows.sh', 'pack-server-kit.sh'])
         for c in calls[1:]:
             self.assertIn('sign= key= publish= python=1', c)
@@ -319,7 +320,7 @@ if '--snapshot' in sys.argv:
         self.assertRegex(said, r"(?m)^ {9}\d\d:\d\d the build Mac is free, going on$")
         self.assertNotIn('priority', said)
         until = re.findall(r'(?m)^until (\d+)\.$', (self.folder('practice-mac') / 'logs/mac.log').read_text())
-        self.assertEqual((len(until), len(set(until))), (2, 1))
+        self.assertEqual((len(until), len(set(until))), (1, 1))
         self.assertAlmostEqual(int(until[0]) - before, 4 * 3600, delta=60)
 
     def test_only_linux(self):
@@ -587,7 +588,7 @@ if '--snapshot' in sys.argv:
     def test_a_tag_that_is_there_already_on_another_commit_stops_it(self):
         self.real_settings()
         self.approve('1.2.3', '--versions', '1.2.3')
-        self.git('tag', 'v1.2.3', 'main', cwd=self.public)
+        self.git('-c', 'tag.gpgsign=false', 'tag', 'v1.2.3', 'main', cwd=self.public)
         self.assertIn('the tag v1.2.3 is there already', self.release('--real', code=1))
         self.assertFalse([c for c in self.called() if c.startswith('gh create')])
 

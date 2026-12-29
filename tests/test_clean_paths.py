@@ -81,6 +81,18 @@ class CleanPathsTest(unittest.TestCase):
 
 
 class EveryReleaseBuildTest(unittest.TestCase):
+    def test_builds_reuse_target_and_keep_installer_separate(self):
+        windows = (SCRIPTS / 'remote/windows-build.ps1').read_text()
+        self.assertIn("CARGO_TARGET_DIR = Join-Path $root 'target'", windows)
+        self.assertIn("CARGO_PROFILE_RELEASE_LTO = 'thin'", windows)
+        self.assertIn("CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '8'", windows)
+        builds = re.findall(r'^\s*cargo build --config \$cleanPaths --release --locked -q (.+)$', windows, re.M)
+        self.assertEqual(builds, ['-p sb-node -p sb-hub -p sb-desktop', '-p sb-install'])
+        self.assertIn('CARGO_TARGET_DIR="$PWD/target"', (SCRIPTS / 'remote/linux-build.sh').read_text())
+        dmg = (SCRIPTS / 'build-dmg.sh').read_text()
+        self.assertIn('Switchboard-mac.zip.build', dmg)
+        self.assertIn('native/dist/symbols/', dmg)
+
     def test_native_dependencies_remap_release_folders(self):
         for file in ('remote/linux-build.sh', 'remote/mac-build.sh', 'remote/mac-dmg.sh',
                      'build-mobile-ios.sh', 'build-mobile-android.sh'):

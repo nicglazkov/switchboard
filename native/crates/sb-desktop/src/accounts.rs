@@ -202,8 +202,23 @@ impl AccountsView {
         let app = crate::state::app(cx);
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Work"));
         let tie = cx.new(|cx| InputState::new(window, cx).placeholder("/Users/you/work"));
+        let mut home = app.read(cx).prefs_epoch;
         let subs = vec![
-            cx.observe(&app, |_, _, cx| cx.notify()),
+            cx.observe_in(&app, window, move |v, app, window, cx| {
+                let epoch = app.read(cx).prefs_epoch;
+                if home != epoch {
+                    home = epoch;
+                    v.add = None;
+                    v.remove = None;
+                    v.sel = None;
+                    v.picked = false;
+                    v.tying = false;
+                    v.epoch += 1;
+                    v.tie.update(cx, |field, cx| field.set_value("", window, cx));
+                    v.name.update(cx, |field, cx| field.set_value("", window, cx));
+                }
+                cx.notify();
+            }),
             cx.subscribe(&name, |_, _, ev: &InputEvent, cx| {
                 if let InputEvent::Change = ev {
                     cx.notify();
@@ -386,7 +401,11 @@ impl AccountsView {
         let window = window.window_handle();
         let app = self.app.downgrade();
         self.app.update(cx, |s, cx| {
+            let epoch = s.prefs_epoch;
             s.account_op(body, cx, move |res, cx| {
+                if crate::state::app(cx).read(cx).prefs_epoch != epoch {
+                    return;
+                }
                 let Ok(row) = res.map(|r| r.row()) else { return };
                 let Some(row) = row else { return };
                 let a = Account {
@@ -630,6 +649,7 @@ impl Render for AccountsView {
         let t = Theme::get(cx);
         let now = AppState::now();
         let app = self.app.read(cx);
+        let checking = app.checking_accounts();
         let scale = ui::text_scale(app.settings.ui_text_scale);
         window.set_rem_size(px(16. * scale));
         app.accounts_shown.set(now);
@@ -679,6 +699,7 @@ impl Render for AccountsView {
             self.sel.as_ref().and_then(|id| accts.iter().find(|a| &a.id == id || ac::usage_key(a) == *id)).cloned();
         let w = f32::from(window.viewport_size().width);
         let (narrow, stacked) = table_layout(w / scale, sel.is_some(), self.spend);
+        let selected = sel.as_ref().map(|a| a.id.clone());
         let header = div()
             .flex_none()
             .px(px(24.))
@@ -710,9 +731,9 @@ impl Render for AccountsView {
                     .text_size(crate::ui::font(13.))
                     .child(ui::icon("relaunch", 13., t.ink2))
                     .aria_label("Check again")
-                    .child("Check again")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.app.update(cx, |s, cx| s.refresh_accounts(cx));
+                    .child(if checking { "Checking…" } else { "Check again" })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.app.update(cx, |s, cx| s.recheck_accounts(selected.clone(), cx));
                     })),
             )
             .child(
@@ -2567,7 +2588,11 @@ impl AccountsView {
                                     let key = ac::usage_key(&acct);
                                     let (left, failed) = (left.clone(), failed.clone());
                                     this.app.update(cx, |s, cx| {
+                                        let epoch = s.prefs_epoch;
                                         s.account_op(body, cx, move |res, cx| {
+                                            if crate::state::app(cx).read(cx).prefs_epoch != epoch {
+                                                return;
+                                            }
                                             if res.is_err() {
                                                 failed.set(true);
                                             }
@@ -2660,6 +2685,26 @@ mod tests {
     fn paste(v: &AccountsView, text: &str, window: &mut Window, cx: &mut Context<AccountsView>) {
         let field = v.add.as_ref().and_then(|f| f.key.clone()).expect("the key step is open");
         field.update(cx, |k, cx| k.set_value(text.to_string(), window, cx));
+    }
+
+    #[gpui::test]
+    fn switching_homes_retires_open_account_actions(cx: &mut TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(AccountsView::new);
+        w.update(cx, |v, window, cx| {
+            v.start_add(window, cx);
+            v.remove = Some(("work".into(), true));
+            v.tying = true;
+        })
+        .unwrap();
+        app.update(cx, |s, cx| {
+            s.prefs_epoch += 1;
+            cx.notify();
+        });
+        w.update(cx, |v, _, _| {
+            assert!(v.add.is_none() && v.remove.is_none() && !v.tying);
+        })
+        .unwrap();
     }
 
     #[gpui::test]

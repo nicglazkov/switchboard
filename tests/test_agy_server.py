@@ -277,6 +277,37 @@ class AgyServerTest(unittest.TestCase):
         self.addCleanup(release.set)
         return retry, waiting, release
 
+    def test_cancel_and_dispatch_of_a_waiting_turn_are_exclusive(self):
+        app = self.pickable()
+        app._drive = lambda jid: None
+        jid = self.send(app)
+        app._set(jid, step='waiting')
+        real = app._call
+        def cancel():
+            return app.post('/api/job/cancel', {'job': jid})
+        calls = []
+        def call(name, req):
+            calls.append(req['verb'])
+            with self.assertRaises(server.HttpError) as refused:
+                cancel()
+            self.assertEqual(refused.exception.code, 409)
+            return {'job': 'accepted'}
+        app._call = call
+        app._reach(jid, 'desk', app.jobs[jid]['plan']['req'])
+        self.assertEqual(calls, ['say'])
+
+        app._call = real
+        jid = self.send(app, mid='message-2')
+        app._call = call
+        app.sleep = lambda _: self.fail('Cancelled turn kept waiting')
+        app._set(jid, step='waiting')
+        cancel()
+        with self.assertRaisesRegex(server.HttpError, 'Cancelled'):
+            app._in_turn(jid)
+        with self.assertRaisesRegex(server.HttpError, 'Cancelled'):
+            app._reach(jid, 'desk', app.jobs[jid]['plan']['req'])
+        self.assertEqual(calls, ['say'])
+
     def test_a_message_never_overtakes_a_change_of_the_model(self):
         app = self.pickable()
         order, real = [], app._call
@@ -484,6 +515,22 @@ class AgyServerTest(unittest.TestCase):
 
     def send(self, app, text='more', mid='message-1', **kw):
         return app.post('/api/message', dict({'machine': 'desk', 'sid': SID, 'text': text, 'id': mid}, **kw))['job']
+
+    def test_an_ordinary_send_passes_a_deferred_acp_turn(self):
+        app = self.app()
+        self.m.features.extend(['wait_awake', 'acp_wait_awake'])
+        self.m.row['status'] = 'busy'
+        app.fleet.poll()
+        body = dict(machine='desk', sid=SID, text='Later', id='message-a', wake=False, when='idle')
+        ua = 'Mozilla/5.0 SwitchboardApp/1'
+        first = app.post('/api/message', body, ua)['job']
+        second = app.post('/api/message', dict(body, text='Now', id='message-b', wake=True), ua)['job']
+        self.wait(app, second)
+        self.assertEqual([r['text'] for r in self.m.got('say')], ['Now'])
+        self.m.row['status'] = 'idle'
+        app.fleet.poll()
+        self.wait(app, first)
+        self.assertEqual([r['text'] for r in self.m.got('say')], ['Now', 'Later'])
 
     def test_a_message_goes_there_also_while_it_works(self):
         app = self.app()

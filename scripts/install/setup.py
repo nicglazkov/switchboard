@@ -224,10 +224,16 @@ def restart_server():
     if IS_WIN:
         base = os.environ.get('SWITCHBOARD_BASE')  # a second server beside the real one
         ctl = (Path(base) if base else Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local') / 'Switchboard') / 'switchboard.ps1'
-        _run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(ctl), 'restart'], timeout=60)
-        return
-    ctl = shutil.which('switchboard') or str(Path.home() / '.local' / 'bin' / 'switchboard')
-    _run([ctl, 'restart'], timeout=60)
+        argv = ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(ctl), 'restart']
+    else:
+        installed = Path.home() / '.local' / 'bin' / 'switchboard'
+        ctl = str(installed) if installed.is_file() else shutil.which('switchboard') or str(installed)
+        argv = [ctl, 'restart']
+    # A failed restart can leave the old process answering the health check.
+    try:
+        subprocess.run(argv, capture_output=True, check=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise RuntimeError(f'The address was saved but the restart was not confirmed. To restart, run {controller()} restart') from e
 
 
 # ---------------------------------------------------------------- talking to the person
@@ -343,7 +349,7 @@ def step_connection(ask, helper=None):
 
 def step_address(api, ask, given=None):
     ask.out('\nStep 1 of 4: the server\'s address')
-    ask.out('Your phone, your browser and your other computers reach Switchboard at this address.')
+    ask.out('Choose the home address for devices that connect by address.')
     found = candidates()
     try:  # the address picked last time comes first
         before = json.loads((CFG / 'setup.json').read_text(encoding='utf-8')).get('address')
@@ -371,10 +377,9 @@ def step_address(api, ask, given=None):
         restart_server()
         api.wait_up(45)
     if keys_only():
-        ask.out(f'Keys only is still on: other devices reach this server with a key, not at this address. '
-                f'On this computer, open {LOCAL}.')
+        ask.out('Keys only is still on. Other devices need a pairing link.')
     else:
-        ask.out(f'Open Switchboard at http://{_host(address)}:{PORT} (in the iPhone app: Settings, Server).')
+        ask.out(f'Home address for the Switchboard app: {_host(address)}:{PORT}')
     (CFG / 'setup.json').write_text(json.dumps({'address': address}, indent=1))
     return address
 
@@ -432,13 +437,19 @@ def link_code(api, address, ask):
     return r['code'], lines
 
 
+def ssh_tool(argv):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, errors='replace')
+    except FileNotFoundError as e:
+        raise RuntimeError(f'{argv[0]} is missing on this computer. Install the OpenSSH client or add a computer with a code.') from e
+
+
 def ssh_key():
     """The server's key for machines reached over ssh (made once)."""
     pub = KEY.with_name(KEY.name + '.pub')
     if not pub.exists():
         KEY.parent.mkdir(mode=0o700, exist_ok=True)
-        r = subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', f'switchboard@{socket.gethostname()}', '-f', str(KEY)],
-                           capture_output=True, text=True)
+        r = ssh_tool(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', f'switchboard@{socket.gethostname()}', '-f', str(KEY)])
         if r.returncode != 0:
             raise RuntimeError(f'could not make an ssh key: {r.stderr.strip()}')
     return pub.read_text(encoding='utf-8').strip()
@@ -458,8 +469,10 @@ def ssh_lines(address, pub):
 def known_host(host):
     """Trust the machine's ssh host key the first time (ssh in the background can't ask)."""
     h = host.split('@')[-1]
-    if subprocess.run(['ssh-keygen', '-F', h], capture_output=True).returncode == 0:
+    if ssh_tool(['ssh-keygen', '-F', h]).returncode == 0:
         return
+    if not shutil.which('ssh-keyscan'):
+        raise RuntimeError('ssh-keyscan is missing on this computer. Install the OpenSSH client or add a computer with a code.')
     keys = _run(['ssh-keyscan', '-T', '5', h], timeout=15)
     if keys.strip():
         kh = Path.home() / '.ssh' / 'known_hosts'
@@ -551,13 +564,23 @@ def step_folder(api, name, ask, given=None):
     ask.out(f'{label}: new sessions start in {folder}.')
 
 
+def controller():
+    if not IS_WIN:
+        return '~/.local/bin/switchboard'
+    base = '$env:SWITCHBOARD_BASE' if os.environ.get('SWITCHBOARD_BASE') else r'$env:LOCALAPPDATA\Switchboard'
+    return rf'powershell -NoProfile -ExecutionPolicy Bypass -File "{base}\switchboard.ps1"'
+
+
+def pairing_command():
+    return controller() + ' code'
+
+
 def step_machines(api, address, ask):
     ask.out('\nStep 2 of 4: your computers')
-    ask.out('Each computer that runs Claude Code gets a small agent. A computer can link with a code (nothing to open')
-    ask.out('on it) or be reached over ssh.')
+    ask.out('A helper on each computer reports its chats. Link it with a code or use SSH (remote login).')
     if keys_only():
         ask.out('Keys only is on, so the lines below do not work from another computer. Get a code that does with: '
-                + ('switchboard.ps1' if IS_WIN else 'switchboard') + ' code')
+                + pairing_command())
     added = []
     while True:
         have = api.machines()
@@ -589,7 +612,7 @@ def step_machines(api, address, ask):
                 add_ssh(api, name, target, label)
                 ask.out(f'Added {label}.')
                 names = [name]
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             ask.out(f'That did not work: {e}')
             continue
         added += names
@@ -616,7 +639,7 @@ def say_chosen(d, ask):
         ask.out('On now:')
         for o in on:
             ask.out(f'  {o["label"]}  ({o["where"]})')
-    ask.out('To change these later, open Settings in the app or run: switchboard setup')
+    ask.out(f'To change these later, open Settings in the app or run: {controller()} setup')
 
 
 def one_option(o, i, total, picked, ask):
@@ -700,11 +723,11 @@ def step_options(api, ask):
         d = api.call('POST', '/api/setup/options', body)
     except (Stopped, KeyboardInterrupt):
         if sending:
-            ask.out('\nStopped while saving, so these may have changed. To see them, run: switchboard setup --options')
+            ask.out(f'\nStopped while saving, so these may have changed. To see them, run: {controller()} setup --options')
             return
         ask.out('\nStopped, so none of these changed.')
     except RuntimeError as e:
-        ask.out(f"Couldn't confirm the save ({e}). Check with: switchboard setup --options")
+        ask.out(f"Couldn't confirm the save ({e}). Check with: {controller()} setup --options")
         return
     ask.out('')
     say_chosen(d, ask)
@@ -724,6 +747,15 @@ def parse_set(specs):
 
 
 def main(argv=None):
+    try:
+        return run_setup(argv)
+    except (RuntimeError, OSError) as e:
+        command = controller()
+        print(f'setup: {e}. Check {command} status, then continue with {command} setup.', file=sys.stderr)
+        return 1
+
+
+def run_setup(argv=None):
     p = argparse.ArgumentParser(description='First-run setup for a Switchboard server.')
     p.add_argument('--address', help='the address devices use for this server')
     p.add_argument('--code', action='store_true', help='print a code and the lines that link a computer, then stop')
@@ -749,7 +781,8 @@ def main(argv=None):
     try:
         api.wait_up(20)
     except RuntimeError as e:
-        print(f'setup: {e}. Start it with: switchboard start', file=sys.stderr)
+        command = controller()
+        print(f'setup: {e}. Start it with: {command} start', file=sys.stderr)
         return 1
     try:
         saved = json.loads((CFG / 'setup.json').read_text(encoding='utf-8')).get('address')
@@ -763,8 +796,8 @@ def main(argv=None):
             d = api.call('POST', '/api/setup/options', chosen) if chosen else api.call('GET', '/api/setup/options')
             if a.new_options:
                 if say_new(d, ask):
-                    ask.out('You can turn it on in Settings in the app, or with: switchboard setup' if len(d['new']) == 1 else
-                            'You can turn them on in Settings in the app, or with: switchboard setup')
+                    ask.out(f'You can turn it on in Settings in the app, or with: {controller()} setup' if len(d['new']) == 1 else
+                            f'You can turn them on in Settings in the app, or with: {controller()} setup')
                     api.call('POST', '/api/setup/options', {})
             elif a.options:
                 for o in d['options']:
@@ -807,7 +840,7 @@ def main(argv=None):
     address = step_address(api, ask, a.address)
     api.host = address
     if ask.yes:
-        ask.out('\nStep 2 of 4: your computers (skipped; add them with: switchboard setup)')
+        ask.out(f'\nStep 2 of 4: your computers (skipped; add them with: {controller()} setup)')
         added = []
     else:
         added = step_machines(api, address, ask)
@@ -815,7 +848,7 @@ def main(argv=None):
     have = api.machines()
     todo = [m for m in have if m['name'] in added or not m.get('root')]
     if not have:
-        ask.out('No computers yet. Add them any time with: switchboard setup')
+        ask.out(f'No computers yet. Add them any time with: {controller()} setup')
     elif not todo:
         ask.out('Every computer has its Claude folder already.')
     for m in todo:
@@ -828,9 +861,9 @@ def main(argv=None):
             ask.out(f'{m["label"]}: {e}')
     step_options(api, ask)
     if keys_only():
-        ask.out(f'\nAll set. Open {LOCAL} in a browser on this computer.')
-        return 0
-    ask.out(f'\nAll set. Open http://{_host(address)}:{PORT} in a browser, or put {address} in the app\'s Settings.')
+        ask.out(f'\nAll set. For a pairing link to paste into the Switchboard app, run this on the home computer:\n{pairing_command()}')
+    else:
+        ask.out(f'\nAll set. In the Switchboard desktop app, choose Connect by address and enter {_host(address)}:{PORT}.')
     return 0
 
 
@@ -838,5 +871,5 @@ if __name__ == '__main__':
     try:
         sys.exit(main())
     except KeyboardInterrupt:
-        print('\nStopped. Run it again any time: switchboard setup')
+        print(f'\nStopped. Run it again any time: {controller()} setup')
         sys.exit(130)

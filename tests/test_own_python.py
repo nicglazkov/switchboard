@@ -398,6 +398,26 @@ class Pack(Fetch):
         self.assertIn('Python was not added, so no kit was made.', out)
         self.assertFalse(kit.exists())
 
+    def test_bad_wheel_does_not_replace_the_last_complete_kit(self):
+        self.shim('python3', f"""#!/bin/bash
+if [ "$1 $2" = "-m pip" ]; then
+    while [ "$1" != -d ]; do [ "$#" -gt 0 ] || exit 1; shift; done
+    echo broken > "$2/bad.whl"
+    exit 0
+fi
+exec "{sys.executable}" "$@"
+""")
+        folder = self.tmp / 'packed'
+        folder.mkdir()
+        old = folder / 'switchboard-server-kit.tar.gz'
+        old.write_bytes(b'previous')
+        code, out = self.run_script(INSTALL / 'pack-server-kit.sh', '--out', str(folder), '--no-binaries',
+                                    '--no-sources', '--no-python', PATH=f'{self.fake}:/usr/bin:/bin:/usr/sbin:/sbin')
+        self.assertNotEqual(code, 0, out)
+        self.assertIn('BadZipFile', out)
+        self.assertEqual(old.read_bytes(), b'previous')
+        self.assertEqual(list(folder.iterdir()), [old])
+
     def test_failed_vendor_download_cleans_up_partial_wheels(self):
         self.shim('python3', f"""#!/bin/bash
 if [ "$1 $2" = "-m pip" ]; then
@@ -423,6 +443,9 @@ exec "{sys.executable}" "$@"
                   'native/crates/sb-core/src/term/schemes.json'):
             (repo / f).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(scripts.ROOT / f, repo / f)
+        for folder in ('server/vendor', 'server/.venv', 'scripts/install/.ruff_cache'):
+            (repo / folder).mkdir(exist_ok=True)
+            (repo / folder / 'stale.txt').write_text('old')
         (repo / 'native/spikes').mkdir()
         (repo / 'native/spikes/try.rs').write_text('fn main() {}\n')
         (repo / 'scripts/public').mkdir()
@@ -438,6 +461,7 @@ exec "{sys.executable}" "$@"
             self.assertEqual(code, 0, out)
             with tarfile.open(self.tmp / 'p' / 'switchboard-server-kit.tar.gz') as tar:
                 names = tar.getnames()
+            self.assertFalse(any(n.endswith('/stale.txt') for n in names))
             self.assertIn('switchboard-server-kit/native/Cargo.toml', names)
             self.assertIn('switchboard-server-kit/branding.toml', names)
             self.assertEqual('switchboard-server-kit/native/spikes/try.rs' in names, there)

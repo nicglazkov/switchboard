@@ -540,10 +540,20 @@ impl SettingsView {
                 InputEvent::Change => this.devices_relay_edited(cx),
                 _ => {}
             }),
-            cx.observe(&app, |v, app, cx| {
+            cx.observe_in(&app, window, |v, app, window, cx| {
                 let epoch = app.read(cx).prefs_epoch;
                 if epoch != v.machine_home {
                     v.machine_home = epoch;
+                    // These rows and their action targets belong to the previous home.
+                    v.projects = project_page::Projects::new(window, cx);
+                    v.phones = Default::default();
+                    v.srv = Default::default();
+                    match v.section {
+                        Section::Server => v.server_open(cx),
+                        Section::Projects => v.load_projects(None, cx),
+                        Section::Notifications => v.phones_load(cx),
+                        _ => {}
+                    }
                     v.changes = Default::default();
                     v.machine = None;
                     v.machines = None;
@@ -749,16 +759,21 @@ impl SettingsView {
     fn load_machine(&mut self, name: String, cx: &mut Context<Self>) {
         let epoch = self.machine_home;
         let core = self.app.read(cx).page_core.clone();
+        // Each panel can show its own answer while the other computer read is still in flight.
+        let caps_name = name.clone();
+        let (c2, n2) = (core.clone(), name.clone());
         cx.spawn(async move |this, cx| {
-            let (c2, n2) = (core.clone(), name.clone());
             let caps = cx.background_executor().spawn(async move { c2.machine_caps(&n2) }).await;
             let _ = this.update(cx, |v, cx| {
                 if epoch != v.app.read(cx).prefs_epoch {
                     return;
                 }
-                v.caps.insert(name.clone(), caps.map_err(|e| e.to_string()));
+                v.caps.insert(caps_name, caps.map_err(|e| e.to_string()));
                 cx.notify();
             });
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
             let n3 = name.clone();
             let mcp = cx.background_executor().spawn(async move { core.machine_mcp(&n3) }).await;
             let _ = this.update(cx, |v, cx| {
@@ -5160,7 +5175,7 @@ mod view_tests {
     use super::*;
     use gpui::TestAppContext;
 
-    fn settings(section: Section, cx: &mut TestAppContext) -> gpui::WindowHandle<SettingsView> {
+    pub(super) fn settings(section: Section, cx: &mut TestAppContext) -> gpui::WindowHandle<SettingsView> {
         cx.update(crate::state::init_for_test);
         let w = cx.add_window(|window, cx| SettingsView::new(section, window, cx));
         cx.run_until_parked();

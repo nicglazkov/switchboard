@@ -441,8 +441,8 @@ class InstallWithKeys(scripts.Installs):
         self.assertIn("\nFor the next computer (this works once, for a few minutes; 'switchboard code' gives another):\n"
                       '  Code: ABCD-EFGH\n'
                       '  Link: switchboard://pair/1?h=x\n'
-                      'On that computer, run install-agent.sh (or install-agent.ps1 on Windows) with: '
-                      '--pair <the code or the link>\n', out)
+                      'Mac or Linux: use install-agent.sh --pair CODE --node PATH\n'
+                      'Windows: use install-agent.ps1 -Pair CODE -Node PATH\n', out)
         self.assertEqual(self.mode(), 'both')
         self.assertEqual(self.started(self.node_calls()), [f'pair {self.fakehub.addr} CODE1', 'install', 'code'])
         self.assertEqual((self.home / 'starts.log').read_text().split(), ['off', 'both'], 'one restart, after the mode')
@@ -632,7 +632,8 @@ class WindowsScripts(unittest.TestCase):
                      'Keys could not be turned on:', 'The server is installed and running. To turn keys on, run: ',
                      'Keys are on: use a pairing link, or a short code if a relay is set.',
                      'A code for the next computer could not be made:',
-                     'On that computer, run install-agent.sh (or install-agent.ps1 on Windows) with: --pair <the code or the link>'):
+                     'Mac or Linux: use install-agent.sh --pair CODE --node PATH',
+                     'Windows: use install-agent.ps1 -Pair CODE -Node PATH'):
             self.assertIn(said, inst)
             self.assertIn(said, sh)
         for said in ('The hub on this computer did not answer.', 'This server has no switchboard-node for this kind of computer.',

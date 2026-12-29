@@ -237,6 +237,7 @@ pub struct Voice {
     app: Entity<AppState>,
     pub target: RefCell<Option<String>>,
     audio: Audio,
+    text_scroll: gpui::ScrollHandle,
     key_down: VoiceKey,
     board_retry: bool,
     paused_target: Option<(String, String, String)>,
@@ -1475,13 +1476,20 @@ fn change_focus(mind: &mut Mind, entering: bool) {
     mind.heard.clear();
     mind.waiting = false;
     mind.suppressed = false;
-    if entering && !mind.words.is_empty() {
+    if entering && !mind.words.is_empty() && !mind.dictating() {
         mind.hold();
     }
 }
 
 #[test]
 fn changing_focus_keeps_the_unfinished_turn_but_not_the_old_reply() {
+    let mut story = Mind::default();
+    story.recognize("Let me talk. First part.", 1., None);
+    change_focus(&mut story, true);
+    assert!(story.dictating() && !story.due(601.));
+    story.recognize("Let me talk. First part. I'm done.", 602., None);
+    assert!(story.due(603.));
+
     let mut mind = Mind::default();
     mind.recognize("First part", 0., None);
     mind.seal();
@@ -1694,7 +1702,7 @@ impl Call {
             return;
         }
         self.mind.echo = tail(&self.played, 120);
-        self.mind.until = self.clock.elapsed().as_secs_f64() + 0.65;
+        self.mind.until = self.clock.elapsed().as_secs_f64() + 3.;
         self.played.clear();
         self.overlap = None;
         self.progress = false;
@@ -1716,7 +1724,7 @@ impl Call {
         self.end_playback(audio);
         self.mind.interrupted(&self.played, self.progress);
         self.mind.echo = tail(&self.played, 120);
-        self.mind.until = self.clock.elapsed().as_secs_f64() + 0.65;
+        self.mind.until = self.clock.elapsed().as_secs_f64() + 3.;
         self.overlap = None;
         self.speaking.clear();
         self.played.clear();
@@ -1798,7 +1806,7 @@ impl Call {
         #[cfg(not(target_os = "macos"))]
         self.end_playback(audio);
         self.mind.echo = tail(&self.speaking, 120);
-        self.mind.until = time + 0.65;
+        self.mind.until = time + 3.;
         if !self.progress {
             self.mind.heard = tail(&format!("{}{} ", self.mind.heard, self.speaking), 2000);
             self.mind.waiting = false;
@@ -1901,6 +1909,7 @@ impl Voice {
             app,
             target: RefCell::default(),
             audio: Audio::default(),
+            text_scroll: gpui::ScrollHandle::new(),
             key_down: VoiceKey::default(),
             board_retry: false,
             paused_target: None,
@@ -2361,7 +2370,7 @@ impl Voice {
                     self.pause("Check the saved words in that chat.", cx);
                     return;
                 }
-                c.mind.locked = false;
+                c.mind.locked = c.mind.dictating();
                 c.opening = opening_update(&line, &c.mind.words);
                 self.note.clear();
                 cx.notify();
@@ -2561,6 +2570,7 @@ impl Voice {
                         c.heard_prompt = true;
                     }
                     c.acknowledgement = None;
+                    self.text_scroll.scroll_to_bottom();
                     #[cfg(not(target_os = "macos"))]
                     if c.looking {
                         c.cancel_lookup(cx);
@@ -2704,7 +2714,7 @@ impl Voice {
             && !c.sending
             && !c.mind.muted
             && c.pending.is_none()
-            && (question || c.disconnected || c.mind.locked && !self.note.is_empty())
+            && (question || (!c.mind.dictating() && (c.disconnected || c.mind.locked && !self.note.is_empty())))
             && !c.mind.words.is_empty()
             && time >= c.active_until
             && c.sealing.is_none()
@@ -2718,7 +2728,7 @@ impl Voice {
             self.note = "I saved that in the chat.".into();
             cx.notify();
         }
-        if question || connection_blocked {
+        if question || (connection_blocked && !c.mind.dictating()) {
             hold_for_review(&mut c.mind, &mut c.finish_requested);
         }
         if !c.checkpoint(time) {
@@ -3074,7 +3084,7 @@ impl Voice {
                             c.failed = true;
                         }
                         c.drain_input(&mut v.audio);
-                        if !can_finish(&c.mind, true, false) {
+                        if !c.mind.dictating() && !can_finish(&c.mind, true, false) {
                             hold_for_review(&mut c.mind, &mut c.finish_requested);
                         }
                         v.note = "Can’t read the chat. Reconnecting.".into();
@@ -3085,17 +3095,23 @@ impl Voice {
                 };
                 if c.disconnected {
                     c.drain_input(&mut v.audio);
-                    c.stop_mic(&mut v.audio);
-                    if !can_finish(&c.mind, true, false) {
+                    if !c.mind.dictating() {
+                        c.stop_mic(&mut v.audio);
+                    }
+                    if !c.mind.dictating() && !can_finish(&c.mind, true, false) {
                         hold_for_review(&mut c.mind, &mut c.finish_requested);
                     }
                     c.disconnected = false;
                     if !c.question && !c.failed {
-                        v.note = review_note(&c.mind).into();
+                        v.note = if c.mind.dictating() { String::new() } else { review_note(&c.mind).into() };
                     }
                 }
                 let newer = page.newer == Some(true);
+                let changed = page.reset || c.feed.after != Some(page.end);
                 let lines = c.feed.read(page, discard || c.failed);
+                if changed {
+                    v.text_scroll.scroll_to_bottom();
+                }
                 let now = c.clock.elapsed().as_secs_f64();
                 let working = v.app.read(cx).snap.session(&c.key).is_some_and(|s| s.status.as_deref() == Some("busy"));
                 c.poll_at =
@@ -3327,7 +3343,7 @@ impl Voice {
                         v.pause("Check the chat and any saved words before continuing.", cx);
                         return;
                     }
-                    c.mind.locked = false;
+                    c.mind.locked = c.mind.dictating();
                     c.opening = opening_update(r["say"].as_str().unwrap_or_default(), &c.mind.words);
                 } else if let Some(line) = r["say"].as_str().filter(|line| !line.is_empty()) {
                     if c.mind.words.is_empty() {
@@ -3722,14 +3738,24 @@ impl Render for Voice {
                 panel = panel.child(list);
             }
             let line = if c.speaking.is_empty() { &c.previous } else { &c.speaking };
-            if !line.is_empty() || c.pending.is_some() || !c.mind.words.is_empty() {
-                let mut text = div().id("call-words").max_h(px(152.)).overflow_y_scroll();
-                if !line.is_empty() {
+            if !c.feed.transcript.is_empty() || !line.is_empty() || c.pending.is_some() || !c.mind.words.is_empty() {
+                let mut text =
+                    div().id("call-words").max_h(px(152.)).overflow_y_scroll().track_scroll(&self.text_scroll);
+                for ((_, id), body) in &c.feed.transcript {
+                    text = text.child(ui::wrap(body.clone()).text_color(if id.starts_with("user:") {
+                        t.ink2
+                    } else {
+                        t.ink
+                    }));
+                }
+                if !line.is_empty() && (c.key.is_empty() || c.feed.transcript.is_empty() || c.question) {
                     text = text
                         .child(ui::spoken("voice-line", line.clone()))
                         .child(ui::wrap(line.clone()).text_color(t.ink));
                 }
-                if let Some(pending) = &c.pending {
+                if let Some(pending) = &c.pending
+                    && (pending.wire.is_none() || c.feed.expect.is_some())
+                {
                     let body = pending.wire.as_deref().or_else(|| pending.prep["text"].as_str()).unwrap_or_default();
                     text = text.child(ui::wrap(body.to_owned()));
                 }

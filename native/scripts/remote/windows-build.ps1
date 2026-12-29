@@ -76,6 +76,10 @@ $ver = (Select-String -LiteralPath (Join-Path $root 'Cargo.toml') -Pattern '^ver
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 # Any strip on MSVC also drops the .pdb; the exe holds no debug info anyway (Cargo.toml's release profile).
 $env:CARGO_PROFILE_RELEASE_STRIP = 'none'
+# Keep the remapped target between releases. ThinLTO can link code units in parallel.
+$env:CARGO_TARGET_DIR = Join-Path $root 'target'
+$env:CARGO_PROFILE_RELEASE_LTO = 'thin'
+$env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '8'
 # No local folders in the programs (clean-paths.ps1). RUSTFLAGS would switch off the flags in .cargo\config.toml.
 . (Join-Path $root 'scripts\remote\clean-paths.ps1')
 Remove-Item Env:RUSTFLAGS, Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
@@ -91,8 +95,8 @@ if ($signOnly) {
     }
 } else {
     # In two calls: in one, cargo would build setup's renderer (sb-scene's gpu feature) into the installer too.
-    cargo build --config $cleanPaths --release --locked -q -p sb-desktop
-    if ($LASTEXITCODE -ne 0) { Fail 'cargo build sb-desktop' }
+    cargo build --config $cleanPaths --release --locked -q -p sb-node -p sb-hub -p sb-desktop
+    if ($LASTEXITCODE -ne 0) { Fail 'cargo build sb-node sb-hub sb-desktop' }
     cargo build --config $cleanPaths --release --locked -q -p sb-install
     if ($LASTEXITCODE -ne 0) { Fail 'cargo build sb-install' }
 }
@@ -212,10 +216,6 @@ $exeSize = (Get-Item $exe).Length
 $zipSize = (Get-Item $zip).Length
 $setupSize = (Get-Item $setup).Length
 # switchboard-node for Add a machine, and the hub for a home computer on Windows.
-if (-not $signOnly) {
-    cargo build --config $cleanPaths --release --locked -q -p sb-node -p sb-hub
-    if ($LASTEXITCODE -ne 0) { Fail 'cargo build sb-node sb-hub' }
-}
 if ($env:SB_SIGN_STEP -eq 'build') {
     if ($env:SB_WIN_SIGN_CERT) { Fail 'SB_SIGN_STEP=build is for unsigned files, and SB_WIN_SIGN_CERT is set' }
     try { Save-Built (Join-Path $root 'target\release') (Join-Path $root 'dist') $programs } catch { Fail "keeping the built files: $_" }

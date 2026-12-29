@@ -7,7 +7,7 @@ description: How to run your own relay for Switchboard on a small Linux server, 
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
 !!! note ""
-    A relay is only used with device keys, which are off until you turn them on.
+    A relay works with device keys. A fresh home enables keys when it links itself. You can use a pairing link on the same network without a relay.
 
 This page is for setting up your own relay. A relay is a small server that lets two of your computers connect
 when they can't reach each other directly, for example a laptop on a cafe network and a home computer behind a
@@ -204,7 +204,7 @@ scripts/deploy-relay.sh root@relay.example.com uninstall
 
 ## Limitations
 
-- The script installs on Linux with systemd only. A Docker recipe is in `scripts/relay/docker-compose.yml`.
+- The script installs on Linux with systemd only.
 - Anyone who knows the address can use the relay. A computer that isn't paired yet has to reach it too. The
   limits keep that affordable, and nobody who uses it can read or join your connections.
 - A Mac's helper can't reach a relay on a local network address. macOS blocks it without asking. Give Macs

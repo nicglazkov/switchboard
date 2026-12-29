@@ -23,6 +23,7 @@ pub const MAX: u64 = 20 * 1024 * 1024;
 
 pub enum UpState {
     Sending,
+    WaitingForTerminal,
     /// On the chat's machine at this path, and whether the path went into the chat (only when it was attached).
     Done(String, bool),
     Failed(String),
@@ -154,20 +155,38 @@ async fn send_batch(paths: Vec<PathBuf>, mut send: impl AsyncFnMut(PathBuf, u32)
     }
 }
 
+type Destination = (String, Option<String>, Option<u64>);
+
 impl TermTab {
+    pub(super) fn upload_destination(&self) -> Destination {
+        let job = matches!(self.phase, Phase::Job(_)).then_some(self.epoch);
+        (self.machine.clone(), self.key.clone(), job)
+    }
+
+    pub(super) fn upload_key(&self, target: &Destination) -> Option<String> {
+        if let Some((epoch, key)) = &self.upload_job
+            && target.2 == Some(*epoch)
+        {
+            return Some(key.clone());
+        }
+        target.1.clone()
+    }
+
     /// Files dropped on the terminal or picked with Attach.
     pub fn send_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if self.local.is_some() {
             // A local shell has the files already: their paths are typed, quoted for the shell, as a drop does in
             // any terminal.
             let text = paths.iter().map(|p| quote(&p.display().to_string())).collect::<Vec<_>>().join(" ");
-            if !text.is_empty() && self.phase == Phase::Open {
+            if !text.is_empty() && self.phase != Phase::Open {
+                self.not_pasted_note("The local terminal isn't running. Drop the files in a running terminal.", cx);
+            } else if !text.is_empty() {
                 let bracketed = self.term.mode().contains(TermMode::BRACKETED_PASTE);
                 self.typed(keys::paste(&format!("{text} "), bracketed), cx);
             }
             return;
         }
-        let destination = (self.machine.clone(), self.key.clone());
+        let destination = self.upload_destination();
         // Read one at a time in the background, so the files still go in the order they were dropped.
         cx.spawn(async move |this, cx| {
             send_batch(paths, async |p, left| {
@@ -175,7 +194,7 @@ impl TermTab {
                 let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
                 let read = cx.background_executor().spawn(async move { read_file(&p) }).await;
                 let sent = this.update(cx, |t, cx| match read {
-                    Ok(_) if !t.upload_target(&destination.0, destination.1.as_deref(), cx) => {
+                    Ok(_) if !t.upload_target(&destination.0, t.upload_key(&destination).as_deref(), cx) => {
                         t.up_fail(name, "The chat changed. Attach the file again.".into(), cx);
                         gpui::Task::ready(left)
                     }
@@ -283,6 +302,11 @@ impl TermTab {
         }
     }
 
+    // The visible conversation takes the path as draft text even while the terminal reconnects.
+    pub(super) fn upload_waits_for_terminal(&self) -> bool {
+        self.visible_page().is_none() && self.path_step() == ReplyStep::Wait
+    }
+
     pub(super) fn paste_upload(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
         if self.path_step() != ReplyStep::Type {
             return false;
@@ -346,7 +370,7 @@ impl TermTab {
         let app = self.app.read(cx);
         let core = app.page_core.clone();
         let machine = self.machine.clone();
-        let target = (machine.clone(), self.key.clone());
+        let target = self.upload_destination();
         let state = self.app.clone();
         let work = state.update(cx, |a, cx| a.work_notice("Upload", name.clone(), cx));
         // Redraw while it goes, so the bar moves.
@@ -378,7 +402,20 @@ impl TermTab {
             state.update(cx, |a, cx| a.upload_result(&work, failed, cx));
             // Sent while the link was away: its path goes in once the link is back, behind what was typed.
             while left > 0 {
-                if res.is_err() || !matches!(this.update(cx, |t, _| t.path_step()), Ok(ReplyStep::Wait)) {
+                if res.is_err() {
+                    break;
+                }
+                let waiting = this.update(cx, |t, cx| {
+                    if !t.upload_waits_for_terminal() {
+                        return false;
+                    }
+                    if let Some(u) = t.uploads.iter_mut().find(|u| u.id == id && matches!(u.state, UpState::Sending)) {
+                        u.state = UpState::WaitingForTerminal;
+                        cx.notify();
+                    }
+                    true
+                });
+                if !waiting.unwrap_or(false) {
                     break;
                 }
                 cx.background_executor().timer(Duration::from_millis(500)).await;
@@ -389,8 +426,8 @@ impl TermTab {
                     Ok(u) => Some(u.path.clone()),
                     Err(_) => None,
                 };
-                let pasted =
-                    paste.as_deref().is_some_and(|path| t.deliver_upload(&target.0, target.1.as_deref(), path, cx));
+                let key = t.upload_key(&target);
+                let pasted = paste.as_deref().is_some_and(|path| t.deliver_upload(&target.0, key.as_deref(), path, cx));
                 if let Some(u) = t.uploads.iter_mut().find(|u| u.id == id) {
                     u.state = match res {
                         Ok(r) => UpState::Done(r.path, pasted),
@@ -559,6 +596,12 @@ impl TermTab {
                         Some(f),
                     )
                 }
+                UpState::WaitingForTerminal => (
+                    format!("{} is on {label}", u.name),
+                    "Waiting for the terminal to accept the file path.".into(),
+                    t.warm,
+                    None,
+                ),
                 UpState::Done(p, pasted) => (format!("{} is on {label}", u.name), done_line(p, *pasted), t.warm, None),
                 UpState::Failed(e) => (format!("Couldn't send {}", u.name), e.clone(), t.bad, None),
                 UpState::Note(title, sub) => (title.clone(), sub.clone(), t.bad, None),
@@ -589,7 +632,7 @@ impl TermTab {
                         match u.state {
                             UpState::Failed(_) | UpState::Note(..) | UpState::Wrote(..) => "warn",
                             UpState::Done(..) => "check",
-                            UpState::Sending => "upload",
+                            UpState::Sending | UpState::WaitingForTerminal => "upload",
                         },
                         15.,
                         tone,

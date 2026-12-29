@@ -240,7 +240,7 @@ page.
 | **Remote commands** | **Allow remote commands** | Off | Allows other chats to send a command and possibly a project snapshot here. Output and requested files can go back to the chat. Enable only on computers where you trust those commands |
 | **Sleep handover** | **Carry on when this computer sleeps** | Off | Sends a project snapshot, title, progress and a summary when available to home between replies. Another computer can receive that copy. Automatic starts also require a separate per-chat permission, off by default |
 | **About this computer** | **Rename** | The name it was added with | Changes the name shown on the board. Its **ID** never changes |
-| **Agents** | **Install**, **Update**, **Sign in** | | Installs, updates or signs in to Claude Code, Codex, Antigravity, OpenCode and GitHub Copilot CLI where supported on that computer, in a terminal tab. Install and Update show the command first, and ask when chats are running there. On a Windows computer, Codex is for a terminal there: sign in with `codex login`. Switchboard can't start Codex chats on Windows yet. When its install fails, the last line in the tab says why |
+| **Agents** | **Install**, **Update**, **Sign in** | | Installs, updates or signs in to Claude Code, Codex, Antigravity, OpenCode and GitHub Copilot CLI where supported on that computer, in a terminal tab. Install and Update show the command first, and ask when chats are running there. On Windows, you can sign in from a terminal with `codex login`. If Switchboard asks for an update when you start a Codex chat, [update the helper on that PC](updates.md#update-the-helper-on-a-computer). When its install fails, the last line in the tab says why |
 | **Agents** | **Install & sign in** | | Opens the window that installs an agent on the computers you pick and signs in to it on each, all from this one |
 | **Agents** | **Antigravity chats** | Off | Allows Antigravity chats on all supported computers. A Windows computer has to be linked through the connection service, because SSH can't use its sign-in. When you turn it off, Antigravity chats stay in the list but take no new messages. Running chats finish their current replies, new permission requests are denied, and messages already waiting are still sent |
 | **Agents** | **OpenCode chats** | Off | The same for [OpenCode](https://opencode.ai), on macOS and Linux. It needs OpenCode 2.6.7 or newer. It has free models, so it works without a sign-in. **Add a provider** opens OpenCode's own sign-in in a terminal tab. A folder with OpenCode settings of its own can start programs, so you're asked before the first chat there and again when those settings change. A rule of your own such as `git *` allows simple chained commands (such as `git status && git diff` or `git log 2>&1`) when every part matches; lines with file redirects, subshells, or command substitution still end the chat |
@@ -297,7 +297,7 @@ logs.
 |---|---|
 | **Check now** | Looks for a newer version of the home computer's software |
 | **Update server** | Installs it, when one is ready |
-| **Start at sign-in** | On by default for the standard Windows install. Sends your choice to the home server, which changes the scheduled sign-in triggers. Turning it off leaves the server running now. An unknown state means the tasks could not be checked |
+| **Start at sign-in** | Off on a new Windows install unless you choose it during setup. Updates keep your choice. Sends your choice to the home server, which changes the scheduled sign-in triggers. Turning it off leaves the server running now. An unknown state means the tasks could not be checked |
 | **Restart the server** | Restarts Switchboard on the home computer. Asks you to click again |
 | **Show logs** | Shows what the home computer has been doing |
 | **Copy server details** | Copies server details for a bug report (server address, computer name, system, versions, how the server runs, service status and available update info) |
@@ -315,7 +315,7 @@ On supported Mac and Linux installations, **Remove Switchboard from this compute
 | **Check for this version again** | Clears the skip on a version that was rolled back because it didn't start, so Switchboard can offer it again |
 | **Keep model notes up to date** | Lets the home computer check for newer [model notes](#model-notes) (normally once a day, retrying after an hour if no answer arrives). On unless you turn it off |
 
-Updates never change your settings or what you chose when you set Switchboard up. A build that can't update
+The daily check offers a new version. It only installs after you choose **Restart to update** or **Install on quit**. Updates keep your setup choices. A build that can't update
 itself says so here. See [Updates](updates.md).
 
 ## Model notes {#model-notes}

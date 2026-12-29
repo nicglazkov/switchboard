@@ -176,6 +176,10 @@ pub struct Progress {
     laptop: bool,
     #[serde(default)]
     start_at_login: bool,
+    #[serde(default)]
+    existing_install: bool,
+    #[serde(default)]
+    manual_start: bool,
     other_ports: bool,
     connection: Option<String>,
 }
@@ -463,6 +467,10 @@ impl Setup {
         self.choices = Some(c);
     }
 
+    fn awaiting_options(&self, session: &Arc<()>, pass: u64) -> bool {
+        self.behind() == Page::Options && self.pass == pass && Arc::ptr_eq(&self.session, session)
+    }
+
     /// The optional settings have arrived.
     fn show_choices(&mut self, mut c: Choices, cx: &mut App) {
         if let Some(saved) = self.restore.take() {
@@ -555,6 +563,8 @@ impl BoardView {
             picks,
             laptop: s.laptop_yes,
             start_at_login: s.start_at_login,
+            existing_install: s.before,
+            manual_start: s.install.by_hand,
             other_ports: s.other_ports,
             connection: s.connection.clone().filter(|id| keys::CONNECTIONS.iter().any(|(k, _, _)| *k == id.as_str())),
         });
@@ -585,6 +595,8 @@ impl BoardView {
         s.connection = saved.connection.clone();
         s.laptop_yes = saved.laptop;
         s.start_at_login = saved.start_at_login;
+        s.before = saved.existing_install;
+        s.install.by_hand = saved.manual_start;
         s.other_ports = saved.other_ports;
         s.installed = !s.again && hostsetup::server_installed(s.os);
         let page = resume_page(saved.page, s.installed, s.again);
@@ -1080,7 +1092,7 @@ impl BoardView {
             let got = cx.background_executor().spawn(async move { core.setup_options(&base) }).await;
             let _ = this.update(cx, |v, cx| {
                 let here = v.app.read(cx).notify_on();
-                if let Some(s) = v.setup.as_mut().filter(|s| s.pass == pass && Arc::ptr_eq(&s.session, &session)) {
+                if let Some(s) = v.setup.as_mut().filter(|s| s.awaiting_options(&session, pass)) {
                     match got {
                         Ok(d) => s.show_choices(Choices::new(d, here), cx),
                         Err(e) => {
@@ -1819,17 +1831,31 @@ impl BoardView {
                 StepState::Done => badge(t.warm, "check"),
                 StepState::Failed => badge(t.bad, "x"),
             };
-            div().flex().items_center().gap(px(12.)).child(lead).child(
-                ui::wrap(st.title.clone())
-                    .flex_1()
-                    .text_size(crate::ui::font(13.))
-                    .when(st.state == StepState::Now, |d| d.font_weight(FontWeight::SEMIBOLD))
-                    .text_color(match st.state {
-                        StepState::Todo => t.dim,
-                        StepState::Failed => t.bad,
-                        _ => t.ink,
-                    }),
-            )
+            let status = match st.state {
+                StepState::Todo => "Waiting",
+                StepState::Now => "In progress",
+                StepState::Done => "Done",
+                StepState::Failed => "Failed",
+            };
+            div()
+                .id(("install-step", i))
+                .role(Role::Group)
+                .aria_label(status)
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(lead)
+                .child(
+                    ui::wrap(st.title.clone())
+                        .flex_1()
+                        .text_size(crate::ui::font(13.))
+                        .when(st.state == StepState::Now, |d| d.font_weight(FontWeight::SEMIBOLD))
+                        .text_color(match st.state {
+                            StepState::Todo => t.dim,
+                            StepState::Failed => t.bad,
+                            _ => t.ink,
+                        }),
+                )
         });
         let tail = s.install.tail();
         let shown: Vec<String> = if failed {
@@ -1899,7 +1925,8 @@ impl BoardView {
                 self.to(c, "setup-retry", "Check this computer again", Page::Checks, true),
             ];
         }
-        let body = div().flex().flex_col().gap(px(14.)).map(|d| {
+        let spoken = setupscene::install_status(&s.install).map(|line| ui::spoken("install-progress", line));
+        let body = div().flex().flex_col().gap(px(14.)).children(spoken).map(|d| {
             let steps = div().flex().flex_col().gap(px(8.)).children(steps);
             // What went wrong comes first: a small window shows only the top.
             if failed { d.children(log).child(steps) } else { d.child(steps).children(log) }
@@ -1930,6 +1957,7 @@ impl BoardView {
                 ];
                 strip.body = err.map(|e| e.into_any_element());
             } else {
+                strip.buttons.push(self.back(c, s));
                 strip.body = Some(ui::loading(&t, "setup-opt-load", "Loading your settings").into_any_element());
             }
             return strip;
@@ -2406,6 +2434,8 @@ mod tests {
             s.base = "https://example.invalid/private-address".into();
             s.connection = Some("pasted-pairing-code".into());
             s.err = Some("private-error".into());
+            s.before = true;
+            s.install.by_hand = true;
             s.other_ports = true;
             v.remember_setup(cx);
             let saved = v.app.read(cx).settings.setup_progress.clone().unwrap();
@@ -2415,6 +2445,7 @@ mod tests {
             }
             let resumed: Progress = serde_json::from_str(&encoded).unwrap();
             assert!(resumed.other_ports);
+            assert!(resumed.existing_install && resumed.manual_start);
             assert_eq!(resumed.page, Page::Phone);
             assert!(resumed.connection.is_none());
         });
@@ -3033,6 +3064,10 @@ mod tests {
                 let options = vec![ApiSetupOption { key: "ai_chat_names".into(), ..Default::default() }];
                 Choices::new(ApiSetupOptions { options, ..Default::default() }, false)
             };
+            s.turn(Page::Options);
+            assert!(s.awaiting_options(&s.session, s.pass));
+            s.turn(Page::Connections);
+            assert!(!s.awaiting_options(&s.session, s.pass));
             s.turn(Page::Account);
             s.set_choices(choices(), cx);
             assert_eq!(s.page, Page::Account);
@@ -3040,6 +3075,7 @@ mod tests {
             assert!(s.opt_page().unwrap().1.iter().all(|i| s.rows.get(*i).is_some()));
             s.from = Page::Options;
             s.turn(Page::SoFar);
+            assert!(s.awaiting_options(&s.session, s.pass));
             s.show_choices(choices(), cx);
             assert_eq!(s.page, Page::SoFar);
             assert_eq!(s.behind(), Page::Options);
@@ -3130,7 +3166,7 @@ mod tests {
         let (v, _, cx) = in_setup(cx);
         with_accounts(&v, &[("a1", "Work", "claude", "signed_out")], cx);
         let done = |v: &BoardView, cx: &mut Context<BoardView>| -> Vec<String> {
-            let c = Ctx { t: Theme::dark(), app: v.app.read(cx), now: 0., cx, card_w: 0. };
+            let c = Ctx { usage: Default::default(), t: Theme::dark(), app: v.app.read(cx), now: 0., cx, card_w: 0. };
             v.so_far(&c, v.setup.as_ref().unwrap()).into_iter().map(|x| x.0).collect()
         };
         v.update(cx, |v, cx| {

@@ -220,13 +220,18 @@ def busy(port):
 
 
 def pick(ports, taken=busy):
-    """`ports` with a free one in the place of each that is taken: ten higher, or twenty, so 8130 becomes 8140."""
+    """Prefer steps of ten, then fall back to the usual range for a port near the upper limit."""
     out = list(ports)
     for i, p in enumerate(ports):
         if not taken(p):
             continue
         others = (set(ports) | set(out) | set(USUAL) | OWN)
         out[i] = next((n for n in range(p + 10, TOP if p < TOP else 65536, 10) if n not in others and not taken(n)), None)
+        if out[i] is None:
+            # A valid custom port can be as high as 65535. Try the normal
+            # non-ephemeral range before giving up, without probing twice.
+            out[i] = next((n for n in range(8140, TOP) if n not in others
+                           and not (n > p and (n - p) % 10 == 0) and not taken(n)), None)
         if out[i] is None:
             raise OSError('no free port')
     return tuple(out)
@@ -277,12 +282,23 @@ def _linux_pids(port, proc='/proc'):
     want = {f'socket:[{i}]' for i in want}
     if not want:
         return []
+
+    def matches(fd):
+        try:
+            return os.readlink(fd) in want
+        except OSError:
+            return False  # A different connection closed during the scan.
+
+    try:
+        processes = os.listdir(proc)
+    except OSError:
+        return []  # Restricted /proc still allows setup to offer another port.
     out = []
-    for d in Path(proc).iterdir():
-        if d.name.isdigit():
-            try:  # (another user's programs don't say what they have open)
-                if any(os.readlink(f) in want for f in (d / 'fd').iterdir()):
-                    out.append(int(d.name))
+    for pid in processes:
+        if pid.isdigit():
+            try:  # Another user's programs may not list open files.
+                if any(matches(fd) for fd in Path(proc, pid, 'fd').iterdir()):
+                    out.append(int(pid))
             except OSError:
                 pass
     return out

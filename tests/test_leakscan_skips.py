@@ -105,6 +105,68 @@ class ScanTest(Base):
         self.assertEqual(self.scan('--strict'), (0, 'leakscan: clean\n'))
 
 
+class HistoryCacheTest(Base):
+    def setUp(self):
+        super().setUp()
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('scanner', PUBLIC / 'leakscan.py')
+        self.scanner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.scanner)
+        self.cache = self.tmp / 'private/history.json'
+        self.git('init', '-q')
+        self.write('a.txt', 'firstsample')
+        self.commit()
+        self.assertEqual(self.history(), (['firstsample'], []))
+
+    def history(self):
+        from unittest.mock import patch
+        scanner = self.scanner
+        deny = scanner.load_deny(self.deny)
+        found, skipped = [], []
+        with patch.object(scanner, 'check_text', wraps=scanner.check_text) as check:
+            scanner.scan_history(self.repo, deny, found, skipped, self.cache, scanner.history_rules(deny, set(), self.deny))
+        self.assertFalse(skipped)
+        return [c.args[1] for c in check.call_args_list if c.args[0].startswith('history ')], found
+
+    def test_warm_history_only_reads_new_content(self):
+        self.assertEqual(self.history(), ([], []))
+        self.write('b.txt', 'secondsample')
+        self.commit()
+        self.assertEqual(self.history(), (['secondsample'], []))
+        self.assertNotIn('firstsample', self.cache.read_text())
+
+    def test_changed_rule_rechecks_old_blob(self):
+        import re
+        self.scanner.RULES.append(('test rule', re.compile('firstsample')))
+        self.assertTrue(self.history()[1])
+        self.assertTrue(self.history()[1])  # a hit is never cached as clean
+
+    def test_changed_list_rechecks_old_blob(self):
+        self.deny.write_text('firstsample')
+        self.assertTrue(self.history()[1])
+
+    def test_damaged_cache_rechecks_everything(self):
+        import json
+        data = json.loads(self.cache.read_text())
+        data['clean'].append('extra')
+        for bad in (json.dumps(data), '{'):
+            self.cache.write_text(bad)
+            self.assertEqual(self.history(), (['firstsample'], []))
+
+    def test_rewritten_history_rechecks_commit_even_with_same_tree(self):
+        self.git('commit', '--amend', '-qm', 'zanzibar')
+        texts, found = self.history()
+        self.assertFalse(texts)
+        self.assertTrue(any('message' in line for line in found))
+
+    def test_a_new_history_hit_cannot_hide_behind_a_clean_checkout(self):
+        self.write('b.txt', 'zanzibar')
+        self.commit()
+        (self.repo / 'b.txt').unlink()
+        self.commit()
+        self.assertTrue(self.history()[1])
+
+
 @unittest.skipUnless((PUBLIC / 'export.py').exists(), 'the public copy has no export.py')
 class ExportTest(Base):
     def setUp(self):
@@ -124,7 +186,7 @@ class ExportTest(Base):
     def export(self, *args, to=None):
         r = subprocess.run([sys.executable, str(self.repo / 'scripts/public/export.py'), '--to', str(to or self.dest),
                             '--deny', str(self.deny), '-m', 'Release', *args], capture_output=True, text=True,
-                           env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
+                           env=dict(os.environ, HOME=str(self.tmp), PYTHONDONTWRITEBYTECODE='1'))
         return r.returncode, r.stdout + r.stderr
 
     def export_ok(self):
@@ -134,6 +196,15 @@ class ExportTest(Base):
             require_child_temp(dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
         self.assertEqual(code, 0, out)
         return out
+
+    def test_batch_preserves_blob_boundaries(self):
+        samples = {'b.dat': b'abc\0def\n\n', 'c.md': b'', 'd.md': b'no newline'}
+        for name, data in samples.items():
+            self.write('docs/' + name, data)
+        self.commit()
+        self.export_ok()
+        for name, data in samples.items():
+            self.assertEqual((self.dest / 'docs' / name).read_bytes(), data)
 
     def test_it_copies_the_commit_and_says_which(self):
         self.write('docs/a.md', 'half finished\n')

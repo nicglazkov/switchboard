@@ -35,6 +35,23 @@ class ItemsTest(unittest.TestCase):
         self.assertEqual((i['state'], i['error'], i['can']), ('failed', "the release isn't signed", True))
         self.assertEqual(self.server(state={'version': '0.9.22', 'ok': False})['state'], 'ready', 'an old failure is over')
 
+    def test_restart_list_tracks_the_installed_parts(self):
+        with mock.patch.object(serverctl, 'hub_installed', return_value=False):
+            self.assertEqual(self.server()['restarts'], ['server', 'downloads'])
+
+    def test_later_on_an_offer_does_not_hide_a_failed_attempt(self):
+        later = {'server': '0.9.24'}
+        state = {'version': '0.9.24', 'started': 123.5, 'ok': None}
+        def notice():
+            return updates.finish([self.server(state=state)], later, {})[0]
+        self.assertFalse(notice()['later'])
+        state['ok'] = False
+        self.assertFalse(notice()['later'])
+        later = updates.put_off(later, {'id': 'server', 'target': notice()['target']})
+        self.assertTrue(notice()['later'])
+        state['started'] += 1
+        self.assertFalse(notice()['later'])
+
     def test_the_server_goes_away_when_it_is_up_to_date_and_says_why_it_cannot(self):
         self.assertIsNone(self.server('0.9.24'))
         self.assertIsNone(self.server('0.9.25'))

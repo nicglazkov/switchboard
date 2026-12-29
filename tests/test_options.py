@@ -55,6 +55,19 @@ class ServerOptionsTest(unittest.TestCase):
             app.post('/api/prefs', {'ai_stop_check': not want})
             self.assertEqual(app_at(state).options()['ai_stop_check'], not want, 'once: what the user set stays')
 
+    def test_legacy_defaults_do_not_replace_explicit_off_choices(self):
+        for markers in (None, [options.MIGRATION], 42):
+            state = Path(mkdtemp())
+            stored = dict(ai_chat_names=False, ai_ask_cards=True, ai_stop_check=False)
+            if markers is not None:
+                stored['migrations'] = markers
+            (state / 'prefs.json').write_text(json.dumps(stored))
+            for _ in range(2):
+                chosen = app_at(state).options()
+                self.assertTrue(chosen['ai_ask_cards'])
+                self.assertFalse(chosen['ai_chat_names'])
+                self.assertFalse(chosen['ai_stop_check'])
+
     def test_an_empty_state_folder_is_new(self):
         state = Path(mkdtemp())
         (state / 'config').mkdir()
@@ -262,6 +275,14 @@ class SetupOptionsTest(unittest.TestCase):
         shown = {o['key']: o['explain'] for o in app.get('/api/prefs')['options']}  # Settings says the same thing
         for o in d['options'][:-1]:
             self.assertTrue(o['does'] in shown[o['key']] and o['sends'] in shown[o['key']])
+
+    def test_phone_alerts_match_what_setup_promises(self):
+        app = self.start(*self.folders())
+        row = next(o for o in app.get('/api/setup/options')['options'] if o['key'] == 'notifications')
+        self.assertIn('questions and held messages', row['does'])
+        self.assertNotIn('finished tasks', row['does'])
+        app.post('/api/setup/options', {'notifications': True})
+        self.assertEqual({k for k, v in app.prefs()['notify'].items() if v}, {'ask', 'held'})
 
     def test_every_setting_is_written_with_every_field(self):
         for o in options.SETUP:

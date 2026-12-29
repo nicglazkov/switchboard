@@ -387,6 +387,28 @@ mod tests {
     }
 
     #[gpui::test]
+    fn quick_chat_restores_the_last_acp_request(cx: &mut gpui::TestAppContext) {
+        let (app, _w) = sheet(&[handover::AGY_MODEL], "windows", cx);
+        app.update(cx, |a, _| {
+            a.settings.last_acp_request = true;
+            a.settings.last_chat = Some((
+                "studio".into(),
+                String::new(),
+                Agent::Antigravity.key().into(),
+                None,
+                "chosen".into(),
+                "low".into(),
+            ));
+        });
+        let w = cx.add_window(|window, cx| NewSheet::quick(app, window, cx));
+        w.update(cx, |s, _, cx| {
+            s.agy_pick.got(Some(vec![choice("chosen", &["low"])]));
+            assert_eq!(s.agy_sends(cx), some("chosen", "low"));
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
     fn a_new_chat_takes_the_model_and_effort_picked(cx: &mut gpui::TestAppContext) {
         let (_, w) = sheet(&[handover::AGY_MODEL], "windows", cx);
         cx.run_until_parked();

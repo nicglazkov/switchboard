@@ -80,6 +80,14 @@ class ProviderTurns(unittest.TestCase):
 
 
 class DispatchServer(unittest.TestCase):
+    def test_no_fleet_copies_for_empty_dispatch(self):
+        from unittest.mock import patch
+        app = self.make()
+        with patch.object(app.fleet, 'snapshot', wraps=app.fleet.snapshot) as snapshot:
+            for _ in range(3):
+                app.feat.dispatch.after_poll()
+            snapshot.assert_not_called()
+
     def make(self, clock=time.time):
         self.f = Box()
         self.state, cfg = Path(mkdtemp()), Path(mkdtemp())

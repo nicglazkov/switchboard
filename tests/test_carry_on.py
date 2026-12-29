@@ -151,6 +151,20 @@ class CarryOnTest(Base):
             time.sleep(0.01)
         self.assertEqual([p[0] for p in self.pushes], ['Chat carried on'])
 
+    def test_unchecked_reset_does_not_announce_success(self):
+        self.f.add(SID)
+        self.app.fleet.poll()
+        self.click()
+        self.f.fails = dict(state='done', unchecked=True, bg_id='abcd1234', note='Check Chats.')
+        self.poll(2 * HOUR)
+        self.settle()
+        for _ in range(500):
+            if self.pushes:
+                break
+            time.sleep(0.01)
+        self.assertEqual([p[0] for p in self.pushes], ['Chat may not have carried on'])
+        self.assertEqual(len(self.f.resumed()), 1)
+
     def test_only_a_chat_that_stands_at_a_limit_can_wait_for_it(self):
         self.f.add(SID, reset=None)
         self.f.add(sid(2), status='busy')

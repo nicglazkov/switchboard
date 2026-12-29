@@ -2189,7 +2189,10 @@ impl Client {
 
     pub fn defer_update(&self, item: &crate::update::ComputerUpdate) -> Result<(), CoreError> {
         let body = serde_json::json!({"id": item.id, "target": item.target});
-        self.with_base(|base| self.post_json(base, "/api/updates/later", &body).map(|_| ()))
+        self.with_base(|base| {
+            let out = self.post_json(base, "/api/updates/later", &body)?;
+            update_later_receipt(&out)
+        })
     }
 
     pub fn subagents(&self, machine: &str, sid: &str) -> Result<crate::talk::Subagents, CoreError> {
@@ -2697,6 +2700,13 @@ fn list_receipt<T: serde::de::DeserializeOwned>(raw: &[u8], field: &str) -> Resu
     serde_json::from_value(data).map_err(|_| unsure())
 }
 
+fn update_later_receipt(raw: &[u8]) -> Result<(), CoreError> {
+    if parse_reply(raw)?.ok != Some(true) {
+        return Err(CoreError::Bad("Couldn’t confirm Later.".into()));
+    }
+    Ok(())
+}
+
 fn switch_receipt(raw: &[u8]) -> Result<ApiPostReply, CoreError> {
     let reply = parse_reply(raw)?;
     if reply.ok != Some(true) || reply.job.as_deref().is_none_or(|id| id.trim().is_empty()) {
@@ -2929,6 +2939,14 @@ mod tests {
         assert!(list_receipt::<ApiDone>(br#"{"ok":true,"items":[]}"#, "items").is_ok());
         assert!(list_receipt::<ApiSchedules>(br#"{"ok":true,"schedules":[]}"#, "schedules").is_ok());
         assert!(switch_receipt(br#"{"ok":true,"job":"j"}"#).is_ok());
+    }
+
+    #[test]
+    fn later_requires_a_positive_receipt() {
+        for body in ["{}", r#"{"job":"1"}"#, r#"{"ok":false}"#] {
+            assert!(update_later_receipt(body.as_bytes()).is_err());
+        }
+        assert!(update_later_receipt(br#"{"ok":true}"#).is_ok());
     }
 
     #[test]

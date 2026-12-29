@@ -6,9 +6,26 @@ description: Start chats on any computer, and know what going back to a chat wil
 
 <p class="sb-meta">Last validated: Dec 26, 2026</p>
 
-A chat is one Claude Code conversation running on one of your computers. This page is an overview of what
-Switchboard lets you do with chats: start one on any computer, see what your next message would cost, and take
-a cheaper way back into a long chat that has sat unused. Each section links to the page with the details.
+A chat runs on the computer you choose. You can start it from another computer or a phone.
+The cache times and costs below describe Claude Code.
+
+## Your first chat with each agent
+
+On the desktop, open **Settings → Computers**, choose the computer where you want the chat to run,
+then look under **Agents**. Open [Install & sign in](features/accounts.md#install-and-sign-in-on-your-computers)
+if a program is missing or needs a sign-in. Pick the agent and check which computers are selected
+before you run the command shown. If the computer says **Ready**, close the window.
+
+| Agent | What to do on first use |
+|---|---|
+| Claude Code (`claude`) | If asked to sign in, open Claude's page and paste the code back into the window. |
+| Codex CLI (`codex`) | For device sign-in, enable device codes in ChatGPT's security settings and enter the code shown by Switchboard on ChatGPT's page. If Windows needs an update, update Switchboard on that PC. |
+| Antigravity (`agy`) | Turn on **Antigravity chats** under **Agents**. This allows chats across supported computers. On Windows [link the PC with a code](machines.md#two-ways-to-add-a-computer) so the connection service runs there. Open Google's page and paste the code back into the window if asked. |
+
+Press ++n++ on the board. Choose the computer you just checked, a folder there and the agent.
+Check the account if you have several. Try “Which folder are we in? Please leave the files as they are.”
+Start the chat and open its card on the board. Repeat with another agent when you want to use it.
+Antigravity replies in the chat view without a terminal.
 
 ## Warm and cold
 

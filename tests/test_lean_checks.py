@@ -31,6 +31,31 @@ class LeanChecks(unittest.TestCase):
             'test_link (tests.node.Link.test_link) ... ok')]
         self.assertEqual(list(recoveries(runs)), [('tests.node.Link.test_link', 1, 4)])
 
+    def test_output_between_the_test_name_and_verdict_does_not_hide_a_retry(self):
+        name = 'test_upload (tests.chat.Image.test_upload) ... message from fixture'
+        runs = [outcomes([name, 'details', 'ERROR'], False), outcomes([name, 'ok'], False)]
+        self.assertEqual(list(recoveries(runs)), [('tests.chat.Image.test_upload', 1, 2)])
+
+    def test_removal_can_use_the_windows_load_fixture_without_delaying_the_link(self):
+        from unittest import mock
+        from scripts.checks.tries import run
+        binary = str(Path.cwd() / 'switchboard_node-abc.exe')
+        listing = mock.Mock(returncode=0, stdout='keys::tests::remove: test\n')
+        passed = mock.Mock(returncode=0, stdout='test result: ok. 1 passed; 0 failed; 0 ignored;')
+        with mock.patch.dict(run.os.environ, SB_NODE_TEST_BIN=binary, SB_TRY_CPU='1'), \
+                mock.patch.object(run, 'SYSTEM', 'windows'), mock.patch.object(Path, 'is_file', return_value=True), \
+                mock.patch.object(run, 'child', side_effect=[listing] + [passed] * 12) as child, \
+                mock.patch.object(run, 'ThreadPoolExecutor') as pool, mock.patch.object(run.threading, 'Thread') as busy, \
+                mock.patch('builtins.print'):
+            pool.return_value.__enter__.return_value.map.side_effect = map
+            status, detail = run.rust_checks(713, 'node', ['remove'], 'removal')
+        self.assertEqual(status, 'PASS')
+        self.assertIn('12 runs', detail)
+        busy.return_value.start.assert_called_once()
+        busy.return_value.join.assert_called_once()
+        self.assertEqual(child.call_count, 13)
+        self.assertTrue(all(not call.kwargs['delay_link'] for call in child.call_args_list[1:]))
+
     def test_rust_retry_must_be_in_the_same_binary(self):
         def run(binary, result):
             return outcomes([f'Running unittests src/lib.rs ({binary})', f'test tests::link ... {result}'], True)

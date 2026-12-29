@@ -356,6 +356,51 @@ fn asked_for_again_it_shows_the_other_agent_unless_one_is_under_way(cx: &mut Tes
     assert_eq!(show(Agent::Codex, cx), (Step::Sign, Agent::OpenCode));
 }
 
+#[gpui::test]
+fn changing_home_drops_the_previous_install_targets(cx: &mut TestAppContext) {
+    let app = cx.update(state::init_for_test);
+    app.update(cx, |s, _| s.snap.machines = machines(json!([pc("studio", missing("codex"))])));
+    let w = cx.add_window(|win, cx| AgentsView::new(Some(Agent::Codex), Some("studio".into()), win, cx));
+    w.read_with(cx, |v, cx| assert_eq!(v.chosen(cx).len(), 1)).unwrap();
+    app.update(cx, |s, cx| {
+        s.prefs_epoch += 1;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    w.read_with(cx, |v, cx| assert!(v.step == Step::Pick && v.chosen(cx).is_empty())).unwrap();
+}
+
+#[gpui::test]
+fn reopening_for_one_computer_drops_the_previous_install_targets(cx: &mut TestAppContext) {
+    let app = cx.update(state::init_for_test);
+    app.update(cx, |s, _| {
+        s.snap.machines = machines(json!([pc("studio", missing("codex")), pc("laptop", missing("codex"))]))
+    });
+    let w = cx.add_window(|win, cx| AgentsView::new(Some(Agent::Codex), Some("studio".into()), win, cx));
+    w.update(cx, |v, _, cx| {
+        v.show(Some(Agent::Codex), Some("laptop".into()), cx);
+        assert_eq!(v.ticks, BTreeSet::from(["laptop".to_string()]));
+        assert_eq!(v.chosen(cx).len(), 1);
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn setup_only_suggests_picking_computers_when_one_can_be_picked(cx: &mut TestAppContext) {
+    let app = cx.update(state::init_for_test);
+    let w = cx.add_window(|win, cx| AgentsView::new(Some(Agent::Codex), None, win, cx));
+    for (rows, words) in [
+        (json!([]), "Connect a computer"),
+        (json!([pc("studio", json!({"online":false}))]), "online"),
+        (json!([pc("studio", missing("codex"))]), "Choose"),
+        (json!([pc("studio", there("codex", json!([codex("work", "Work", true)])))]), "new chat"),
+        (json!([pc("studio", json!({}))]), "status"),
+    ] {
+        app.update(cx, |s, _| s.snap.machines = machines(rows));
+        w.read_with(cx, |v, cx| assert!(v.pick_help(v.app.read(cx)).contains(words), "{words}")).unwrap();
+    }
+}
+
 const CODEX: &str = "Follow these steps:\r\n\r\n1. Open this link in your browser and sign in to your account\r\n   \
                      https://auth.openai.com/codex/device\r\n\r\n2. Enter this one-time code (expires in 15 minutes)\
                      \r\n   ABCD-12345\r\n";

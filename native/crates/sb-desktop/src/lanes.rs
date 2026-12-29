@@ -1435,8 +1435,8 @@ impl BoardView {
                 && size_fits(c.card_w, &state_len, l, stale)
         });
         let a11y_state = card_a11y_state(&state, pill.map(|(w, _)| w), live.word);
-        let card_a11y =
-            format!("{}, on {}, {}{}", s.topic, s.machine_label, a11y_state, if needs { ", needs you" } else { "" });
+        let machine = (!board::hide_computers(&c.app.snap)).then_some(s.machine_label.as_str());
+        let card_a11y = card_label(&s.topic, machine, &a11y_state, needs);
         ui::focusable(div().id(SharedString::from(format!("card-{}", s.key))), &t)
             .role(gpui::Role::ListBoxOption)
             .aria_label(card_a11y)
@@ -1701,7 +1701,7 @@ impl BoardView {
                     crate::startask::start_card(&t, &self.app, c.app, s, crate::startask::At::Board)
                 };
                 // (a line without anything to press takes only the room it needs)
-                let room = if quick.is_some() || request.is_some() || start.is_some() { 96. } else { 36. };
+                let room = question_height(quick.is_some() || request.is_some() || start.is_some());
                 let body = quick.or(request).or_else(|| {
                     (job.is_none() && !s.starts_only && !s.held)
                         .then(|| s.wait_line(now, Some(sb_core::model::NEEDS_CARD)))
@@ -1722,14 +1722,9 @@ impl BoardView {
                         .id(SharedString::from(format!("board-question-{}", s.key)))
                         .mt(px(2.))
                         .flex_none()
-                        .min_h(px(room))
-                        .max_h(px(140.))
+                        .h(px(room))
                         .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .children(body)
-                        .children(start),
+                        .child(div().flex().flex_col().gap(px(6.)).children(body).children(start)),
                 )
             })
             .into_any_element()
@@ -2015,7 +2010,17 @@ fn check_text(text: &str) -> String {
 /// How wide the fade is at an edge the board scrolls past.
 const X_FADE: f32 = 36.;
 
-fn visible_rows(col: Column, total: usize, expanded: bool) -> usize {
+fn question_height(actions: bool) -> f32 {
+    if actions { 96. } else { 36. }
+}
+
+#[test]
+fn long_questions_scroll_inside_the_same_slot() {
+    assert_eq!(question_height(false), 36.);
+    assert_eq!(question_height(true), 96.);
+}
+
+pub(crate) fn visible_rows(col: Column, total: usize, expanded: bool) -> usize {
     if col == Column::Cold && !expanded { total.min(board::QUIET_KEEP) } else { total }
 }
 
@@ -2042,6 +2047,11 @@ const CONTROLS_W: f32 = 86.;
 /// What the Cold column's card says for its two choices, using words instead of a dot separator.
 fn cold_cost_line(resume: u64, fresh: u64) -> String {
     format!("Resume {} or start fresh {}", fmt::k(resume), fmt::k(fresh))
+}
+
+fn card_label(topic: &str, machine: Option<&str>, state: &str, needs: bool) -> String {
+    let location = machine.map(|name| format!(", on {name}")).unwrap_or_default();
+    format!("{topic}{location}, {state}{}", if needs { ", needs you" } else { "" })
 }
 
 /// Accessible state text for a card: when the details line omits the state because the header pill already says it
@@ -2213,6 +2223,12 @@ mod tests {
         assert!(cost_fits(320., "As of 35s ago", "expensive", true));
         // Too narrow for a badge at all, as before.
         assert!(!cost_fits(160., "", "expensive", false));
+    }
+
+    #[test]
+    fn card_location_is_optional_without_losing_the_question() {
+        assert_eq!(super::card_label("Notes", None, "Waiting", true), "Notes, Waiting, needs you");
+        assert_eq!(super::card_label("Notes", Some("Desk"), "Working", false), "Notes, on Desk, Working");
     }
 
     #[test]

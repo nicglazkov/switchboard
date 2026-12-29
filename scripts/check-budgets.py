@@ -173,6 +173,12 @@ def evidence(folder, build, peaks=None, *, baseline=False, notes=None):
     if baseline and check_limits(measured, dict.fromkeys(limits, math.inf), required=notes is None):
         raise ValueError('Incomplete earlier benchmark')
     if peaks is not None:
+        # The overnight run reports these even though they have no separate
+        # ceiling. Keep the counts for comparison without requiring old builds
+        # to have recorded them.
+        for key in ('soak_open_files', 'soak_files', 'soak_programs', 'soak_rss_mb', 'soak_cpu_pct', 'soak_disk_mb'):
+            if sampler.numeric(measured.get(key)):
+                peaks['linux benchmark ' + key] = measured[key]
         for key in limits:
             if key in measured:
                 peaks['linux benchmark ' + key] = measured[key]
@@ -880,9 +886,9 @@ def main(argv=None):
     ap.add_argument('--release', help='Check saved build evidence in SB_BUDGET_DIR.')
     ap.add_argument('--exception', type=Path, default=os.environ.get('SB_BUDGET_EXCEPTION'),
                     help='Written exception for missing evidence, with build and reason in JSON.')
-    ap.add_argument('--packages', type=Path)
+    ap.add_argument('--packages', type=Path, default=os.environ.get('SB_BUDGET_PACKAGES') or None)
     ap.add_argument('--snapshot', type=Path)
-    ap.add_argument('--last', type=Path)
+    ap.add_argument('--last', type=Path, default=os.environ.get('SB_BUDGET_LAST') or None)
     ap.add_argument('--stage-previous', type=Path, help='Copy an earlier measurement directory into SB_BUDGET_DIR/previous.')
     args = ap.parse_args(argv)
     if args.stage_previous and (not args.release or not os.environ.get('SB_BUDGET_DIR')):

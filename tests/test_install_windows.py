@@ -894,6 +894,24 @@ class Standby(Windows):
                 self.assertEqual(self.tasks(), self.ALL)
         self.assertFalse((self.base / 'by-hand.txt').exists())
 
+    def test_failed_move_from_manual_start_leaves_no_new_logon_tasks(self):
+        code, out = self.install(self.kit('1.0.0'), '-NoTasks')
+        self.assertEqual(code, 0, out)
+        code, out = self.install(self.kit('2.0.0'), '-Logon', FAKE_NO_TASK='SwitchboardDownloads')
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.answer(), '1.0.0')
+        self.assertTrue((self.base / 'by-hand.txt').exists())
+        self.assertEqual(self.tasks(), [])
+
+    def test_failed_login_change_restores_the_trigger_on_each_replaced_task(self):
+        self.installed()
+        tasks = self.tmp / 'tasks'
+        before = {name: (tasks / name).read_text('utf-16') for name in self.ALL}
+        code, out = self.install(self.kit('2.0.0'), '-Logon', FAKE_NO_TASK='SwitchboardDownloads')
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.answer(), '1.0.0')
+        self.assertEqual({name: (tasks / name).read_text('utf-16') for name in self.ALL}, before)
+
     def test_a_task_that_cannot_be_removed_puts_the_server_back(self):
         self.installed()
         before = self.files()

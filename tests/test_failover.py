@@ -322,6 +322,48 @@ class FailoverTests(unittest.TestCase):
         self.assertTrue(any(req.get('release') and req.get('folder') == 'app' for _, req in self.calls))
         self.assertTrue(self.fo.push_blocked_reason('laptop', sid=SID1))
 
+    def test_offline_release_is_confirmed_only_after_the_helper_answers(self):
+        self.fo.checkpoint('laptop', SID1, explicit=True)
+        self.state['laptop']['online'] = False
+        fork = self.fo.carry_on(dict(machine='laptop', sid=SID1))['fork']
+        body = dict(op='release_guard', machine='laptop', sid=SID1, fork_id=fork['id'])
+        self.assertFalse(self.fo.post(dict(body, fork_id='other'), origin='app')['ok'])
+        receipt = self.fo.post(body, origin='app')['fork']
+        self.assertTrue(receipt['orig_released'])
+        self.assertFalse(receipt.get('orig_release_confirmed'))
+        self.state['laptop']['online'] = True
+        self.fo.after_poll()
+        current = self.fo.summary()['forks'][0]
+        self.assertTrue(current['orig_release_confirmed'])
+        self.assertFalse(current.get('dst_release_confirmed'))
+        self.assertTrue(current['push_blocked_orig'] and current['push_blocked_dst'])
+        self.state['laptop']['online'] = False
+        again = self.fo.post(body, origin='app')['fork']
+        self.assertTrue(again['orig_release_confirmed'])
+        chosen = self.fo.resolve(dict(fork_id=fork['id'], choice='keep_original'))['fork']
+        self.assertTrue(chosen['orig_release_confirmed'])
+        self.assertNotIn(self.fo._token(fork['id'], 'orig'), self.fo.data['releases'])
+
+    def test_release_uses_the_guarded_checkout_when_the_old_folder_was_reused(self):
+        self.fo.checkpoint('laptop', SID1, explicit=True)
+        self.state['laptop']['online'] = False
+        self.fo.carry_on(dict(machine='laptop', sid=SID1))
+        self.state['laptop']['online'] = True
+        self.state['laptop']['sessions'][0]['folder'] = 'moved'
+        real = self.app._call_fn
+
+        def moved(machine, req):
+            if req['verb'] == 'ws_guard' and not req.get('release'):
+                return dict(ok=True, paused=True, folder='moved')
+            return real(machine, req)  # Both folders still contain valid checkouts.
+
+        self.app._call_fn = moved
+        self.fo.after_poll()
+        self.state['laptop']['sessions'] = []
+        receipt = self.fo.post(dict(op='release_guard', machine='laptop', sid=SID1), origin='app')['fork']
+        self.assertTrue(receipt['orig_release_confirmed'])
+        self.assertEqual([r.get('folder') for m, r in self.calls if m == 'laptop' and r.get('release')], ['moved'])
+
     def test_release_finds_the_original_by_chat_after_a_folder_move(self):
         self.fo.checkpoint('laptop', SID1, explicit=True)
         self.state['laptop']['online'] = False
@@ -402,6 +444,33 @@ class FailoverTests(unittest.TestCase):
         self.assertTrue(any(r['verb'] == 'ws_drop' for _, r in self.calls))
         self.assertFalse(any(r['verb'] == 'start' for _, r in self.calls))
 
+    def test_destination_must_support_the_saved_agent(self):
+        self.state['studio']['agent_features'] = {'claude': []}
+        self.machines['other'] = {'name': 'other'}
+        self.state['other'] = dict(self.state['studio'], agent_features={'claude': ['start']})
+        saved = {'agent': 'claude', 'folder': 'app'}
+        self.assertEqual(self.fo._pick_destination('laptop', saved), ('other', 'app'))
+        with self.assertRaises(FakeHttpError):
+            self.fo._pick_destination('laptop', saved, 'studio')
+
+    def test_agent_disabled_during_transfer_releases_copy_without_starting(self):
+        self.fo.checkpoint('laptop', SID1, explicit=True)
+        self.state['laptop']['online'] = False
+        original = self.app._call_fn
+
+        def rpc(machine, req):
+            result = original(machine, req)
+            if req['verb'] == 'ws_apply':
+                self.state['studio']['agent_features'] = {'claude': []}
+            return result
+
+        self.app._call_fn = rpc
+        with self.assertRaises(FakeHttpError):
+            self.fo.carry_on(dict(machine='laptop', sid=SID1))
+        self.assertTrue(any(r['verb'] == 'ws_drop' for _, r in self.calls))
+        self.assertFalse(any(r['verb'] == 'start' for _, r in self.calls))
+        self.assertFalse(self.fo.data['forks'])
+
     def test_first_full_save_can_start_without_a_destination_project(self):
         original = self.app._call_fn
 
@@ -463,6 +532,20 @@ class FailoverTests(unittest.TestCase):
         self.assertFalse(self.fo.summary()['forks'])
         self.assertEqual(sum(r['verb'] == 'start' for _, r in self.calls), 1)
         self.assertTrue(any(r.get('release') for _, r in self.calls))
+
+    def test_ninety_daily_saves_keep_only_the_current_payload(self):
+        sizes = []
+        for day in range(90):
+            self.app._now += 86400
+            if day == 45:
+                self.fo = failover_mod.Failover(self.app, self.cfg_dir, FakeHttpError)
+                self.app.feat.failover = self.fo
+            point = self.fo.checkpoint('laptop', SID1, explicit=True)['checkpoint']
+            files = list(self.fo.ckpt_dir.glob('ck-*.json'))
+            self.assertEqual([p.name for p in files], [point['snap_id'] + '.json'])
+            sizes.append(files[0].stat().st_size)
+        self.assertGreater(sizes[0], 0)
+        self.assertEqual(min(sizes), max(sizes))
 
     def test_locked_old_save_is_retired_after_restart(self):
         from unittest.mock import patch
@@ -727,6 +810,12 @@ class FailoverTests(unittest.TestCase):
         self.assertTrue(out['ok'])
         fork_id = out['fork']['id']
         dst_folder = out['fork']['dst_folder']
+        self.assertIn('Laptop may have newer work', out['fork']['warning'])
+        start, = [r for _, r in self.calls if r['verb'] == 'start']
+        self.assertEqual(start['folder'], dst_folder)
+        self.assertIn('Last progress: Tests pass', start['prompt'])
+        self.assertIn('Note: Build checkout', start['prompt'])
+        self.assertIn('may have newer work', start['prompt'])
 
         # Laptop wakes back up -> after_poll marks fork diverged, BOTH copies kept, BOTH push-blocked!
         self.state['laptop']['online'] = True

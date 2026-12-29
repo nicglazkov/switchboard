@@ -451,7 +451,14 @@ impl BoardView {
                     .text_color(t.dim)
                     .children(s.acp().map(|a| div().flex_none().mr(px(6.)).child(a.name())))
                     .child(ui::icon("folder", 13., t.faint).flex_none())
-                    .child(ui::wrap(format!("{}, {}", s.machine_label, s.folder)).flex_1()),
+                    .child(
+                        ui::wrap(if sb_core::board::hide_computers(&c.app.snap) {
+                            s.folder.clone()
+                        } else {
+                            format!("{}, {}", s.machine_label, s.folder)
+                        })
+                        .flex_1(),
+                    ),
             )
             .children(self.parent_link(c, s))
             .children(self.subs_link(c, s))
@@ -1126,6 +1133,7 @@ impl BoardView {
                     .child(div().absolute().top(px(-2.)).h(px(8.)).w(px(2.)).left(relative(0.5)).bg(t.faint)),
             )
             .into_any_element();
+        let single = sb_core::board::hide_computers(&c.app.snap);
         let machine = if c.app.snap.machine(&s.machine).is_some_and(|m| m.is_offline()) {
             format!("{} (offline)", s.machine_label)
         } else {
@@ -1142,10 +1150,15 @@ impl BoardView {
                 .flex_col()
                 .gap(px(8.))
                 .child(row(cell("Context", ctx).into_any_element(), last))
-                .child(row(
-                    cell("Agent", txt(agent.name().into())).into_any_element(),
-                    cell("Computer", txt(machine)).into_any_element(),
-                ))
+                .child(if single {
+                    cell("Agent", txt(agent.name().into())).into_any_element()
+                } else {
+                    row(
+                        cell("Agent", txt(agent.name().into())).into_any_element(),
+                        cell("Computer", txt(machine)).into_any_element(),
+                    )
+                    .into_any_element()
+                })
                 .into_any_element();
         }
         div()
@@ -1162,7 +1175,12 @@ impl BoardView {
                     .into_any_element(),
                 cell("Last active", txt(fmt::when(s.active, now))).into_any_element(),
             ))
-            .child(row(cell("Computer", txt(machine)).into_any_element(), cell("Memory", txt(mem)).into_any_element()))
+            .child(if single {
+                cell("Memory", txt(mem)).into_any_element()
+            } else {
+                row(cell("Computer", txt(machine)).into_any_element(), cell("Memory", txt(mem)).into_any_element())
+                    .into_any_element()
+            })
             .into_any_element()
     }
 

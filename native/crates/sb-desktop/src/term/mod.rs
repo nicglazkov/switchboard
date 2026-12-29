@@ -615,6 +615,8 @@ pub struct TermTab {
     /// Files on their way to the chat's machine (upload.rs).
     pub(crate) uploads: Vec<upload::Upload>,
     pub(crate) up_seq: u64,
+    /// Only uploads begun during this job may follow its result to a new chat ID.
+    upload_job: Option<(u64, String)>,
     /// The cursor's blink: showing now, and the timer that flips it while this tab has focus.
     blink_on: bool,
     blink_task: Option<gpui::Task<()>>,
@@ -768,6 +770,7 @@ impl TermTab {
             finding: Default::default(),
             uploads: Vec::new(),
             up_seq: 0,
+            upload_job: None,
             blink_on: true,
             blink_task: None,
             blink_visibility: None,
@@ -1142,7 +1145,10 @@ impl TermTab {
                 || self.fake_live.is_some()
                 // a sign-in's program ends with its connection, and there is no chat to come back to
                 || self.login.is_some()
-                || self.uploads.iter().any(|u| matches!(u.state, upload::UpState::Sending)),
+                || self
+                    .uploads
+                    .iter()
+                    .any(|u| matches!(u.state, upload::UpState::Sending | upload::UpState::WaitingForTerminal)),
         };
         if park::parks(&h) {
             self.park(cx);
@@ -2125,6 +2131,7 @@ impl TermTab {
         self.unsent = false;
         self.settling = None;
         self.ahead.wait_up_to(typeahead::REVIVE_KEEP);
+        self.upload_job = None;
         self.phase = Phase::Job(String::new());
         let told = self.starting(way);
         let epoch = self.epoch;
@@ -2180,6 +2187,7 @@ impl TermTab {
         self.ended_at = None;
         self.stop_reconnect();
         self.drop_conn();
+        self.upload_job = None;
         self.phase = Phase::Job(job);
         self.changed(cx);
     }
@@ -2315,6 +2323,7 @@ impl TermTab {
                 if let Some(s) = &self.sid {
                     self.key = Some(format!("{}:{}", self.machine, s));
                 }
+                self.upload_job = self.key.clone().map(|key| (self.epoch, key));
                 if self.label.is_empty() {
                     self.label = self.app.read(cx).snap.label_of(&self.machine).unwrap_or_else(|| self.machine.clone());
                 }
@@ -2919,7 +2928,9 @@ impl TermTab {
         let text = item.and_then(|c| c.text());
         let text = text.filter(|t| !t.is_empty());
         if disconnected {
-            if self.local.is_none() && (files || text.is_some()) {
+            if self.local.is_some() && text.is_some() {
+                self.not_pasted_note("The local terminal isn't running. Paste again in a running terminal.", cx);
+            } else if files || text.is_some() {
                 self.not_pasted_note("The terminal is disconnected. Reconnect, then paste again.", cx);
             }
             return;
@@ -5593,6 +5604,9 @@ mod held_paste_tests {
             t.view_choice = Some((key.clone(), true));
             t.sync_conversation(cx);
             let machine = t.machine.clone();
+            t.replies = 1;
+            assert_eq!(t.path_step(), upload::ReplyStep::Wait);
+            assert!(!t.upload_waits_for_terminal(), "the visible draft needs no terminal");
             assert!(!t.deliver_upload("elsewhere", Some(&key), "wrong.txt", cx));
             assert!(t.deliver_upload(&machine, Some(&key), "notes.txt", cx));
             assert_eq!(t.visible_page().unwrap().read(cx).typed(), "notes.txt");
@@ -6484,6 +6498,21 @@ mod held_paste_tests {
     }
 
     #[gpui::test]
+    fn a_stopped_local_shell_reports_unsent_text_and_file_paths(cx: &mut TestAppContext) {
+        let (tab, rx) = attached(cx);
+        tab.update(cx, |t, cx| {
+            t.local = Some(Profile { id: "test".into(), name: "Shell".into(), program: "test".into(), args: vec![] });
+            t.phase = Phase::Failed("Stopped".into());
+            t.paste_from(|_| Some(ClipboardItem::new_string("echo hello".into())), cx);
+            assert_eq!(notes(t), 1);
+            t.uploads.clear();
+            t.send_files(vec!["notes.txt".into()], cx);
+            assert_eq!(notes(t), 1);
+        });
+        assert!(sent(&rx).is_empty());
+    }
+
+    #[gpui::test]
     fn a_failed_local_write_is_visible(cx: &mut TestAppContext) {
         let (tab, _rx) = attached(cx);
         tab.update(cx, |t, cx| {
@@ -6791,6 +6820,33 @@ mod held_paste_tests {
     }
 
     #[gpui::test]
+    fn only_a_paste_during_the_matching_start_follows_its_new_id(cx: &mut TestAppContext) {
+        let (tab, rx) = attached(cx);
+        tab.update(cx, |t, cx| {
+            t.key = Some("studio:old".into());
+            let before = t.upload_destination();
+            t.phase = Phase::Job("resume".into());
+            let during = t.upload_destination();
+            let tx = t.conn.clone();
+            let done = AppEvent::JobDone {
+                id: "resume".into(),
+                machine: Some("studio".into()),
+                sid: Some("new".into()),
+                bg: None,
+            };
+            t.on_app(&done, cx);
+            t.phase = Phase::Open;
+            t.conn = tx;
+            t.settling = None;
+            assert!(!t.deliver_upload(&before.0, t.upload_key(&before).as_deref(), "old.png", cx));
+            assert!(t.deliver_upload(&during.0, t.upload_key(&during).as_deref(), "new.png", cx));
+            t.key = Some("studio:other".into());
+            assert!(!t.deliver_upload(&during.0, t.upload_key(&during).as_deref(), "wrong.png", cx));
+        });
+        assert_eq!(sent(&rx), "new.png ");
+    }
+
+    #[gpui::test]
     fn an_image_pasted_while_a_chat_is_starting_waits_for_the_terminal(cx: &mut TestAppContext) {
         let (tab, _rx) = attached(cx);
         tab.update(cx, |t, _| {
@@ -6798,6 +6854,7 @@ mod held_paste_tests {
             t.reconnect = None;
             for p in [Phase::Job("j1".into()), Phase::Ticket, Phase::Dial, Phase::Hub] {
                 t.phase = p;
+                assert!(t.upload_waits_for_terminal());
                 assert_eq!(t.path_step(), upload::ReplyStep::Wait);
             }
             t.phase = Phase::Open;

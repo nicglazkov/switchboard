@@ -105,6 +105,10 @@ VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 mkdir -p dist
 scp -q "$H:$REMOTE/native/dist/Switchboard-$VER.dmg" dist/
 if [ "$STEP" = build ]; then
+  # mac-dmg already built the universal app, zip and matching symbols.
+  scp -q "$H:$REMOTE/native/dist/Switchboard-mac.zip" "$H:$REMOTE/native/dist/Switchboard-mac.zip.build" dist/
+  mkdir -p dist/symbols
+  rsync -a "$H:$REMOTE/native/dist/symbols/" dist/symbols/
   # (the node and hub that are on the list, so the ones here are the ones that get signed)
   scp -q "$H:$REMOTE/native/dist/unsigned.sha256" dist/unsigned-mac.sha256
   scp -q "$H:$REMOTE/native/dist/switchboard-node-mac" "$H:$REMOTE/native/dist/switchboard-hub-mac" dist/

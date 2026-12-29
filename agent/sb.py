@@ -10347,9 +10347,11 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
     cond_spent = 0.0  # after an update every row is uncounted at once: a poll counts for a few seconds, the next go on
     model = summary_model()
     ttls = _jdict(state_dir / TTL_FILE)
-    here = (compact_or_none() or {}).get('value')  # this computer's compact window, for a chat with no reading yet
+    compact = _job_poll.compact if hasattr(_job_poll, 'compact') else compact_or_none()
+    here = (compact or {}).get('value')  # this computer's compact window, for a chat with no reading yet
     ttls_before = dict(ttls)
     cu_cj = _jdict(claude_json_path(ACCOUNT_DEFAULT)) if sys.platform == 'darwin' or IS_WIN else None  # computer use, per folder
+    cu_by_folder = {}  # only for this list, with this account's settings snapshot
     per_acct = {}  # an account other than the default one: its own settings and its own per-folder computer use
 
     def acct_of(aid):
@@ -10420,8 +10422,12 @@ def _list_sessions(now, agents, replaced_out, procs, skip, at):
         dirs = [x[1] for x in (full.get(sid) or {}).get('flags') or [] if x[0] == '--add-dir' and len(x) > 1]
         if dirs:
             s['flags']['dirs'] = dirs  # the extra folders it was launched with, as the picker names them
-        if r_cj is not None and c.get('cwd') and computer_use_on(c['cwd'], r_cj):
-            s['flags']['computer'] = s['now']['computer'] = True  # its folder has computer use: the chat gets it at start
+        if r_cj is not None and c.get('cwd'):
+            key = (acct, c['cwd'])
+            if key not in cu_by_folder:
+                cu_by_folder[key] = computer_use_on(c['cwd'], r_cj)
+            if cu_by_folder[key]:
+                s['flags']['computer'] = s['now']['computer'] = True  # its folder has computer use: the chat gets it at start
         if (launched.get(sid) or {}).get('chrome') and c.get('chrome_loaded') is False and not c.get('chrome_used'):
             s['chrome_missing'] = True  # asked for Claude in Chrome, but Claude Code started the chat without it
             s['chrome_ver'], s['signin'] = c.get('chrome_ver'), c.get('signin')
@@ -11198,6 +11204,11 @@ class TrustNeeded(ValueError):
         return {'need': 'trust', 'folder_shown': self.shown, 'declined': self.declined, **({'own': self.own} if self.own else {})}
 
 
+def _reported_roam():
+    conf = agent_conf()
+    return None if conf.get('unread') else conf.get('roam') is not False
+
+
 def roam_on():
     """Chats may start anywhere in the home folder. Off only when the server's Settings turned it off."""
     return agent_conf().get('roam') is not False
@@ -11331,7 +11342,7 @@ def resolve_folder(folder, must_exist=True, strict_last=False):
         if _root_private(p, root):
             raise ValueError(PRIVATE_MSG)
         if must_exist and not p.is_dir():
-            raise ValueError(f'folder does not exist: {shown_path(p)}')
+            raise ValueError(f'This folder does not exist or cannot be opened: {shown_path(p)}. Choose another folder.')
         return p
     if strict_last and parts and not valid_name(parts[-1]):
         raise ValueError('folder names may use letters, digits, space, dot, dash and underscore (max 64)')
@@ -11344,7 +11355,7 @@ def resolve_folder(folder, must_exist=True, strict_last=False):
     if real is None or (_private(real) if in_home else any(x.startswith('.') for x in real)):
         raise ValueError(PRIVATE_MSG)
     if must_exist and not p.is_dir():
-        raise ValueError(f'folder does not exist: {shown_path(p)}')
+        raise ValueError(f'This folder does not exist or cannot be opened: {shown_path(p)}. Choose another folder.')
     return p
 
 
@@ -11937,6 +11948,19 @@ def _list_changes(rows, known):
     return {'session_changes': changes}
 
 
+CHAT_FULL = "The chat computer's disk is full. Free up space there."
+CHAT_READ_ONLY = "The chat computer can't save changes on a read-only disk. Check write access there."
+
+
+def storage_problem(exc):
+    if isinstance(exc, OSError):
+        if exc.errno == errno.ENOSPC or getattr(exc, 'winerror', None) in (39, 112):
+            return CHAT_FULL
+        if exc.errno == errno.EROFS:
+            return CHAT_READ_ONLY
+    return None
+
+
 def rpc(req, now, agents=None):
     try:
         if not isinstance(req, dict) or not isinstance(req.get('verb'), str):
@@ -12028,12 +12052,13 @@ def rpc(req, now, agents=None):
             requested = req.get('master_counters')
             up = _list_field('uptime', uptime_s)
             files = {}
+            _job_poll.compact = compact = compact_or_none()
             _job_poll.files = files
             _job_poll.wanted = {k for k in requested if isinstance(k, str)} if isinstance(requested, list) else set()
             try:
                 sessions = agent_rows(now, ags, replaced, procs, up, include_acp=True, prune=True, failures=failures)
             finally:
-                del _job_poll.files, _job_poll.wanted
+                del _job_poll.files, _job_poll.wanted, _job_poll.compact
             known = known and not failures
             if failures and not sessions:
                 # A failed poll keeps the last readable list on the server.
@@ -12083,7 +12108,7 @@ def rpc(req, now, agents=None):
                 home_work = None
             awake = _list_field('awake_state', lambda: awake_status(now))
             return {'ok': True, 'machine': machine_name(), 'os': device['os'], 'device': device, 'root_set': root_set,
-                    'roam': _list_field('roam', lambda: None if agent_conf().get('unread') else roam_on()),
+                    'roam': _list_field('roam', _reported_roam),
                     'answer_file': _list_field('answer_file', gate_on, False), 'root': root, 'home_work': home_work,
                     **_list_changes(sessions, req.get('known_sessions')), 'setup': setup,
                     'replaced': replaced, 'limits': _list_field('limits', lambda: latest_limits(now)),
@@ -12099,7 +12124,7 @@ def rpc(req, now, agents=None):
                                  'codex': _list_field('codex_version', codex_version)},
                     'models': models_or_none(), 'root_suggest': root_suggest() if root_set is False else None,
                     **acp_or_nothing(now), **setup_or_nothing(now, claude_now),
-                    'compact': compact_or_none(), 'spend': spend, 'up': up,
+                    'compact': compact, 'spend': spend, 'up': up,
                     'accounts': _list_field('accounts', lambda: accounts_wire(now), []),
                     **({'awake_state': awake} if awake else {})}
         if verb == 'folders':
@@ -12303,8 +12328,10 @@ def rpc(req, now, agents=None):
         retry = getattr(e, 'retry_s', None)
         return {'ok': False, 'error': str(e), **(e.extra() if isinstance(e, (TrustNeeded, AgyNeeds, OtherWorks, NativeFallback)) else {}),
                 **({'retry_s': retry} if isinstance(retry, (int, float)) and retry > 0 else {})}
-    except Exception:
+    except Exception as e:
         log(f'rpc failed: {traceback.format_exc()}')
+        if why := storage_problem(e):
+            return {'ok': False, 'error': why}
         return {'ok': False, 'error': 'Something went wrong. Check sb.log on that computer.'}
 
 
@@ -12372,6 +12399,8 @@ class _AttachScreen:
                 self.down()
             elif ch == '\b':
                 self.x = max(0, self.x - 1)
+            elif ch == '\t':
+                self.x = min(199, (self.x // 8 + 1) * 8)
             elif ch >= ' ' and not unicodedata.combining(ch):
                 if self.x >= 200:
                     self.x = 0
@@ -12432,7 +12461,7 @@ class _AttachScreen:
                     self.rows[self.y] = ''
         self.x, self.y = max(0, min(199, self.x)), max(0, min(49, self.y))
 
-    def box(self):
+    def box(self, pasted=None):
         # Match the Claude frames in sb-core/term/textbox.rs. A choice mark alone
         # is not a prompt. Require bracketed paste and a completed redraw too.
         if not self.paste or self.painting or self.pending or self.decode.getstate()[0]:
@@ -12464,9 +12493,16 @@ class _AttachScreen:
                     r.strip().startswith(('⏵', '⏸')) for r in below[-2:]):
                 return None
             value = '\n'.join(content).strip()
+            # Undo only the extra display cell feed() reserves for wide glyphs.
+            value = ''.join(c for j, c in enumerate(value)
+                            if not (c == ' ' and j and unicodedata.east_asian_width(value[j-1]) in ('F', 'W')))
             if value == 'Press up to edit queued messages':
                 return ''  # Claude's own grey hint, not a draft
-            return None if re.match(r'!|\d+[.)]', value) else value
+            # A numbered draft may be a choice. Only accept it as the exact
+            # echo of the paste we just made into an empty prompt.
+            if value.startswith('!') or (re.match(r'\d+[.)]', value) and not (pasted and _same_draft(value, pasted))):
+                return None
+            return value
         return None
 
 
@@ -12475,17 +12511,35 @@ def _attach_question(sid):
     return bool(gate_opens(time.time(), sid, unread) or unread)
 
 
+def _drawn(text):
+    """The text without the marks the screen reader leaves out: accents and vowel signs of their own, joiners."""
+    import unicodedata
+    return ''.join(c for c in text if not unicodedata.combining(c) and unicodedata.category(c) not in ('Mn', 'Me', 'Cf'))
+
+
+def _same_draft(shown, text):
+    """Whether the box holds this text. The box wraps long lines, so a row's end may be a space or nothing in the
+    text. Inside a row the words must match, so 'he llo' is somebody's own draft and not our 'hello'."""
+    shown, text = _drawn(shown), _drawn(text)
+    rows = [r'\s+'.join(map(re.escape, row.split())) for row in shown.split('\n') if row.strip()]
+    return bool(rows) and re.fullmatch(r'\s*'.join(rows), text.strip()) is not None
+
+
 def _attach_submit(sid, text, transcript, screen, write, entering, clock=time.monotonic):
     """'later': Enter was not pressed, so it may try again. After Enter it is 'sent' or 'unclear', never a second try."""
     shown = screen(5, initial=True)
-    left = shown and ''.join(shown.split()) == ''.join(text.split())  # from a try that stopped before Enter
+    # Another viewer can be editing this box. A draft that only matches
+    # after deleting spaces (e.g. “now here” vs “nowhere”) is not our retry.
+    left = shown and _same_draft(shown, text)
     if (shown != '' and not left) or _attach_question(sid):
         return 'later'
     if not left:
         write(b'\x1b[200~' + text.replace('\n', '\r').encode('utf-8') + b'\x1b[201~')
         shown = screen(3, filled=True)
     # Claude folds long pastes into a numbered chip and wraps other lines.
-    if not shown or (''.join(shown.split()) != ''.join(text.split())
+    # This is our own paste into an empty box, so spaces don't count: a glyph drawn one cell wider must not
+    # keep the message here for good.
+    if not shown or (''.join(_drawn(shown).split()) != ''.join(_drawn(text).split())
                      and not re.fullmatch(r'\[Pasted text #\d+[^\]]*\]', shown)):
         return 'later'
     if _attach_question(sid):
@@ -12575,7 +12629,7 @@ def _attach_worker():
             try:
                 part = chunks.get(timeout=0.04)
             except queue.Empty:
-                value = view.box()
+                value = view.box(text.strip() if filled else None)
                 if value is not None and (initial or bool(value) == filled):
                     return value
                 continue
@@ -13155,11 +13209,11 @@ def rpc_jobs(verb, req, now, get_agents):
         mode, origin, via, topic = req.get('mode') or 'normal', req.get('origin'), req.get('from'), req.get('topic')
         chrome, effort = req.get('chrome') is True, req.get('effort')
         if effort is not None and effort != 'ultracode' and not effort_ok(effort):
-            raise ValueError('unknown effort')
+            raise ValueError('This choice is unavailable. Choose another effort level.')
         if name is not None:
             need_name(name)
         if not model_ok(model, acct):
-            raise ValueError('unknown model')
+            raise ValueError('This choice is unavailable. Choose another model.')
         if mode not in RUN_MODES or (origin is not None and origin not in ORIGINS) or \
                 (via is not None and not (isinstance(via, str) and VIA_RE.fullmatch(via))) or \
                 (topic is not None and (not isinstance(topic, str) or len(topic) > 500)):
@@ -13198,7 +13252,7 @@ def rpc_jobs(verb, req, now, get_agents):
         if verb == 'resume' and req.get('relaunch'):
             model, effort = req.get('model') or None, req.get('effort') or None
             if not model_ok(model, account_of_path(tp)) or (effort not in (None, 'ultracode') and not effort_ok(effort)):
-                raise ValueError('unknown model or effort')
+                raise ValueError('This choice is unavailable. Check the model and effort level.')
             a = _agent_for(sid, sure_agents(get_agents(), sid)) or {}
             if a.get('kind') == 'interactive' and a.get('status') not in (None, 'stopped'):
                 raise ValueError('This chat is open in a terminal. Close it there first, then relaunch.')
@@ -13227,6 +13281,7 @@ def rpc_jobs(verb, req, now, get_agents):
                 if req.get('wait_awake'):
                     job['wait_awake'] = True
                 if req.get('queue_if_busy') and not job['cut']:
+                    job['queue_if_busy'] = True
                     if a.get('status') in ('busy', 'waiting'):
                         return dict(ok=True, before_send=True, still_busy=True)
                 message_ok(a, job['cut'], job.get('wait_awake'))
@@ -13345,6 +13400,16 @@ def rpc_jobs(verb, req, now, get_agents):
         if waiting > JOB_QUEUED_TTL:
             return _expire_job(q, jid, 'Nothing picked this up. Make sure someone is signed in on that PC.' if IS_WIN else
                                'Nothing picked this up. Open any Claude Code session on this Mac once, then try again.', now)
+        # Windows drains once per scheduled task. A transient sharing violation
+        # can leave the job queued after that task ends. Wake the same queue,
+        # never submit a second copy, and share the wake across all watchers.
+        if IS_WIN and (waiting >= 5 or job.get('blind')):
+            owner = _lock_read(q / '.lock')
+            if (not owner or not _lock_live(owner, now, QUEUE_LOCK_TTL)) and lock_take(q / '.rewake', now, SPAWN_EVERY, mine=False):
+                try:
+                    trigger_launcher()
+                except (OSError, subprocess.SubprocessError):
+                    log('launcher trigger failed: ' + traceback.format_exc(limit=2))
         return {'ok': True, 'state': 'queued'}
     if verb in ('thread_pieces', 'thread_cost'):
         sids = req.get('sids')
@@ -14125,8 +14190,18 @@ def service_runs(aid):
         return False
 
 
+CLAUDE_UNAVAILABLE = "Couldn't open Claude Code on the chat computer. Check that it's installed and opens there."
+
+
 def _run_launch(argv, cwd, env):
-    return _run_to_file(scoped_launch('claude', argv), 90, cwd=cwd, env=env)
+    try:
+        return _run_to_file(scoped_launch('claude', argv), 90, cwd=cwd, env=env)
+    except FileNotFoundError as e:
+        if e.filename == argv[0]:
+            return 127, CLAUDE_UNAVAILABLE
+        if e.filename and str(e.filename) == str(cwd):
+            return 127, "The chat folder couldn't be opened. Choose another folder."
+        raise
 
 
 def _launch_rows(agents, bg_id):
@@ -14422,7 +14497,10 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
         carried = soft_flags(c.get('flags'))
         launch.update({k: c[k] for k in CARRY_KEYS if k in c}, flags=list(carried))
     if job.get('message'):  # looked at again right before: it may have started or asked something since
-        message_ok(_agent_for(job['sid'], sure_agents(claude_agents(), job['sid'])) or {}, job.get('cut'), job.get('wait_awake'))
+        current = _agent_for(job['sid'], sure_agents(claude_agents(), job['sid'])) or {}
+        if job.get('queue_if_busy') and current.get('status') in ('busy', 'waiting'):
+            return dict(state='error', before_send=True, still_busy=True, error='The chat started another turn.')
+        message_ok(current, job.get('cut'), job.get('wait_awake'))
         still_at_limit(job['transcript'], job.get('still'))
     if job.get('relaunch') and job.get('stop'):  # the running copy ends first, so the chat is never open twice
         try:
@@ -14529,6 +14607,8 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
                 return {'state': 'blind', 'folder': cwd}
         if rc != 0 or not bg:
             msg = ' '.join(ANSI_RE.sub('', out).split())[-300:] or f'claude exited {rc}'
+            if rc == 0 and not bg:
+                return dict(state='error', unclear=True, error="Claude Code didn't identify the chat. Check Chats before starting another one.")
             if 'not trusted' in msg and not turn.maybe and attempt == 1 and not _is_home(cwd) and Path(cwd).is_dir():
                 # the chat already ran in this folder: trust it the way accepting the prompt would, and go again
                 try:
@@ -14539,6 +14619,16 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
                     log(f'pretrust failed: {traceback.format_exc(limit=2)}')
             if 'not trusted' in msg and _is_home(cwd):
                 msg = 'Claude only reopens a home-folder chat in a terminal. Start fresh carries it into a new chat instead.'
+            if not turn.maybe:
+                low = msg.lower()
+                if 'no space left on device' in low or 'enospc' in low:
+                    msg = CHAT_FULL
+                elif 'read-only file system' in low:
+                    msg = CHAT_READ_ONLY
+                elif any(x in low for x in ('not logged in', 'please run /login', 'authentication token has expired')):
+                    msg = "Claude Code needs you to sign in. Open Accounts on the chat computer and sign in again."
+                elif any(x in low for x in ('model_not_found', 'unknown model', 'model is no longer available')):
+                    msg = "Claude Code can't use that model. Choose another model."
             return {'state': 'error', 'error': msg}
         # The readiness check already lists every account. Reuse only this attempt's matching row.
         ready = {}
@@ -14603,7 +14693,10 @@ def _do_job(job, runner, find_url, make_handoff, now, live, progress, turn, slot
     turn.drop_tools()  # the new chat's SessionStart hook took it, or it never will
     if new_sid and tools is not None and not launch.get('bare'):
         _jput(paths()['state'] / f'{new_sid}.tools', tools_rec(tools, versions, tmode, skipped, tmeta, cands))
-    out = {'state': 'done', 'bg_id': bg, 'url': find_url(bg, new_sid), 'cwd': cwd, 'name': launch.get('name'), 'sid': new_sid}
+    # A message receipt needs the chat id, not its optional web link. The
+    # board supplies that link later, even if Remote Control starts slowly.
+    url = None if job.get('message') else find_url(bg, new_sid)
+    out = {'state': 'done', 'bg_id': bg, 'url': url, 'cwd': cwd, 'name': launch.get('name'), 'sid': new_sid}
     if paid:  # what writing the summary used, kept with the job that asked for it
         out['summary_cost'] = {k: paid[k] for k in ('weighted', 'usd', 'tokens') if k in paid}
     if missing and not launch.get('bare'):
@@ -14642,11 +14735,13 @@ def launch_queue(runner=None, find_url=None, make_handoff=None, now=None, live=N
     own, so one chat's summary never holds up another chat (_run_job says what is shared between them)."""
     runner, find_url, live = runner or _run_launch, find_url or globals()['find_url'], live or wait_live
     make_handoff = make_handoff or handoff_in_child
-    q = paths_q()['queue']
+    q = SB_HOME / 'queue'
     lock = q / '.lock'
     try:  # asked every second, and nearly always there is nothing: then nothing is written either
         if not any(n.endswith('.claimed') or (n.endswith('.json') and not n.endswith('.result.json')) for n in os.listdir(q)):
             return 0
+    except FileNotFoundError:
+        return 0
     except OSError:
         pass
     clock = (lambda: now) if now else time.time  # a job's own times are read when it is taken, not when the drain began
@@ -14686,7 +14781,11 @@ def launch_queue(runner=None, find_url=None, make_handoff=None, now=None, live=N
                            progress=lambda d: _jput(rp, dict(d, state='running', started=t)), gate=gate, slots=slots)
         except Exception as e:
             log(f'job {job.get("id")} failed: {traceback.format_exc()}')
-            res = {'state': 'error', 'error': f"Couldn't launch it: {e}", 'unstarted': getattr(e, 'unstarted', False)}
+            why = storage_problem(e) or f"Couldn't launch it: {e}"
+            if isinstance(e, ClaudeSlow):
+                why = ("Claude Code took too long to answer. Check Chats before trying again. "
+                       "If this keeps happening, check the startup hooks and MCP servers on that computer.")
+            res = {'state': 'error', 'error': why, 'unstarted': getattr(e, 'unstarted', False)}
         if res.get('state') == 'blind':  # Claude Code itself said it cannot read the folder
             try:
                 msg = hand_back(job, jp, res.get('folder'), t)
@@ -14708,10 +14807,14 @@ def launch_queue(runner=None, find_url=None, make_handoff=None, now=None, live=N
                 pass
         log(f'job {job.get("id")}: its result could not be written')
 
+    # Windows may deny a rename while another program has the file open.
+    # Leave it for the next drain without starving the rest of this queue.
+    locked = set()
+
     def waiting():
         jobs = []
         for p in q.glob('*.json'):
-            if not p.name.endswith('.result.json'):
+            if p not in locked and not p.name.endswith('.result.json'):
                 try:
                     jobs.append((p.stat().st_mtime, p.name, p))
                 except OSError:
@@ -14748,6 +14851,7 @@ def launch_queue(runner=None, find_url=None, make_handoff=None, now=None, live=N
                 try:
                     os.replace(jp, claimed)  # vs _expire_job: whichever rename lands first decides
                 except OSError:
+                    locked.add(jp)
                     continue
                 job = _jget(claimed)
 
@@ -14986,6 +15090,27 @@ def launcher_status(now):
 LAUNCHER_IDLE_S = 1800  # exit cleanly after 30 minutes with no jobs or asks; started again on demand (#266)
 
 
+ASK_FILE_KEEP = 600  # after this even a result can be swept
+
+
+def _launcher_asks():
+    # A stale file the sweeper couldn't remove is not pending work.
+    try:
+        now = time.time()
+        with os.scandir(_asks_dir()) as entries:
+            for entry in entries:
+                if not re.fullmatch(r'[0-9a-f]{12}\.(?:json|voice)', entry.name):
+                    continue
+                try:
+                    if entry.is_file(follow_symlinks=False) and now - entry.stat().st_mtime <= ASK_FILE_KEEP:
+                        return True
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return False
+
+
 def launcher_daemon(me=None, sleep=time.sleep, idle_s=LAUNCHER_IDLE_S):
     """macOS launcher: a resident process started by a Claude hook, so it inherits the terminal's
     privacy grants (Desktop, Documents) and keychain access, which launchd jobs and SSH lack."""
@@ -15045,12 +15170,7 @@ def launcher_daemon(me=None, sleep=time.sleep, idle_s=LAUNCHER_IDLE_S):
                 break
             before = _last_launch
             launch_queue()
-            try:
-                has_asks = any(re.fullmatch(r'[0-9a-f]{12}\.(?:json|voice)', n) for n in os.listdir(_asks_dir()))
-            except OSError:
-                # No readable queue for the worker. An in-flight answer still counts below.
-                has_asks = False
-            if before != _last_launch or has_asks or answering:
+            if before != _last_launch or _launcher_asks() or answering:
                 last_work = time.monotonic()
             if IS_MAC and _jdict(q / '.blind').get('pid') == mine:
                 break  # it handed a job back (launch_queue said why): one that can read the folder takes over
@@ -19779,7 +19899,7 @@ def ask_worker(stop, ask=None, wait=None, busy=None):
                 if not re.fullmatch(r'[0-9a-f]{12}(?:(?:\.result)?\.json|\.voice)|[0-9a-f]{32}\.stop', old.name) or old.is_symlink():
                     continue
                 try:
-                    if time.time() - old.stat().st_mtime > 600:
+                    if time.time() - old.stat().st_mtime > ASK_FILE_KEEP:
                         old.unlink()
                 except OSError:
                     pass
@@ -25552,7 +25672,7 @@ def _win_codex_check():
     exe = codex_exe()
     if not exe:
         raise ValueError(codex_none())
-    if not exe.lower().endswith('.exe'):
+    if not _codex_command(exe)[0].lower().endswith('.exe'):
         raise ValueError('This Codex command is a script. Install Codex for Windows from OpenAI and put codex.exe first on PATH.')
 
 
@@ -26028,7 +26148,7 @@ def codex_accepts_tools(exe, flags, env, cwd):
     """Check the actual overrides without starting a chat or reading its prompt.
     Never retry a chat launch on the strength of an exit code."""
     try:
-        return subprocess.run([exe, *flags, 'mcp', 'get', 'switchboard'], cwd=cwd, env=env,
+        return subprocess.run([*_codex_command(exe), *flags, 'mcp', 'get', 'switchboard'], cwd=cwd, env=env,
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               timeout=8).returncode == 0
     except subprocess.TimeoutExpired:
@@ -26038,6 +26158,8 @@ def codex_accepts_tools(exe, flags, env, cwd):
 
 
 def _codex_command(exe):
+    if isinstance(exe, list):  # The run already resolved and checked the executable.
+        return exe
     # npm's batch launcher passes its arguments through cmd, which cuts at a newline.
     # Invoke the same package with Node so the prompt is a single literal argument.
     if _is_shim(exe):
@@ -26137,9 +26259,6 @@ def codex_start(req, now, runner=None, trust=None, wait_sid=10.0):
                 (trust or codex_trust_folder)(a['home'], folder)
             except Exception as e:  # the chat still starts: Codex asks in its own terminal
                 log(f'codex: trusting the folder failed ({type(e).__name__}: {str(e)[:120]})')
-    exe = codex_exe()
-    if _is_shim(exe) and len(_codex_command(exe)) == 1 and not req.get('move_text') and not isinstance(req.get('job'), _Held):
-        prompt = ' '.join(prompt.split())  # legacy non-npm batch files cannot take a newline
     return codex_launch({'account': acct, 'cwd': folder, 'name': name, 'prompt': prompt,
                          **({'master_job': True} if req.get('master_job') is True else {}),
                          'opts': opts}, now, runner, wait_sid, job_id(req))
@@ -26320,11 +26439,12 @@ def codex_run_main(run, out=None, run_proc=None):
     if isinstance(rec.get('bus'), str):  # tmux hands on neither ours nor, once it runs, a newer one: on Linux the key
         os.environ[CODEX_BUS] = rec['bus']  # could not be read without it (LinuxSecrets)
     exe = codex_exe()
+    command = _codex_command(exe) if exe else None
     a = any_account(rec.get('account'))
     msg = None
     if not exe:
         msg = codex_none()
-    elif IS_WIN and not exe.lower().endswith('.exe'):
+    elif IS_WIN and not command[0].lower().endswith('.exe'):
         msg = 'Install codex.exe from OpenAI and try again.'
     elif not a or a.get('agent') != AGENT_CODEX:
         msg = 'This Codex account is no longer on this computer.'
@@ -26358,7 +26478,7 @@ def codex_run_main(run, out=None, run_proc=None):
                            'pid_cmd': me.get('name'), 'shim': os.path.basename(os.path.realpath(exe)) == 'volta-shim',
                            'codex_pid': None, 'ended': None, 'status': 'idle' if rec.get('resume') else 'starting'})
     tools = codex_tool_flags(run)
-    if not codex_accepts_tools(exe, tools, env, rec['cwd']):
+    if not codex_accepts_tools(command, tools, env, rec['cwd']):
         tools = []
         codex_run_update(run, {'tools_missing': True})
         if rec.get('master_job'):
@@ -26372,7 +26492,7 @@ def codex_run_main(run, out=None, run_proc=None):
     if not run_proc:
         threading.Thread(target=codex_watch_up, args=(run, ended), daemon=True).start()
     try:
-        argv = codex_argv(rec, exe, extra)
+        argv = codex_argv(rec, command, extra)
         if (rec.get('opts') or {}).get('chrome') and not rec.get('master_job'):
             if not any(arg.startswith(f'mcp_servers.{CODEX_CHROME}.command=') for arg in argv):
                 codex_run_update(run, {'chrome_missing': True})
@@ -26389,7 +26509,7 @@ def codex_run_main(run, out=None, run_proc=None):
                 reason = no['refused'] + ' Switchboard is reopening the chat with its previous settings.'
                 codex_run_update(run, {'opts': previous, 'previous_opts': None, 'refused': reason})
                 old = dict(rec, opts=previous, prompt='')
-                rc = (run_proc or subprocess.run)(codex_argv(old, exe, extra), env=env, cwd=rec['cwd']).returncode
+                rc = (run_proc or subprocess.run)(codex_argv(old, command, extra), env=env, cwd=rec['cwd']).returncode
     except OSError as e:
         no = {'error': f"Couldn't start Codex here ({e.strerror or e})."}
         if isinstance(rec.get('previous_opts'), dict):
@@ -28646,7 +28766,7 @@ def agy_pick(model, effort=None):
     if model is None:
         raise ValueError('Pick a model too, not only an effort.')
     if not isinstance(model, str) or not AGY_MODEL_ID.fullmatch(model) or not isinstance(effort, (str, type(None))):
-        raise ValueError('bad model')
+        raise ValueError('This choice is unavailable. Choose another model.')
     has = {}
     for m in _agy_models_cached().get('models') or []:
         base, own = agy_split(m['id'])
@@ -30346,7 +30466,7 @@ class AcpMore(AcpAgent):
         if effort is not None:
             raise ValueError(f"{self.name}'s effort can't be picked in Switchboard yet.")
         if not isinstance(model, str) or not self.model_id.fullmatch(model):
-            raise ValueError('bad model')
+            raise ValueError('This choice is unavailable. Choose another model.')
         has = [m['id'] for m in _jdict(_oc_models_file(self.id)).get('models') or []]
         if not has:
             raise ValueError(self.no_list)
@@ -39509,8 +39629,12 @@ def _ws_path_issues(paths, target_os=None):
                     return f"File '{norm}' has characters Windows does not allow."
         if ci:
             low = norm.casefold()
+            if target_os in ('macos', 'darwin'):
+                low = unicodedata.normalize('NFD', low)
             prev = seen_ci.get(low)
             if prev is not None and prev != norm:
+                if prev.casefold() != norm.casefold():
+                    return f"Two names clash after Unicode normalization on macOS ('{prev}' and '{norm}')."
                 return f"Two files differ only by letter case ('{prev}' and '{norm}'), which clashes on {target_os}."
             seen_ci[low] = norm
     return None
@@ -39824,6 +39948,10 @@ def ws_probe(req, own):
             secrets.append(rel)
     wt_pats = _ws_worktreeinclude(top)
     ignored_shown, inc_ign, sec_ign = _ws_ignored_list(g, top, allow_ignored, wt_pats, g.until)
+    if inc_ign:
+        issue = _ws_path_issues(sorted(set(g.files) | set(untracked) | set(inc_ign)), target_os)
+        if issue:
+            return {'ok': True, 'can_snapshot': False, 'why': 'refused', 'reason': issue, 'repo': _ws_repo_info(g, top)}
     secrets = sorted(set(secrets) | set(sec_ign))
     return {
         'ok': True, 'can_snapshot': True, 'repo': _ws_repo_info(g, top),
@@ -39862,7 +39990,8 @@ def ws_have(req, own):
     return {'ok': True, 'repo': _ws_repo_info(g, top), 'have': have, 'unborn': head is None, 'free_bytes': free_bytes}
 
 
-def _ws_build_once(g, top, own, head_sha, branch, detached, unborn, untracked, have_in, allow_ignored, max_bundle, max_file, checkpoint=False):
+def _ws_build_once(g, top, own, head_sha, branch, detached, unborn, untracked, have_in, allow_ignored,
+                   max_bundle, max_file, checkpoint=False, target_os=None):
     """Build one non-mutating snapshot in `own/objects` and return payload dict."""
     ws_env = {
         'GIT_OBJECT_DIRECTORY': str(own / 'objects'),
@@ -39882,6 +40011,10 @@ def _ws_build_once(g, top, own, head_sha, branch, detached, unborn, untracked, h
     wt_pats = [] if checkpoint else _ws_worktreeinclude(top)
     ignored_shown, inc_ign, sec_ign = ([], [], []) if checkpoint else _ws_ignored_list(g, top, allow_ignored, wt_pats, g.until)
 
+    if inc_ign:
+        issue = _ws_path_issues(sorted(set(g.files) | set(untracked) | set(inc_ign)), target_os)
+        if issue:
+            raise RpcError(issue)
     candidate_paths = sorted(set(p for _, p in staged + unstaged) | set(untracked) | set(inc_ign))
     before = _ws_stat_paths(top, candidate_paths)
     before_git = _ws_git_stat(g.gdir)
@@ -40165,6 +40298,7 @@ def ws_guard(req, own):
         g, top, reason = _ws_open(req, own, seconds=5)
         if not g:
             raise RpcError(reason)
+        folder = folder_of(top) if not release else None
         with _wt_repo_lock(g.common):
             lock = g.common / 'sb-push.lock'
             if not lock_take(lock, time.time(), 30):
@@ -40173,7 +40307,7 @@ def ws_guard(req, own):
                 _carry_guard(g, req.get('guard'), release)
             finally:
                 lock_drop(lock)
-        return {'ok': True, 'paused': not release}
+        return {'ok': True, 'paused': not release, 'folder': folder}
     except _Slow:
         return {'ok': False, 'error': 'The push guard did not finish in time.'}
     except (RpcError, OSError, _BadGit):
@@ -40248,7 +40382,7 @@ def ws_snapshot(req, own):
         if callable(on_before_check):
             on_before_check(attempt)
         res = _ws_build_once(g, top, try_own, head_sha, branch, detached, unborn, untracked,
-                             have_in, allow_ignored, max_bundle, max_file, checkpoint)
+                             have_in, allow_ignored, max_bundle, max_file, checkpoint, target_os)
         if res and checkpoint:
             if original != _ws_git_stat(g.gdir):
                 raise RpcError('The Git index changed during this save.')
@@ -42166,7 +42300,8 @@ def main(argv):
             try:
                 os.execvp(argv[3], argv[3:])
             except OSError as e:  # said as a shell does, so nobody takes it for a start that worked
-                print(f'{argv[3]}: {e.strerror}', file=sys.stderr)
+                why = CLAUDE_UNAVAILABLE if argv[2] == 'claude' and isinstance(e, FileNotFoundError) else f'{argv[3]}: {e.strerror}'
+                print(why, file=sys.stderr)
                 return 127
         if cmd in ('codex-run', 'acp-run'):
             chat_scope('codex' if cmd == 'codex-run' else 'keeper')

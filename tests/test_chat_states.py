@@ -107,6 +107,17 @@ class SharedStates(unittest.TestCase):
             self.assertIn("ChatStateTokens.body", (phone / "V4/V4Entries.swift").read_text(encoding="utf-8"))
             self.assertIn("case .bad: V4.removed", (phone / "Accounts/AccountMeter.swift").read_text(encoding="utf-8"))
 
+    def test_phone_board_uses_the_current_state_palette(self):
+        app = ROOT / "ios/App"
+        if not (app / "RootView.swift").exists():
+            self.skipTest("No phone app in this checkout")
+        self.assertIn("V4Root(", (app / "RootView.swift").read_text(encoding="utf-8"))
+        board = (app / "Views/BoardStyle.swift").read_text(encoding="utf-8")
+        for state in ("run", "wait", "held", "warm", "cold", "stall", "idle", "parked"):
+            color = "need" if state == "wait" else state
+            self.assertIn(f"case .{state}: V4.{color}", board)
+        self.assertNotIn("BoardLook", board)
+
     def test_phone_state_mapping(self):
         source = ROOT / "ios/App/V4/V4Theme.swift"
         if not source.exists():

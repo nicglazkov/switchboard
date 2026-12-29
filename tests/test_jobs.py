@@ -30,7 +30,7 @@ class JobBase(RpcBase):
         return r['job']
 
     def drain(self, **kw):
-        self.sb.launch_queue(runner=kw.get('runner') or self.runner(), find_url=lambda bg: 'https://claude.ai/code/session_X',
+        self.sb.launch_queue(runner=kw.get('runner') or self.runner(), find_url=kw.get('find_url') or (lambda bg: 'https://claude.ai/code/session_X'),
                              make_handoff=kw.get('make_handoff') or (lambda tp, sid: self.sb.handoff_path(sid).write_text('HANDOFF ' + sid)),
                              now=NOW + 5, live=kw.get('live') or (lambda bg: 'ready'))
 
@@ -670,6 +670,25 @@ class LaunchHealthTest(JobBase):
         self.assertEqual(len(self.launched), 2)
         self.assertIn(['stop', '11111111'], self.calls)
 
+    def test_message_does_not_wait_for_a_web_link(self):
+        self.transcript(SID_A, str(self.root / 'proj'), NOW - 60)
+        jid = self.job(dict(verb='resume', sid=SID_A, relaunch=True, message=True, prompt='Next'))
+        link = mock.Mock(return_value=None)
+        with mock.patch.object(self.sb, 'claude_agents', return_value=[]):
+            self.drain(find_url=link)
+        self.assertEqual(self.result(jid)['state'], 'done')
+        link.assert_not_called()
+
+    def test_message_in_launch_queue_reports_a_new_turn_before_sending(self):
+        self.transcript(SID_A, str(self.root / 'proj'), NOW - 60)
+        jid = self.job(dict(verb='resume', sid=SID_A, relaunch=True, message=True, prompt='Next', queue_if_busy=True))
+        row = dict(sessionId=SID_A, status='busy', kind='background', id='11111111')
+        with mock.patch.object(self.sb, 'claude_agents', return_value=[row]):
+            self.drain()
+        result = self.result(jid)
+        self.assertTrue(result['before_send'] and result['still_busy'] and result['unstarted'])
+        self.assertFalse(self.launched)
+
     def test_resume_keeps_the_first_lines_indentation(self):
         self.transcript(SID_A, str(self.root / 'proj'), NOW - 60)
         text = '\n    def run():\n        pass\n\n'
@@ -678,6 +697,37 @@ class LaunchHealthTest(JobBase):
             self.drain()
         self.assertEqual(self.result(jid)['state'], 'done')
         self.assertIn('    def run():\n        pass', self.launched[0]['argv'])
+
+    def test_missing_program_and_missing_working_directory_are_different(self):
+        for path, hint in (('claude', 'installed'), ('work', 'another folder')):
+            with mock.patch.object(self.sb, '_run_to_file', side_effect=FileNotFoundError(2, 'missing', path)):
+                rc, why = self.sb._run_launch(['claude'], 'work', {})
+                self.assertEqual(rc, 127)
+                self.assertIn(hint, why)
+
+    def test_missing_folder_offers_another_choice(self):
+        with self.assertRaisesRegex(ValueError, 'Choose another folder'):
+            self.sb.resolve_folder('never-created-here')
+
+    def test_launch_recovery_keeps_unknown_distinct_from_refusal(self):
+        for rc, output, hint in ((0, 'changed output', 'Check Chats'), (1, 'model_not_found', 'another model'),
+                                 (1, 'Not logged in', 'sign in'), (1, 'ENOSPC', 'disk is full'),
+                                 (1, 'Read-only file system', 'read-only')):
+            with self.subTest(output):
+                jid = self.job({'verb': 'start', 'folder': 'proj', 'prompt': 'hi'})
+                self.drain(runner=self.runner(rc, output))
+                result = self.result(jid)
+                self.assertIn(hint, result['error'])
+                self.assertEqual(bool(result.get('unstarted')), rc != 0)
+        self.assertEqual(len(self.launched), 5)
+
+    def test_timeout_does_not_claim_a_hook_is_the_cause(self):
+        jid = self.job({'verb': 'start', 'folder': 'proj', 'prompt': 'hi'})
+        self.drain(runner=mock.Mock(side_effect=self.sb.ClaudeSlow('timeout')))
+        result = self.result(jid)
+        self.assertIn('Check Chats', result['error'])
+        self.assertIn('MCP', result['error'])
+        self.assertFalse(result.get('unstarted'))
 
     def test_launch_that_never_comes_up_is_a_readable_error(self):
         jid = self.job({'verb': 'start', 'folder': 'proj', 'prompt': 'hi'})

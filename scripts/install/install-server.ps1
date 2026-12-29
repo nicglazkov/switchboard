@@ -468,8 +468,6 @@ if (-not $Py) {
     exit 1
 }
 Say "Python at $(if ($NewPy) { Join-Path $OwnPy 'python.exe' } else { $Py })"
-if (Get-Command ssh -ErrorAction SilentlyContinue) { Say 'ssh is here (computers are added over ssh)' }
-else { Die 'the OpenSSH client is missing. Turn it on in Settings, System, Optional features, OpenSSH Client, then run this again.' }
 $Tz = try { [TimeZoneInfo]::Local.Id } catch { 'UTC' }
 # Windows names its zones its own way; Python wants IANA names. .NET 6+ converts, Windows PowerShell 5 does not.
 $Iana = $null
@@ -490,6 +488,11 @@ else {
     Say 'This copy has no switchboard-hub.exe (native\dist), so there is no hub: no terminals, and computers are added'
     Say 'over ssh. To add it later, run this again with -HubBinary PATH.'
 }
+
+if (Get-Command ssh -ErrorAction SilentlyContinue) { Say 'ssh is here (for computers added over ssh)' }
+elseif ($HubSrc -or (-not $NoHub -and (Test-Path $HubExe))) {
+    Say 'No OpenSSH client. Add computers with a code, or install OpenSSH Client in Settings, Optional features to use ssh.'
+} else { Die 'the OpenSSH client is missing. Turn it on in Settings, System, Optional features, OpenSSH Client, then run this again.' }
 
 # ---------------------------------------------------------------- the ports
 # server\ports.py says which are taken, and by which program. That program is never stopped.
@@ -638,7 +641,20 @@ function Task([string]$name, [string]$cmdline, [string]$log, [string]$set = '') 
     # (server\logfile.py writes the log and keeps its size down)
     Launcher $name "set ""SWITCHBOARD_LOG=$log"" && $set$cmdline 2>&1 | ""$pyw"" ""$App\server\logfile.py"" ""$log"""
     if ($NoTasks) { $TaskStamps[$name] = 'none'; return }
+    # Rollback restores the scripts, but the trigger lives in Task Scheduler.
+    $existed = $HadOld -and (HasTask $name)
+    $changedLogin = $existed -and -not $ByHandHere -and ([bool]$NoLogon -ne $PrevNoLogon)
+    $added = $false
+    if ($HadOld -and -not $existed) {
+        # A failed lookup alone doesn't prove there was no task before this install.
+        try {
+            $list = @(Quietly { schtasks /Query /FO CSV /NH 2>$null })
+            $added = $LASTEXITCODE -eq 0 -and -not ($list -match [regex]::Escape('"\' + $name + '"'))
+        } catch { }
+    }
     LogonTask $name
+    if ($changedLogin) { $script:RestoreLogin += $name }
+    if ($added) { $script:AddedTasks += $name }
     if ($SealReceipt) {
         try {
             $scheduler = New-Object -ComObject Schedule.Service
@@ -681,6 +697,8 @@ function LogonTask([string]$name) {
 # names for every folder: a second server, in its own SWITCHBOARD_BASE and run by hand, leaves the real one's alone.)
 $TasksOff = $NoTasks -and (-not $env:SWITCHBOARD_BASE -or ((Test-Path (Join-Path $Base 'SwitchboardServer.vbs')) -and -not (Test-Path $ByHandNote)))
 $Gone = @()
+$RestoreLogin = @()
+$AddedTasks = @()
 
 $HadOld = Test-Path $App
 $HubLeaves = $NoHub -and (Test-Path $HubExe)
@@ -802,8 +820,14 @@ try {
             }
             Start-Sleep 1
             $back = PutBack
+            foreach ($t in $AddedTasks) {
+                try {
+                    Quietly { schtasks /Delete /TN $t /F 2>$null | Out-Null }
+                    if ($LASTEXITCODE -ne 0) { throw 'Delete failed' }
+                } catch { $Why += ". Check Task Scheduler. Could not remove the new task $t." }
+            }
             $NoLogon = $PrevNoLogon
-            foreach ($t in $Gone) { try { LogonTask $t } catch { $Why += ". Also, $($_.Exception.Message)" } }
+            foreach ($t in ($Gone + $RestoreLogin)) { try { LogonTask $t } catch { $Why += ". Also, $($_.Exception.Message)" } }
             if ($back -and ($WasUp -or -not $NoStart)) { Ctl-Out @('start') | Out-Null; $up = Answers $Wait } else { $up = $false }
             $v = VersionOf $App
             $name = if ($v) { "Switchboard $v" } else { 'It' }
@@ -931,7 +955,9 @@ if ($OfferAfterSetup) {
     } else {
         Say "For the next computer (this works once, for a few minutes; 'switchboard.ps1 code' gives another):"
         $code | ForEach-Object { Say "  $_" }
-        Say 'On that computer, run install-agent.sh (or install-agent.ps1 on Windows) with: --pair <the code or the link>'
+        Say 'Mac or Linux: use install-agent.sh --pair CODE --node PATH'
+        Say 'Windows: use install-agent.ps1 -Pair CODE -Node PATH'
+        Say 'Use the helper installer from the unpacked server kit. Replace CODE with the code or quoted link and PATH with the switchboard-node file for that computer in native/dist.'
     }
 }
 Say ''

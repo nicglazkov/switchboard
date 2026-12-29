@@ -38,6 +38,14 @@ impl Extra {
         m.agent_features.get(&self.key).is_some_and(|row| additional(&self.key, row))
     }
 
+    pub fn quick_label(&self, row: &[String]) -> String {
+        let name = row.iter().find_map(|v| v.strip_prefix("new_name=")).unwrap_or(&self.key);
+        match self.choices.get("account").filter(|a| values(row, "account").contains(a)) {
+            Some(account) => format!("{name}, {account}"),
+            None => name.to_owned(),
+        }
+    }
+
     pub fn apply(&self, req: &mut NewRequest, row: &[String]) {
         let get = |field: &str| self.choices.get(field).filter(|v| values(row, field).contains(v)).cloned();
         req.agent = Some(self.key.clone());

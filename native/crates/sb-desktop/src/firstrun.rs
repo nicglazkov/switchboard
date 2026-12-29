@@ -382,7 +382,7 @@ impl BoardView {
             return Some((now, who));
         }
         if first || (app.error.is_some() && self.find_view) {
-            return Some(match self.find.show() {
+            return Some(match self.search_result() {
                 Show::Connecting(f) => connecting(&f),
                 _ => (Setup { step: Step::Open, ..Default::default() }, Who::default()),
             });
@@ -610,11 +610,20 @@ impl BoardView {
         div().w_full().flex().items_center().gap(px(8.)).child(field).child(connect)
     }
 
+    // A search can finish during setup, when automatic connection is suspended.
+    // Offer Connect after returning to the board unless a connection actually started.
+    fn search_result(&self) -> Show {
+        match self.find.show() {
+            Show::Connecting(f) if !self.find_shot && self.joining.as_ref() != Some(&f) => Show::Pick(vec![f]),
+            show => show,
+        }
+    }
+
     /// Searching, found, or nothing found.
     fn find_screen(&self, c: &Ctx, first: bool) -> AnyElement {
         let t = c.t;
         let cx = c.cx;
-        let show = match self.find.show() {
+        let show = match self.search_result() {
             Show::Idle => Show::Searching(Vec::new()),
             s => s,
         };
@@ -655,9 +664,25 @@ impl BoardView {
             Show::Pick(found) => {
                 buttons.push(again());
                 Strip {
-                    title: format!("Found {} home computers", found.len()),
+                    title: if found.len() == 1 {
+                        "Found one home computer".into()
+                    } else {
+                        format!("Found {} home computers", found.len())
+                    },
                     sub: "Choose the one you use for Switchboard.".into(),
-                    body: Some(self.server_list(c, &found, None)),
+                    body: Some(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.))
+                            .child(self.server_list(c, &found, None))
+                            .when(self.type_open, |d| {
+                                d.child(self.address_row(c)).when_some(self.server_err.clone(), |d, e| {
+                                    d.child(ui::wrap(e).text_size(ui::font(12.5)).text_color(t.bad))
+                                })
+                            })
+                            .into_any_element(),
+                    ),
                     buttons,
                     ..Default::default()
                 }
@@ -841,6 +866,7 @@ impl BoardView {
     /// Starts a search (again).
     pub fn start_search(&mut self, cx: &mut Context<Self>) {
         let run = self.find.start();
+        self.joining = None;
         self.type_open = false;
         cx.notify();
         if self.find_shot {
@@ -893,8 +919,13 @@ impl BoardView {
                     cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(Duration::from_millis(700)).await;
                         let _ = this.update(cx, |v, cx| {
-                            if v.auto_connecting(cx) && v.find.show() == Show::Connecting(f.clone()) {
-                                v.use_found(&f.url, cx);
+                            if v.find.show() == Show::Connecting(f.clone()) && v.joining.as_ref() == Some(&f) {
+                                if v.auto_connecting(cx) {
+                                    v.use_found(&f.url, cx);
+                                } else {
+                                    v.joining = None;
+                                    cx.notify();
+                                }
                             }
                         });
                     })
@@ -1146,6 +1177,9 @@ mod tests {
             v.heard(run, Heard::Done(None), cx);
             assert!(v.joining.is_none());
             assert!(!v.auto_connecting(cx));
+            assert_eq!(v.search_result(), Show::Pick(v.find.found().to_vec()));
+            v.joining = v.find.found().first().cloned();
+            assert!(matches!(v.search_result(), Show::Connecting(_)));
         })
         .unwrap();
     }

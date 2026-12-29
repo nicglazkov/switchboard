@@ -606,7 +606,9 @@ class WakeTest(unittest.TestCase):
         first = self.ask(app, how='whole')['job']
         msg = app.message({'machine': 'desk', 'sid': sid(1), 'text': 'Go on', 'id': 'message-2'}, None, '127.0.0.1')['job']
         self.assertNotEqual(first, msg)
-        self.assertTrue(app.feat.wakes.starting('desk', sid(1), msg)['live'])
+        waiting = app.feat.wakes.starting('desk', sid(1), msg)
+        self.assertTrue(waiting['live'])
+        self.assertEqual(waiting['starting_job'], first)
         self.assertIsNone(app.feat.wakes.starting('desk', sid(1), first), 'the start itself waits for nothing')
         app.jobs[first]['state'] = 'done'
         self.assertIsNone(app.feat.wakes.starting('desk', sid(1), msg))

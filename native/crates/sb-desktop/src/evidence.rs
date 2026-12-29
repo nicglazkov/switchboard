@@ -712,7 +712,8 @@ impl Render for Evidence {
         }
         let stale = draft && changed_since_open(&self.saved, &self.pending["draft"]);
         if stale {
-            page = page.child(ui::wrap("The saved pictures changed. Discard this preview to see them, then preview again."));
+            page = page
+                .child(ui::wrap("The saved pictures changed. Discard this preview to see them, then preview again."));
         } else if draft && text(&self.pending["draft"], "side") == "before" && self.saved["before"].is_object() {
             page = page.child("Saving this picture replaces the saved pair.");
         } else if draft && text(&self.pending["draft"], "side") == "after" {

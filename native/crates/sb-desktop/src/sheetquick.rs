@@ -24,7 +24,6 @@ impl NewSheet {
         if empty
             && let Some((machine, folder, key, account, model, effort)) = &last
             && let Some(m) = s.app.read(cx).snap.machine(machine)
-            && !m.is_offline()
             && m.agent_features.get(key).is_some_and(|row| super::startfields::additional(key, row))
         {
             let mut choices = HashMap::from([("model".into(), model.clone()), ("effort".into(), effort.clone())]);
@@ -46,6 +45,7 @@ impl NewSheet {
             s.set_machine(machine.clone(), cx);
             if agent.is_acp() {
                 s.pick_agent(agent, cx);
+                s.agy_pick.restore(agent, model, effort);
             } else if let Some(a) =
                 s.all_accounts(cx).into_iter().find(|a| Some(&a.id) == account.as_ref() && a.agent == agent)
             {
@@ -56,6 +56,7 @@ impl NewSheet {
                 } else {
                     s.model = model;
                     s.opt.effort = effort;
+                    s.restored_effort = true;
                 }
             }
             // Account selection can suggest a different host. Restore the saved destination first.
@@ -76,6 +77,11 @@ impl NewSheet {
         self.open_term = true;
         self.msg.update(cx, |m, cx| m.set_placeholder(EMPTY_ASK, window, cx));
         cx.notify();
+    }
+
+    // More options reuses this sheet, including pending attachments and upload callbacks.
+    fn can_expand(&self) -> bool {
+        !self.sending
     }
 
     pub fn is_sending(&self) -> bool {
@@ -403,7 +409,11 @@ impl NewSheet {
             }
             found = true;
             let name = m.name.clone();
-            let label = format!("Attach on {}", m.label);
+            let label = if sb_core::board::hide_computers(&app.snap) {
+                "Attach files".to_string()
+            } else {
+                format!("Attach on {}", m.label)
+            };
             row = row.child(
                 ui::line_btn(t, SharedString::from(format!("attach-{name}")), 30.)
                     .aria_label(label.clone())
@@ -616,9 +626,7 @@ impl NewSheet {
         let account = self
             .extra
             .as_ref()
-            .map(|x| {
-                self.start_fields(cx).iter().find_map(|v| v.strip_prefix("new_name=")).unwrap_or(&x.key).to_owned()
-            })
+            .map(|x| x.quick_label(self.start_fields(cx)))
             .or_else(|| self.acp(cx).map(|a| a.name().to_string()))
             .or_else(|| selected.as_ref().map(|a| format!("{}, {}", a.agent.name(), a.name)));
         let doubt = self.in_doubt(cx);
@@ -667,7 +675,7 @@ impl NewSheet {
             .child("More options")
             .child(ui::icon("down", 11., t.faint))
             .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                if !s.is_sending() {
+                if s.can_expand() {
                     cx.emit(SheetEvent::More)
                 }
             }));
@@ -716,7 +724,12 @@ impl NewSheet {
                 self.prep_warning(cx, selected.as_ref())
                     .map(|line| ui::wrap(line).text_size(crate::ui::font(13.)).text_color(t.bad)),
             )
-            .when(self.is_auto() && self.queued_files.is_none(), |d| d.child(self.preview_line(&t, cx)))
+            .when(
+                self.is_auto()
+                    && self.queued_files.is_none()
+                    && !sb_core::board::hide_computers(&self.app.read(cx).snap),
+                |d| d.child(self.preview_line(&t, cx)),
+            )
             .children(self.file_targets(&t, cx))
             .children(alternatives)
             .children(limit.map(|line| ui::wrap(line).text_size(crate::ui::font(13.)).text_color(t.bad)))
@@ -1023,6 +1036,62 @@ mod tests {
     }
 
     #[gpui::test]
+    fn late_preferences_keep_the_restored_effort_even_in_more_options(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| NewSheet::quick(app, window, cx));
+        w.update(cx, |s, window, cx| {
+            s.opt.effort = "low".into();
+            s.restored_effort = true;
+            s.whole(window, cx);
+            s.take_prefs(
+                Some(ApiPrefs {
+                    last: Some(ApiSetup { effort: Some("high".into()), ..Default::default() }),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            assert_eq!(s.opt.effort, "low");
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn quick_keeps_offline_destination_and_names_the_selected_extra_account(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        app.update(cx, |a, _| {
+            let raw = serde_json::json!({"machines": [
+                {"name": "desk", "online": true, "sessions": []},
+                {"name": "studio", "online": false, "sessions": []}]});
+            a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), AppState::now());
+            a.snap
+                .machines
+                .iter_mut()
+                .find(|m| m.name == "studio")
+                .unwrap()
+                .agent_features
+                .insert("sample".into(), vec!["start".into(), "new_name=Sample".into(), "new_account=Work".into()]);
+            a.settings.last_chat = Some((
+                "studio".into(),
+                "notes".into(),
+                "sample".into(),
+                Some("Work".into()),
+                String::new(),
+                String::new(),
+            ));
+        });
+        let w = cx.add_window(|window, cx| NewSheet::quick(app, window, cx));
+        w.update(cx, |s, _, cx| {
+            assert_eq!(s.machine, "studio");
+            assert_eq!(s.folder, "notes");
+            assert!(s.offline(cx));
+            let extra = s.extra.as_ref().unwrap();
+            assert_eq!(extra.quick_label(s.start_fields(cx)), "Sample, Work");
+            assert_eq!(extra.quick_label(&["new_name=Sample".into()]), "Sample");
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
     fn opening_more_options_on_auto_keeps_attachment_controls_and_queue(cx: &mut gpui::TestAppContext) {
         let app = cx.update(crate::state::init_for_test);
         let w = cx.add_window(|window, cx| NewSheet::quick(app, window, cx));
@@ -1032,6 +1101,7 @@ mod tests {
             s.attach_quick(vec![], Some(("image.png".into(), vec![1])), window, cx);
             s.attach_quick(vec!["notes.txt".into()], None, window, cx);
             assert!(s.attachment_buttons(&Theme::get(cx), cx).is_some());
+            assert!(s.can_expand());
             s.whole(window, cx);
             assert_eq!(s.draft(cx).msg, "Review both");
             assert_eq!(s.queued_files.as_ref().unwrap().images.len(), 1);

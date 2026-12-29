@@ -1536,6 +1536,10 @@ class Voice:
                 return reply(line, **({'listen': True} if NEEDS.fullmatch(word) else {}))
 
         if board_mode and body.get('counts') is True and len(text) <= 500:
+            # "Other" isn't a project name. Resolve the folder before offering a start.
+            check = CHECK_IN.fullmatch(word.replace('’', "'"))
+            if check and check[1] in ('other project', 'the other project', 'my other project'):
+                return self.choose_target(owner, [], 'project', original, (body.get('defaults') or {}).get('agent'))
             subject = spoken_name(original)
             move = re.fullmatch(r'(?:switch|move|hand over) (.+?) (?:to|over to) (.+)', word)
             select = re.fullmatch(r'(switch to|wake up|wake|resume) (?:chat )?(.+)', word)

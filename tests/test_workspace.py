@@ -235,7 +235,9 @@ class WorkspaceSnapshotTests(unittest.TestCase):
         unrelated = dst / '.git/switchboard-carry-notes'
         unrelated.touch()
         _git(src, 'push', 'origin', 'HEAD:refs/heads/before-reconnect')
-        self.assertTrue(self._rpc('ws_guard', folder='reply-src', guard=token)['paused'])
+        guard = self._rpc('ws_guard', folder='reply-src', guard=token)
+        self.assertTrue(guard['paused'])
+        self.assertEqual(guard['folder'], 'reply-src')
         for path in (src, work):
             with self.assertRaisesRegex(RuntimeError, 'paused pushes'):
                 _git(path, 'push', 'origin', 'HEAD:refs/heads/guarded')
@@ -487,6 +489,47 @@ class WorkspaceSnapshotTests(unittest.TestCase):
         self.assertEqual(_git(Path(first['path']), 'status', '--porcelain'), _git(src, 'status', '--porcelain'))
         self.assertEqual(_tree_digest(src), original)
 
+    def test_matching_shallow_clones_exchange_only_new_work(self):
+        seed, _, origin = self._make_pair('shallow')
+        _git(seed, 'commit', '--allow-empty', '-m', 'second')
+        _git(seed, 'push', 'origin', 'main')
+        src, dst = (self.claude_dir / name for name in ('thin-src', 'thin-dst'))
+        for folder in (src, dst):
+            _git(self.claude_dir, 'clone', '--depth=1', origin.as_uri(), str(folder))
+            self.assertEqual(_git(folder, 'rev-parse', '--is-shallow-repository').strip(), 'true')
+        (src / 'keep.txt').write_bytes(b'local edit')
+        before = _tree_digest(src)
+        have = self._rpc('ws_have', folder=dst.name)
+        self.assertTrue(have['ok'], have)
+        snap = self._rpc('ws_snapshot', folder=src.name, have=have['have'])
+        self.assertTrue(snap['ok'], snap)
+        self.assertTrue(snap['incremental'])
+        applied = self._rpc('ws_apply', folder=dst.name, **{k: snap[k] for k in (
+            'snap_id', 'bundle_b64', 'ignored_b64', 'repo', 'branch', 'head', 'detached', 'unborn', 'manifest')})
+        self.assertTrue(applied['ok'], applied)
+        self.assertEqual((Path(applied['path']) / 'keep.txt').read_bytes(), b'local edit')
+        self.assertEqual(_tree_digest(src), before)
+        self.assertEqual((dst / 'keep.txt').read_bytes(), b'base\n')
+
+    def test_two_checkouts_survive_gc_with_an_unrelated_index_lock(self):
+        src, dst, _ = self._make_pair('parallel')
+        _git(dst, 'config', 'core.autocrlf', 'true')
+        lock = src / '.git' / 'index.lock'
+        lock.write_bytes(b'left by another writer')
+        copies = []
+        for data in (b'one\n', b'two\r\n'):
+            (src / 'notes.txt').write_bytes(data)
+            snap = self._rpc('ws_snapshot', folder=src.name)
+            self.assertTrue(snap['ok'], snap)
+            applied = self._rpc('ws_apply', folder=dst.name, **{k: snap[k] for k in (
+                'snap_id', 'bundle_b64', 'ignored_b64', 'repo', 'branch', 'head', 'detached', 'unborn', 'manifest')})
+            self.assertTrue(applied['ok'], applied)
+            copies.append(Path(applied['path']))
+            _git(dst, 'gc', '--quiet')
+        self.assertNotEqual(*copies)
+        self.assertEqual([(p / 'notes.txt').read_bytes() for p in copies], [b'one\n', b'two\r\n'])
+        self.assertEqual(lock.read_bytes(), b'left by another writer')
+
     def test_ignored_paths_are_literal(self):
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
         import workspace
@@ -575,6 +618,31 @@ class WorkspaceSnapshotTests(unittest.TestCase):
         self.assertIn('rebase is in progress', r['error'].lower())
         (src / '.git' / 'rebase-merge').rmdir()
 
+    def test_cherry_pick_and_unmerged_index_without_a_merge_marker(self):
+        src, _, _ = self._make_pair('conflict')
+        marker = src / '.git' / 'CHERRY_PICK_HEAD'
+        marker.write_text(_git(src, 'rev-parse', 'HEAD'), encoding='utf-8')
+        result = self._rpc('ws_snapshot', folder='conflict-src')
+        self.assertFalse(result['ok'])
+        self.assertIn('cherry-pick', result['error'])
+        marker.unlink()
+
+        # Plumbing leaves a real unmerged index without a MERGE_HEAD marker.
+        base = _git(src, 'rev-parse', 'HEAD').strip()
+        for text in ('left', 'right'):
+            (src / 'README.md').write_text(text, encoding='utf-8')
+            _git(src, 'commit', '-am', text)
+            if text == 'left':
+                left = _git(src, 'rev-parse', 'HEAD').strip()
+                _git(src, 'checkout', '-b', 'other', base)
+        _git(src, 'read-tree', '-i', '-m', base, 'HEAD', left)
+        self.assertTrue(_git(src, 'ls-files', '-u'))
+        before = (src / '.git' / 'index').read_bytes()
+        result = self._rpc('ws_snapshot', folder='conflict-src')
+        self.assertFalse(result['ok'])
+        self.assertIn('unresolved', result['error'])
+        self.assertEqual(before, (src / '.git' / 'index').read_bytes())
+
     def test_refuses_submodules_lfs_bare_nested_and_partial_clone(self):
         # Submodule (.gitmodules)
         src, _, origin = self._make_pair('sub')
@@ -652,6 +720,28 @@ class WorkspaceSnapshotTests(unittest.TestCase):
             r = self._rpc('ws_snapshot', folder='paths-src', target_os='windows')
         self.assertFalse(r['ok'])
         self.assertIn('reserved windows name', r['error'].lower())
+
+    @unittest.skipIf(os.name == 'nt', 'requires a source that permits reserved Windows names')
+    def test_chosen_ignored_files_follow_destination_rules(self):
+        src, _, _ = self._make_pair('ignored-path')
+        (src / 'CON.cache').write_text('notes', encoding='utf-8')
+        req = dict(folder=src.name, target_os='windows')
+        self.assertTrue(self._rpc('ws_probe', **req)['can_snapshot'])
+        req['allow_ignored'] = ['CON.cache']
+        probe = self._rpc('ws_probe', **req)
+        self.assertFalse(probe['can_snapshot'])
+        self.assertIn('reserved Windows name', probe['reason'])
+        snap = self._rpc('ws_snapshot', **req)
+        self.assertFalse(snap['ok'])
+        self.assertIn('reserved Windows name', snap['error'])
+
+    def test_mac_names_clash_even_when_their_bytes_differ(self):
+        paths = ['caf\u00e9/notes', 'cafe\u0301/notes']
+        for os_name in ('macos', 'darwin'):
+            self.assertIn('Unicode', sb._ws_path_issues(paths, os_name))
+        self.assertIsNone(sb._ws_path_issues(paths, 'linux'))
+        self.assertIsNone(sb._ws_path_issues(paths, 'windows'))
+        self.assertIsNone(sb._ws_path_issues(paths[:1], 'macos'))
 
     def test_windows_reserved_names_and_case_collisions(self):
         self.assertIn('reserved Windows name', sb._ws_path_issues(['CON.txt'], target_os='windows'))

@@ -10,28 +10,22 @@ description: How to pair an iPhone or an Android phone with your home computer b
     The server installer turns on device keys after a fresh home computer links itself. Updates keep your choice. The iPhone and Android apps that pair are not released yet.
 
 This page is for connecting the Switchboard app on a phone to your home computer, the one of your computers that
-runs Switchboard itself. You scan a code on the home computer's screen once. The phone then finds the home
-computer from any network, with no address and no VPN.
+runs Switchboard itself. Scan the QR code or paste the invitation link while the two devices can reach each other.
+For a home set to **Same network**, keep the phone on that network.
 
 ## How it works
 
-A phone pairs the way a computer does. The app makes a device key, a secret that stays on the phone. A code or a
-link from the home computer, good for ten minutes and for one use, puts that key on the home computer's list of
-paired devices. Removing the phone from that list stops its key working at once.
-
-The app connects directly when it can and through the relay, a small server that passes the connection along,
-when it can't. On mobile data it goes through the relay with nothing to turn on first.
-
-See [Device keys and pairing](../concepts/device-keys-and-pairing.md).
+The app makes a device key that stays on the phone. The invitation works once for ten minutes.
+Removing the phone from the home computer's device list revokes access. A relay can pass traffic
+between networks when a direct connection fails. See [Device keys and pairing](../concepts/device-keys-and-pairing.md).
 
 ## Pair a phone with the home computer
 
 ### Prerequisites
 
 - Keys turned on, on the home computer. See [Pair a computer](pair-a-computer.md#turn-keys-on).
-- A relay set on the home computer. A phone finds the home computer through the relay named in the code's
-  link. See [Run your own relay](run-your-own-relay.md).
-- A build of the app that pairs. See [The apps](../apps.md#iphone).
+- For a short code, a relay configured on the home computer. Without one, use the link or QR code on a reachable network. See [Run your own relay](run-your-own-relay.md).
+- A phone build that supports pairing. See [The apps](../apps.md).
 
 ### Get a code on the home computer
 
@@ -39,10 +33,9 @@ See [Device keys and pairing](../concepts/device-keys-and-pairing.md).
 2. Open **Settings** and select **Devices**.
 3. Select **Add a device**.
 
-The page shows a code such as `K7PM-2XQ9`, a link, and the link as a QR code. All three work once, and the page
-counts down the ten minutes.
-
-Without the desktop app, run `switchboard-node code` on the home computer. It prints the same three.
+Use the invitation link or its QR code. If a short code such as `K7PM-2XQ9` appears, that works too.
+Without the desktop app, run `switchboard-node code` on the home computer.
+The helper install code from **Add a computer** serves a different purpose.
 
 ### Join on the phone
 
@@ -51,14 +44,14 @@ A new install of the app opens on **Join your home computer**. In an app that al
 
 To scan the code:
 
-1. Select **Turn on the camera**, and allow the camera when the phone asks.
+1. Select **Allow camera** on iPhone or **Turn on the camera** on Android, and allow the camera when the phone asks.
 2. Point the camera at the QR code on the home computer's screen. The app says **Looking for a code**, then
    **Found it**.
 
 To type the code:
 
-1. Select **Type the code instead**.
-2. Enter the code in **Code or link**, or select **Paste** to paste the link.
+1. Select **Type code** on iPhone or **Type the code instead** on Android.
+2. Paste the link into **Code or link**. If using a short code, choose the matching connection method first and enter the code.
 3. Select **Join**.
 
 The app says "Finding your home computer. This can take a few seconds." and then "Paired with example-home.

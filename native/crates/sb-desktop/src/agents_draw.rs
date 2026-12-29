@@ -307,7 +307,7 @@ impl AgentsView {
             }
         }
         if !signs && cmds.is_empty() {
-            return col.child(say(t, "Choose the computers to set up.")).into_any_element();
+            return col.child(say(t, self.pick_help(app))).into_any_element();
         }
         if !cmds.is_empty() {
             col = col.child(say(t, "Switchboard runs these commands on the selected computers at the same time."));
@@ -537,11 +537,7 @@ impl AgentsView {
         let app = app.read(cx);
         let on: Vec<&Machine> = app.snap.machines.iter().filter(|m| self.ticks.contains(&m.name)).collect();
         let ready = on.iter().filter(|m| self.ready(m, app)).count();
-        let title = match (ready, on.len()) {
-            (1, 1) => format!("{} is ready", on[0].label),
-            (a, b) if a == b => format!("All {b} computers are ready"),
-            (a, b) => format!("{a} of {b} computers {} ready", if a == 1 { "is" } else { "are" }),
-        };
+        let title = finish_title(ready, &on);
         let mut col = div().flex().flex_col().gap(px(14.)).child(head(t, title));
         let row = |text: String, btn: Option<AnyElement>| {
             div().flex().items_center().gap(px(12.)).child(say(t, text).flex_1()).children(btn)
@@ -726,6 +722,20 @@ impl AgentsView {
             }
         }
     }
+}
+
+fn finish_title(ready: usize, on: &[&Machine]) -> String {
+    match (ready, on.len()) {
+        (_, 0) => "No selected computers are listed. Close this window and check Settings.".into(),
+        (1, 1) => format!("{} is ready", on[0].label),
+        (a, b) if a == b => format!("All {b} computers are ready"),
+        (a, b) => format!("{a} of {b} computers {} ready", if a == 1 { "is" } else { "are" }),
+    }
+}
+
+#[test]
+fn removed_computers_are_not_reported_as_ready() {
+    assert!(finish_title(0, &[]).contains("check Settings"));
 }
 
 /// The most of a computer's name that goes on the button.

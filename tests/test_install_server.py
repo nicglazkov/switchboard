@@ -1054,6 +1054,15 @@ exit 0
         self.assertTrue(ctl.exists())
         self.assertFalse((self.home / 'ran').exists())
 
+    def test_start_command_works_outside_path_and_missing_paths_are_named(self):
+        for flag in ('--hub-binary', '--node-dir'):
+            code, out = self.run_script(INSTALL / 'install-server.sh', flag)
+            self.assertNotEqual(code, 0)
+            self.assertIn(flag + ' needs', out)
+        code, out = self.install('1.0.0', '--no-hub', '--no-start')
+        self.assertEqual(code, 0, out)
+        self.assertIn('~/.local/bin/switchboard start', out)
+
     def test_a_standby_has_the_parts_of_a_home_computer_and_nothing_running(self):
         code, out = self.run_script(self.kit('1.0.0'), '--yes', '--plain', '--standby', '--hub-binary', self.hub('A'))
         self.assertEqual(code, 0, out)
@@ -1369,6 +1378,8 @@ class KeysStay(Installs):
         code, out = self.run_script(self.bin / 'switchboard', 'setup', '--yes', '--address', '192.0.2.9')
         self.assertEqual(code, 0, out)
         d = json.loads(self.server_json.read_text())
+        self.assertIn(f'Connect by address and enter 192.0.2.9:{self.port}', out)
+        self.assertNotIn('in a browser', out)
         self.assertEqual((d['keys'], d['peers'], d['hosts'][0]), ('both', ['203.0.113.0/24'], '192.0.2.9'))
 
     def test_keys_only_is_not_opened_by_running_the_installer_with_keys_again(self):
@@ -1382,6 +1393,9 @@ class KeysStay(Installs):
         code, out = self.run_script(self.bin / 'switchboard', 'setup', '--yes', '--address', '192.0.2.9')
         self.assertEqual(code, 0, out)
         self.assertEqual(json.loads(self.server_json.read_text())['keys'], 'only')
+        self.assertIn('~/.local/bin/switchboard code', out)
+        self.assertNotIn('in a browser', out)
+        self.assertNotIn('Connect by address', out)
 
     def test_settings_added_to_env_stay(self):
         self.share.mkdir(parents=True)
@@ -1838,6 +1852,18 @@ class Checksums(Scripts):
             (dl / 'SHA256SUMS').write_text(sums.replace('SB', hashlib.sha256(sb.read_bytes()).hexdigest()))
         code, out = self.run_script(INSTALL / 'install-agent.sh', '--server', '10.0.0.5', '--sb', str(sb), FAKE_DL=str(dl))
         return code, out, (self.home / '.claude' / 'switchboard' / 'sb.py').exists()
+
+    def test_helper_alone_does_not_claim_pairing_or_require_claude(self):
+        code, out, there = self.agent('SB  sb.py\n')
+        self.assertEqual((code, there), (0, True), out)
+        self.assertIn('Existing links are unchanged', out)
+        self.assertNotIn('shows up in Switchboard', out)
+        self.assertNotIn('install it too', out)
+
+    def test_missing_helper_argument_names_the_flag(self):
+        code, out = self.run_script(INSTALL / 'install-agent.sh', '--server')
+        self.assertEqual(code, 2)
+        self.assertIn('--server needs a value', out)
 
     def test_a_list_without_the_file_does_not_vouch_for_it(self):
         code, out, there = self.agent('0' * 64 + '  switchboard-node-linux\n')

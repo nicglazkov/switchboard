@@ -122,16 +122,49 @@ def ask(chats, turn, action):
             raise ValueError(name + ' lost its conversation during ' + action)
 
 
-def check_uninstall(home):
+def seed_chats(home):
+    samples = {'.claude/settings.json': b'{"env":{}}\n', '.codex/config.toml': b'# personal\n',
+               '.claude/history.jsonl': b'{"display":"one"}\n', '.codex/history.jsonl': b'{"text":"two"}\n'}
+    for name, data in samples.items():
+        path = home / name
+        path.parent.mkdir(exist_ok=True)
+        with path.open('xb') as f:
+            f.write(data)
+    return samples
+
+
+def live_processes(proc=Path('/proc')):
+    # Only in the disposable container's private PID namespace. Ignore unreaped exits.
+    live = set()
+    for pid in proc.iterdir():
+        if pid.name.isdecimal():
+            try:
+                state = (pid / 'stat').read_bytes().rsplit(b')', 1)[1].split()[0]
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            if state not in (b'Z', b'X'):
+                live.add(pid.name)
+    return live
+
+
+def check_uninstall(home, samples):
     programs = ['.local/bin/switchboard' + suffix for suffix in ('', '-hub', '-node')]
     programs += ['.local/share/switchboard/' + name for name in
-                 ('app', 'downloads', 'app.old', 'downloads.old', 'env', 'python', 'no-service')]
+                 ('app', 'app.new', 'app.old', 'downloads', 'downloads.new', 'downloads.old', 'env', 'python', 'no-service')]
     left = [name for name in programs if os.path.lexists(home / name)]
     if left:
         raise ValueError('Still installed: ' + ', '.join(left))
+    check_personal(home, samples, 'Uninstall')
+
+
+def check_personal(home, samples, action):
+    for name, data in samples.items():
+        path = home / name
+        if path.is_symlink() or not path.is_file() or path.read_bytes() != data:
+            raise ValueError(action + ' changed ' + name)
     marker = home / '.config/switchboard/rehearsal.txt'
     if marker.read_text(encoding='utf-8') != 'before':
-        raise ValueError('Uninstall changed a personal file.')
+        raise ValueError(action + ' changed a personal file.')
 
 
 def inside():
@@ -160,6 +193,8 @@ def inside():
     def install(kit):
         run('bash', kit / 'scripts/install/install-server.sh', '--yes', '--no-link', '--no-service', '--no-setup', '--plain')
         verify(home, kit)
+    samples = seed_chats(home)
+    before = live_processes()
     install(old)
     run(ctl, 'stop')
     marker = home / '.config/switchboard/rehearsal.txt'
@@ -179,20 +214,27 @@ def inside():
         ask(chats, 0, 'before')
         install(new)
         ask(chats, 1, 'update')
-        if marker.read_text(encoding='utf-8') != 'before':
-            raise ValueError('Update lost saved data.')
+        check_personal(home, samples, 'Update')
         marker.write_text('after')
         run(ctl, 'stop')
         restore(home, saved)
         run(ctl, 'start')
         verify(home, old)
         ask(chats, 2, 'restore')
-        if marker.read_text(encoding='utf-8') != 'before':
-            raise ValueError('Restore lost saved data.')
+        check_personal(home, samples, 'Restore')
     # Check the candidate, not the version we just rolled back to.
     install(new)
-    run(ctl, 'uninstall', '--yes')
-    check_uninstall(home)
+    result = run(ctl, 'uninstall', '--yes', capture_output=True, text=True)
+    if '~/.config/switchboard' not in result.stdout.partition('Left on this computer:')[2]:
+        raise ValueError('Uninstall did not name the retained settings folder.')
+    check_uninstall(home, samples)
+    if live_processes() - before:
+        raise ValueError('A program is still running after uninstall.')
+    # The installed command removed itself. Repeat from the same candidate kit.
+    run('bash', new / 'scripts/install/install-server.sh', '--plain', '--uninstall', '--yes')
+    check_uninstall(home, samples)
+    if live_processes() - before:
+        raise ValueError('A program is still running after a second uninstall.')
 
 
 def by_hand(folder):

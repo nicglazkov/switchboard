@@ -59,6 +59,53 @@ class SightBase(test_jobs.JobBase):
 
 
 class HandBackTest(SightBase):
+    def test_locked_job_waits_for_next_drain_without_spinning_or_blocking_others(self):
+        first, second = [self.job({'verb': 'start', 'folder': 'proj', 'prompt': text}) for text in ('one', 'two')]
+        replace = os.replace
+        locked = self.q() / (first + '.json')
+        attempts = []
+
+        def deny(src, dst, *args, **kw):
+            if src == locked:
+                attempts.append(src)
+                self.assertEqual(len(attempts), 1)
+                raise PermissionError('busy')
+            return replace(src, dst, *args, **kw)
+
+        with mock.patch.object(os, 'replace', deny):
+            self.drain()
+        self.assertEqual(attempts, [locked])
+        self.assertEqual(self.waiting(first)['prompt'], 'one')
+        self.assertEqual(self.result(second)['state'], 'done')
+        self.drain()
+        self.assertEqual(self.result(first)['state'], 'done')
+        self.assertEqual([item['argv'][-1] for item in self.launched], ['two', 'one'])
+
+    def test_windows_wakes_an_unclaimed_job_once_after_the_task_left(self):
+        jid = self.job({'verb': 'start', 'folder': 'proj', 'prompt': 'hello'})
+        self.triggered.clear()
+        with mock.patch.object(self.sb, 'IS_MAC', False), mock.patch.object(self.sb, 'IS_WIN', True):
+            for elapsed in (6, 7):
+                result = self.sb.rpc_jobs('job', {'id': jid}, NOW + elapsed, None)
+                self.assertEqual(result['state'], 'queued')
+        self.assertEqual(self.triggered, [1])
+        self.drain()
+        self.assertEqual(self.result(jid)['state'], 'done')
+        self.assertEqual(len(self.launched), 1)
+
+    def test_windows_dead_launcher_claim_is_settled_without_starting_again(self):
+        jid = self.job({'verb': 'start', 'folder': 'proj', 'prompt': 'hello'})
+        self.triggered.clear()
+        os.replace(self.q() / (jid + '.json'), self.q() / (jid + '.claimed'))
+        self.sb.lock_take(self.q() / '.lock', NOW, self.sb.QUEUE_LOCK_TTL)
+        with mock.patch.object(self.sb, 'IS_MAC', False), mock.patch.object(self.sb, 'IS_WIN', True), \
+                mock.patch.object(self.sb, '_pid_alive', return_value=False):
+            self.assertEqual(self.sb.rpc_jobs('job', {'id': jid}, NOW + 6, None)['state'], 'queued')
+            self.assertEqual(self.triggered, [1])
+            self.drain()
+        self.assertTrue(self.result(jid)['unstarted'])
+        self.assertFalse(self.launched)
+
     def test_a_blind_launcher_hands_the_job_back_and_writes_no_error(self):
         jid = self.job({'verb': 'start', 'folder': 'proj', 'prompt': 'hello'})
         self.dark.add(self.proj)
@@ -262,6 +309,19 @@ class DaemonTest(SightBase):
 
         with mock.patch.object(self.sb.time, 'monotonic', lambda: clock[0]):
             self.assertEqual(self.daemon(drain, ticks=3), [1])
+
+    def test_expired_question_left_by_failed_cleanup_does_not_keep_launcher_alive(self):
+        old = self.sb._asks_dir() / '012345abcdef.voice'
+        old.write_text('{}')
+        os.utime(old, (1, 1))
+        clock = [0.]
+
+        def drain():
+            clock[0] += self.sb.LAUNCHER_IDLE_S + 1
+
+        with mock.patch.object(self.sb.time, 'monotonic', lambda: clock[0]):
+            self.assertEqual(self.daemon(drain, ticks=3), [])
+        self.assertTrue(old.exists())
 
     def test_unreadable_question_directory_does_not_keep_idle_launcher_alive(self):
         clock = [0.]

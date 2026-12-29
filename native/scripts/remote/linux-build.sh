@@ -7,6 +7,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cd "$(dirname "$0")/../.."  # the native/ copy build-linux.sh synced (SB_REMOTE picks which)
 SB_BUILD="${SB_BUILD:-$(date -u +%Y%m%d%H%M%S)}"
 export SB_BUILD
+export CARGO_TARGET_DIR="$PWD/target"  # the retained folder read by objcopy below
 case "$(uname -m)" in x86_64) arch=x86_64 ;; aarch64|arm64) arch=arm64 ;; *) exit 2 ;; esac
 [[ "$arch" = "${SB_LINUX_ARCH:-$arch}" ]] || { echo "Use a native $SB_LINUX_ARCH builder" >&2; exit 2; }
 start=$(date +%s)

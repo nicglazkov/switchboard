@@ -109,6 +109,41 @@ class SetupAgain(unittest.TestCase):
             setup.step_address(mock.Mock(), ask, address)
         return json.loads(self.path.read_text())
 
+    def test_setup_restarts_its_installed_command_even_with_an_older_command_on_path(self):
+        ctl = self.cfg / '.local' / 'bin' / 'switchboard'
+        ctl.parent.mkdir(parents=True)
+        ctl.touch()
+        with mock.patch.object(setup, 'IS_WIN', False), mock.patch.object(Path, 'home', return_value=self.cfg), \
+                mock.patch.object(setup.shutil, 'which', return_value='/other/switchboard'), mock.patch.object(setup.subprocess, 'run') as run:
+            setup.restart_server()
+        run.assert_called_once_with([str(ctl), 'restart'], capture_output=True, check=True, timeout=60)
+
+    def test_old_server_still_answering_cannot_confirm_failed_restart(self):
+        for windows, error in [(False, PermissionError()), (True, subprocess.CalledProcessError(1, 'powershell'))]:
+            api = mock.Mock()
+            with mock.patch.object(setup, 'IS_WIN', windows), mock.patch.object(setup, 'CFG', self.cfg), \
+                    mock.patch.object(setup, 'save_address', return_value=True), mock.patch.object(setup, 'candidates', return_value=[]), \
+                    mock.patch.object(setup.subprocess, 'run', side_effect=error):
+                with self.assertRaisesRegex(RuntimeError, 'saved.*restart was not confirmed.*restart'):
+                    setup.step_address(api, setup.Ask(yes=True, out=self.said.append), '192.0.2.5')
+            api.wait_up.assert_not_called()
+            self.assertFalse((self.cfg / 'setup.json').exists())
+
+    def test_known_host_accepts_an_existing_entry_with_non_utf8_comment(self):
+        def found(argv, **kwargs):
+            b'host ssh-ed25519 example # \xff'.decode('utf-8', errors=kwargs.get('errors', 'strict'))
+            return subprocess.CompletedProcess(argv, 0)
+
+        with mock.patch.object(setup.subprocess, 'run', side_effect=found) as run:
+            setup.known_host('me@studio')
+        run.assert_called_once()
+
+    def test_pairing_command_names_the_windows_controller_outside_path(self):
+        with mock.patch.object(setup, 'IS_WIN', True), mock.patch.dict(setup.os.environ, {}, clear=True):
+            self.assertIn(r'"$env:LOCALAPPDATA\Switchboard\switchboard.ps1" code', setup.pairing_command())
+            setup.os.environ['SWITCHBOARD_BASE'] = 'custom'
+            self.assertIn(r'"$env:SWITCHBOARD_BASE\switchboard.ps1" code', setup.pairing_command())
+
     def test_every_setting_is_kept(self):
         self.path.write_text(json.dumps(EVERY))
         d = self.run_setup()
@@ -245,6 +280,27 @@ class Lines(unittest.TestCase):
             for line in lines.values():
                 self.assertIn('http://[2001:db8::1]:8131/', line)
                 self.assertIn('server "[2001:db8::1]"', line.lower())
+
+    def test_missing_ssh_tools_name_the_program_and_an_alternative(self):
+        with mock.patch.object(setup.subprocess, 'run', side_effect=FileNotFoundError()):
+            with self.assertRaisesRegex(RuntimeError, 'ssh-keygen.*OpenSSH.*code'):
+                setup.known_host('me@studio')
+        with mock.patch.object(setup.subprocess, 'run', return_value=mock.Mock(returncode=1)), \
+                mock.patch.object(setup.shutil, 'which', return_value=None):
+            with self.assertRaisesRegex(RuntimeError, 'ssh-keyscan.*OpenSSH.*code'):
+                setup.known_host('me@studio')
+
+    def test_server_lost_after_startup_gives_a_way_back_without_retrying_the_code(self):
+        for windows, command in [(True, 'switchboard.ps1'), (False, 'switchboard')]:
+            api = mock.Mock()
+            api.call.side_effect = RuntimeError('server offline')
+            err = io.StringIO()
+            with mock.patch.object(setup, 'Api', return_value=api), mock.patch.object(setup, 'IS_WIN', windows), \
+                    contextlib.redirect_stderr(err):
+                self.assertEqual(setup.main(['--address', '192.0.2.9', '--code']), 1)
+            self.assertIn('server offline', err.getvalue())
+            self.assertIn(command + ('" setup' if windows else ' setup'), err.getvalue())
+            api.call.assert_called_once_with('POST', '/api/pair', {})
 
     def test_one_code_per_invocation(self):
         for flags in ([], ['--json']):
@@ -467,7 +523,7 @@ class Choosing(unittest.TestCase):
         api.call = lost
         said = self.run_step(api, 'c', 'y', *[''] * (self.N - 1), '')
         self.assertEqual(len(api.posts), 1)
-        self.assertIn('switchboard setup --options', said)
+        self.assertIn(setup.controller() + ' setup --options', said)
         self.assertNotIn('none of these changed', said)
         self.assertNotIn('All the optional settings are off.', said)
 

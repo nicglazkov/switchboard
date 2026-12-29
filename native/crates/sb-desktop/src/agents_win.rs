@@ -347,8 +347,24 @@ impl AgentsView {
             [one] => Some(one.name.clone()),
             _ => None,
         });
+        let mut home = app.read(cx).prefs_epoch;
         let subs = vec![
-            cx.observe(&app, |v, _, cx| v.look_again(cx)),
+            cx.observe_in(&app, window, move |v, app, window, cx| {
+                let epoch = app.read(cx).prefs_epoch;
+                if home != epoch {
+                    home = epoch;
+                    v.queue.clear();
+                    v.end_all(cx);
+                    v.ticks.clear();
+                    v.runs.clear();
+                    v.step = Step::Pick;
+                    v.at = 0;
+                    v.term = false;
+                    v.look = None;
+                    v.code.update(cx, |c, cx| c.set_value("", window, cx));
+                }
+                v.look_again(cx);
+            }),
             cx.subscribe_in(&app, window, |v, _, ev: &AppEvent, window, cx| v.on_app(ev, window, cx)),
             cx.subscribe_in(&code, window, |v, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { .. } => v.send_code(window, cx),
@@ -394,7 +410,10 @@ impl AgentsView {
         self.queue.clear();
         self.step = Step::Pick;
         self.far = agent.and_then(far::of).unwrap_or(self.far);
-        self.ticks.extend(machine);
+        // Opening setup from a particular computer should target only that computer.
+        if let Some(machine) = machine {
+            self.ticks = BTreeSet::from([machine]);
+        }
         cx.notify();
     }
 
@@ -433,6 +452,23 @@ impl AgentsView {
         let app = self.app.read(cx);
         let on = app.snap.machines.iter().filter(|m| self.ticks.contains(&m.name));
         on.map(|m| (m.name.clone(), self.has(m, app))).filter(|(_, h)| h.can()).collect()
+    }
+
+    fn pick_help(&self, app: &AppState) -> &'static str {
+        let machines = &app.snap.machines;
+        if machines.is_empty() {
+            return "Connect a computer in Settings, then come back here.";
+        }
+        if machines.iter().all(|m| m.is_offline()) {
+            return "Bring a computer online to set it up here.";
+        }
+        if machines.iter().any(|m| self.has(m, app).can()) {
+            return "Choose the computers to set up.";
+        }
+        if machines.iter().any(|m| self.has(m, app) == Has::Ready) {
+            return "Close this window and start a new chat on a computer marked Ready.";
+        }
+        "Check the status beside each computer to see what it needs."
     }
 
     /// From Pick: the commands shown there run now, all at the same time.
@@ -596,7 +632,11 @@ impl AgentsView {
         self.app.update(cx, |s, _| s.test_setup.push(body.clone()));
         let (me, machine) = (cx.entity().downgrade(), t.machine.clone());
         self.app.update(cx, |s, cx| {
+            let home = s.prefs_epoch;
             s.account_op(body, cx, move |res, cx| {
+                if state::app(cx).read(cx).prefs_epoch != home {
+                    return;
+                }
                 let _ =
                     me.update(cx, |v, cx| v.added(i, &machine, res.map(|r| r.row()).map_err(|e| e.to_string()), cx));
             })

@@ -95,12 +95,16 @@ impl SettingsView {
         self.projects.keep = None;
         self.projects.split.clear();
         cx.notify();
+        let epoch = self.machine_home;
         let me = cx.entity().downgrade();
         self.app.update(cx, |app, cx| {
-            app.call(
+            app.call_prefs(
                 cx,
                 move |core| core.projects(op.as_ref()),
-                move |_, result, cx| {
+                move |app, result, cx| {
+                    if app.prefs_epoch != epoch {
+                        return;
+                    }
                     let _ = me.update(cx, |s, cx| {
                         s.projects.busy = false;
                         match result {
@@ -119,6 +123,7 @@ impl SettingsView {
         let mut page =
             div().flex().flex_col().gap(px(10.)).text_color(t.ink).child(Self::head(t, "Projects", JOIN_NOTE));
         let revision = p.revision;
+        let epoch = self.machine_home;
         let mut index = 0;
         let mut button = |label: String, op: Value| {
             index += 1;
@@ -153,6 +158,7 @@ impl SettingsView {
                 .child(ui::line(label))
                 .on_click(cx.listener(move |s, _, _, cx| {
                     if blocked
+                        || epoch != s.app.read(cx).prefs_epoch
                         || s.projects.busy
                         || revision != s.projects.revision
                         || (s.projects.error.is_some() && !op.is_null())
@@ -422,4 +428,44 @@ fn moved_folder_identifies_the_destination_and_the_change() {
     assert!(why.contains("Git address changed to team/App"));
     left["origin"] = Value::Null;
     assert!(moved_folder(&left, &project).contains("Git address changed (seen"));
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn changing_home_forgets_the_old_project_selection(cx: &mut gpui::TestAppContext) {
+    let w = super::view_tests::settings(Section::Projects, cx);
+    w.update(cx, |v, _, cx| {
+        v.projects.keep = Some("old".into());
+        v.projects.machine = "desk".into();
+        v.projects.data = json!({"projects":[{"name":"old"}]});
+        v.projects.busy = true;
+        v.app.update(cx, |s, cx| {
+            s.prefs_epoch += 1;
+            cx.notify();
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    w.update(cx, |v, _, _| {
+        assert!(v.projects.keep.is_none() && v.projects.machine.is_empty());
+        assert_ne!(v.projects.data["projects"][0]["name"], "old");
+        assert!(!v.projects.busy && v.projects.revision > 0);
+    })
+    .unwrap();
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn project_change_uses_the_selected_home(cx: &mut gpui::TestAppContext) {
+    let w = super::view_tests::settings(Section::Projects, cx);
+    w.update(cx, |v, _, cx| {
+        v.app.update(cx, |s, _| {
+            s.page_core =
+                crate::state::core_for_test(|_| r#"{"ok":true,"projects":[],"computers":{},"source":"page"}"#);
+        });
+        v.load_projects(Some(json!({"op":"split"})), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    w.read_with(cx, |v, _| assert_eq!(v.projects.data["source"], "page")).unwrap();
 }

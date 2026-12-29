@@ -199,13 +199,24 @@ class WholeTest(Home):
             self.laid_out()
             (self.share / 'history.jsonl').unlink()
             self.put(*(f'.local/share/switchboard/{n}' for n in ('no-service', 'install.lock', 'env', 'env.new', 'app.new/a', 'app.gone/a', 'app.bad/a', 'app.bad-12/a',
-                                                                 'python.bad-12/a', 'python.new/a')),
+                                                                 'python.bad-12/a', 'python.new/a', 'downloads.new/a', 'downloads.old/a')),
                      *(f'.local/bin/{n}' for n in ('switchboard.new', 'switchboard-hub.new', 'switchboard-hub.old.new')),
                      *(f'.config/systemd/user/{n}' for n in ('switchboard-hub.service.old', 'switchboard.service.new')))
             code, out = go()
             self.assertEqual(code, 0, out)
             self.assertEqual([f for f in self.files() if f.startswith(('.local/share', '.local/bin/switchboard-hub', '.local/bin/switchboard.', '.config/systemd'))], [], out)
             self.assertNotIn('history and logs', out)
+
+    def test_normal_uninstall_preserves_unrelated_names_starting_like_an_update(self):
+        script = scripts.INSTALL / 'install-server.sh'
+        for go in (lambda: self.uninstall('--yes'), lambda: self.run_script(script, '--uninstall', '--plain')):
+            self.laid_out()
+            others = ('app.badges', 'python.bad-12-notes')
+            self.put(*(f".local/share/switchboard/{f}" for f in others), text='mine')
+            code, out = go()
+            self.assertEqual(code, 0, out)
+            for f in others:
+                self.assertEqual((self.share / f).read_text(), 'mine')
 
     def test_a_program_the_installer_moved_aside_is_named_and_stays(self):
         for args in (('--yes',), ('--purge', '--yes')):

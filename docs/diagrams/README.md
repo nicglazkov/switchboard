@@ -16,7 +16,7 @@ then look at the picture. Every page with a figure is looked at in both themes b
 Every statement is checked against the code or the running product, not against an older page. Name the file
 you checked when you are unsure and leave nothing guessed. If the product does not do something, the page does
 not say it does. Menu names, button labels, column names, defaults and limits are copied from the source
-(`native/crates/sb-desktop`, `server/`, `agent/sb.py`, `ios/`, `android-native/`).
+(`native/crates/sb-desktop`, `server/`, `agent/sb.py` and the phone apps where available).
 
 ## Kinds of page
 

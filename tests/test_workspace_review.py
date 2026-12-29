@@ -79,3 +79,62 @@ class DesktopReview(unittest.TestCase):
         self.assertNotIn('with a terminal".into()', (D/'chrome.rs').read_text(encoding='utf8'))
         self.assertIn('Reload flags', (D/'flagsui.rs').read_text(encoding='utf8'))
         self.assertIn('Retry sign-in', (D/'accounts.rs').read_text(encoding='utf8'))
+
+    def test_menu_and_shortcut_inventory_matches_native_controls(self):
+        data = (LAB / 'inventory.js').read_text(encoding='utf8')
+        keys = set()
+        for path in D.rglob('*.rs'):
+            pairs = re.findall(r'KeyBinding::new\("([^"]+)", ([\w:]+),', path.read_text(encoding='utf8'))
+            for key, action in pairs:
+                name = action.split('::')[-1]
+                keys.add(key + '  →  ' + ('Handled by the focused control' if name == 'NoAction' else name))
+        self.assertEqual(set(re.findall(r'"([^"]*  →  [^"]*)"', data)), keys)
+        menus = (D / 'menubar.rs').read_text(encoding='utf8')
+        for title in re.findall(r'MenuItem::(?:action|os_submenu)\("([^"]+)"', menus):
+            self.assertIn('"' + title.split(chr(92))[0] + '"', data)
+
+    def test_last_acp_choices_come_from_the_actual_request(self):
+        sheet = (D / 'sheet.rs').read_text(encoding='utf8')
+        save = sheet.split('let last_chat = (', 1)[1].split('if self.timing', 1)[0]
+        for field in ('account', 'model', 'effort'):
+            self.assertRegex(save, r'if agy \|\| self.extra.is_some\(\) \{\s*req\.' + field)
+        self.assertIn('last_acp_request = agy', sheet)
+
+    def test_phone_setup_uses_live_steps_and_respects_motion(self):
+        views = ROOT / 'ios/App/Views'
+        if not (views / 'SetupIllustration.swift').exists():
+            self.skipTest('No phone sources')
+        for page in ('JoinHomeView', 'PhoneSetupView'):
+            self.assertIn('SetupIllustration(step:', (views / (page + '.swift')).read_text(encoding='utf8'))
+        self.assertIn('step.animates(active: phase == .active, reduceMotion: reduceMotion)',
+                      (views / 'SetupIllustration.swift').read_text(encoding='utf8'))
+
+    def test_quick_start_uses_the_same_upload_and_inbox(self):
+        app = ROOT / 'android-native/app/src/main/kotlin/dev/switchboard/android'
+        if not (app / 'ui/NewSession.kt').exists():
+            self.skipTest('No Android sources')
+        sheet = (app / 'ui/NewSession.kt').read_text(encoding='utf8')
+        for part in ('requestDragAndDropPermissions', 'primaryClip', 'model.inbox.asking', 'model.openTerminal(chat)',
+                     'form.quickLimit(model.machines, model.now)', 'store.quick(model.machines, model.openAfter)'):
+            self.assertIn(part, sheet)
+        self.assertEqual(sheet.count('draft.upload(model, context, uri)'), 3)
+        upload = (app / 'model/DraftUpload.kt').read_text(encoding='utf8')
+        self.assertIn('invokeOnCompletion { release() }', upload)
+
+    def test_background_close_keeps_board_and_explicit_quit_removes_tray(self):
+        view = (D / 'view.rs').read_text(encoding='utf8')
+        close = view.split('fn close_board(', 1)[1].split('fn on_close_window(', 1)[0]
+        self.assertIn('settings.background_alerts', close)
+        self.assertIn('window.minimize_window()', close)
+        self.assertIn('self.ask_before_quit', close)
+        self.assertIn('status_item::show(None)', (D / 'main.rs').read_text(encoding='utf8'))
+        self.assertIn('settings.background_alerts = !', (D / 'settings.rs').read_text(encoding='utf8'))
+
+    def test_setup_scenes_use_real_progress_and_reopen_from_settings(self):
+        source = (D / 'serversetup.rs').read_text(encoding='utf8')
+        scene = source.split('pub fn setup_scene(', 1)[1].split('let far =', 1)[0]
+        for step in ('Account', 'Phone', 'Computers', 'Chat', 'Options'):
+            self.assertIn('Page::' + step + ' => Step::' + step, scene)
+        self.assertIn('filter(|x| x.state == StepState::Done).count()', source)
+        self.assertIn('Page::Running if s.slow => Link::Stalled(s.part())', source)
+        self.assertIn('Self::setup_again(t)', (D / 'settings_server.rs').read_text(encoding='utf8'))

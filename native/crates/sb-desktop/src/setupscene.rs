@@ -17,7 +17,7 @@ use gpui::{
     SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, div, prelude::*,
     px, relative,
 };
-use sb_core::hostsetup::{Choices, HERE};
+use sb_core::hostsetup::{Choices, HERE, Install, StepState};
 use sb_scene::harbor::{Hand, Press};
 use sb_scene::{Account, Device, Flag, Kind, Link, Names, News, Setup, Sign, Spot, Stage, Step, Still, View};
 
@@ -1035,6 +1035,18 @@ fn cue(page: Option<Page>) -> &'static str {
     }
 }
 
+/// Speak only a change of installer step. Log output and animation frames are not progress.
+pub fn install_status(install: &Install) -> Option<String> {
+    install.steps.iter().find_map(|step| {
+        let status = match step.state {
+            StepState::Now => "In progress",
+            StepState::Failed => "Failed",
+            StepState::Todo | StepState::Done => return None,
+        };
+        Some(format!("{status}. {}", step.title))
+    })
+}
+
 pub fn busy(cx: &gpui::App, id: impl Into<gpui::ElementId>, size: f32, color: gpui::Hsla) -> AnyElement {
     if calm(cx) { ui::icon("clock", size, color).into_any_element() } else { ui::spinner(id, size, color) }
 }
@@ -1303,6 +1315,24 @@ mod tests {
         assert!(stack_strip(1280. / 1.25, false));
         assert!(stack_strip(1280. / 1.5, false));
         assert!(!stack_strip(1280., false));
+    }
+
+    #[test]
+    fn installer_speaks_step_changes_and_failure_without_repeating_log_lines() {
+        let mut install = Install::new(&["Checking this PC", "Running it"]);
+        assert_eq!(install_status(&install), None);
+        install.line("== Checking this PC");
+        let first = install_status(&install);
+        assert_eq!(first.as_deref(), Some("In progress. Checking this computer"));
+        install.line("One more detail");
+        assert_eq!(install_status(&install), first);
+        install.line("== Running it");
+        assert_eq!(install_status(&install).as_deref(), Some("In progress. Starting the server"));
+        let mut success = install.clone();
+        success.finish(true);
+        assert_eq!(install_status(&success), None);
+        install.finish(false);
+        assert_eq!(install_status(&install).as_deref(), Some("Failed. Starting the server"));
     }
 
     #[test]

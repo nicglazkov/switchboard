@@ -321,7 +321,7 @@ def detach(argv, name, log_to=None):
             out.close()
 
 
-def restart():
+def restart(before=None):
     """POST /api/server/restart: every part stops and starts again a moment from now."""
     why = why_not()
     if why:
@@ -331,10 +331,13 @@ def restart():
         base = winhome.installed(HERE, os.environ)
         if not base or winhome.login() is None:
             raise PermissionError('Check the Windows sign-in tasks before restarting.')
-        detach(winhome.shell() + ['-Command', 'Start-Sleep 1; & (Join-Path $env:LOCALAPPDATA "Switchboard\\switchboard.ps1") restart'],
-               'switchboard-restart')
-        return {'ok': True}
-    detach(['/bin/sh', '-c', f'sleep 1; exec {shlex.quote(str(BIN / "switchboard"))} restart'], 'switchboard-restart')
+        argv = winhome.shell() + ['-Command', r'Start-Sleep 1; & (Join-Path $env:LOCALAPPDATA "Switchboard\switchboard.ps1") restart']
+    else:
+        argv = ['/bin/sh', '-c', f'sleep 1; exec {shlex.quote(str(BIN / "switchboard"))} restart']
+    # Only persist a change of connection mode after the restart checks pass.
+    if before is not None:
+        before()
+    detach(argv, 'switchboard-restart')
     return {'ok': True}
 
 

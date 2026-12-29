@@ -108,8 +108,11 @@ class Linux(unittest.TestCase):
         rows = [json.loads(line) for line in out.splitlines()]
         self.assertEqual([(r['computers'], r['chats_each']) for r in rows], [(1, 20), (10, 100), (50, 100)])
         for row in rows:
-            worst = max(row['results'], key=lambda r: r['p95_ms'])
-            print('MEASURE', worst['stage'], row['computers'], worst['p95_ms'], flush=True)
+            self.assertCountEqual([r['stage'] for r in row['results']],
+                                  ['poll.decode', 'poll.clean', 'list.snapshot', 'list.encode',
+                                   'within_snapshot.derive', 'write.100_jobs'])
+            for result in row['results']:
+                print('MEASURE', result['stage'], row['computers'], result['p95_ms'], flush=True)
 
 
 class Twenty(sleep.SleepTest):

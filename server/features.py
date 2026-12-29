@@ -1812,7 +1812,7 @@ class Threads:
             chats = dict(self.chats)
             cached_links = self._cached_links
         if cached_links is not None and cached_links[0] == link_sig:
-            _, (parents, roots, members), (follow, links) = cached_links
+            _, (parents, roots, members), (follow, links, history) = cached_links
         else:
             parents = self.parents(chats)
             roots, members = {}, {}
@@ -1823,9 +1823,17 @@ class Threads:
             for c, (p, how) in sorted(parents.items(), key=lambda kv: chats.get(kv[0], {}).get('started') or 0):
                 follow.setdefault(p, how)
             links = self.handovers(chats, parents)
-            cached_links = (link_sig, (parents, roots, members), (follow, links))
+            # A thread or start time change invalidates link_sig. Equal starts
+            # count each other, including chats no longer listed on a machine.
+            history = {}
+            for group in members.values():
+                if len(group) > 1:
+                    starts = {k: chats[k].get('started') or 0 for k in group}
+                    ranks = {start: i for i, start in enumerate(sorted(starts.values()))}
+                    history.update((k, ranks[start]) for k, start in starts.items())
+            cached_links = (link_sig, (parents, roots, members), (follow, links, history))
         used = self.used(chats, parents)
-        cached = (sig, (chats, parents, roots, members), (follow, used, links))
+        cached = (sig, (chats, parents, roots, members), (follow, used, links, history))
         with self.lock:
             if (self._version, modified) == link_sig:
                 self._cached_links = cached_links
@@ -1847,8 +1855,7 @@ class Threads:
 
     def decorate(self, snap):
         self.observe(snap['machines'], save=False)
-        _, (chats, parents, roots, members), (follow, used, links) = self._graph_snapshot()
-        order = lambda x: (chats[x].get('started') or 0, chats[x].get('ended') or 0)
+        _, (chats, _, roots, _), (follow, used, links, history) = self._graph_snapshot()
         last = lambda x: (used[x], chats[x].get('started') or 0)  # the chat of a thread used last is shown
         newest = {}  # per thread, the newest chat a machine lists now (one that is gone from disk cannot hide the others)
         for m in snap['machines']:
@@ -1863,9 +1870,8 @@ class Threads:
             for s in m.get('sessions') or []:
                 k = ck(m['name'], s.get('sid'))
                 r = roots.get(k, k)
-                st = order(k)[0] if k in chats else 0
                 s['thread'] = chats[r]['sid'] if r in chats else s.get('sid')
-                s['history'] = sum(1 for x in members.get(r, ()) if x != k and (chats[x].get('started') or 0) <= st)
+                s['history'] = history.get(k, 0)
                 top = newest.get(r, k)
                 live = s.get('status') in ('busy', 'waiting') or s.get('held') or s.get('state') == 'running'
                 if top != k and not live:  # an older chat of a thread: folded under Replaced, the newest one is shown
@@ -3451,6 +3457,9 @@ class Dispatch:
                 return  # a task whose job or place in the queue isn't known now would look lost
             self._settle(now)
             self.sent.removed(now)
+            with self.lock:
+                if not self.d and not self.mem.dirty and not self.omem.dirty:
+                    return  # no tasks to compare against a copy of the fleet
             machines = self.app.fleet.snapshot()['machines']
             with self.lock:
                 if self.omem.dirty:
@@ -4021,12 +4030,23 @@ class Browse:
         except OSError as e:
             log(f'the chat index is not saved yet: {e}')
 
+    def _due(self, name, force):
+        # Under self.lock. Recheck in the worker in case another read just started.
+        cur = self.idx.get(name) or {}
+        if name in self.busy:
+            return False
+        at = cur.get('at')
+        now = self.app.clock()
+        # A bad saved timestamp must not stop polling every computer after this one.
+        return (force or bool(cur.get('partial')) or type(at) not in (int, float)
+                or not now - BROWSE_EVERY < at <= now)
+
     def refresh(self, name, force=False):
         with self.lock:
             if not self.mem.open():
                 return False  # the computer is asked once the index is known
             cur = self.idx.get(name) or {}
-            if name in self.busy or (not force and self.app.clock() - (cur.get('at') or 0) < BROWSE_EVERY and not cur.get('partial')):
+            if not self._due(name, force):
                 return False
             self.busy.add(name)
         try:
@@ -4080,8 +4100,11 @@ class Browse:
                 del self.idx[name]
             if gone or self._dirty:
                 self._save()
-        for m in self.app.fleet.snapshot()['machines']:
+        for m in self.app.fleet._machine_snap():
             if m.get('online') and 'browse' in (m.get('features') or []):
+                with self.lock:
+                    if self.mem.loaded and not self._due(m['name'], force):
+                        continue
                 t = threading.Thread(target=self.refresh, args=(m['name'], force), daemon=True)
                 t.start()
                 ts.append(t)
@@ -4793,13 +4816,9 @@ class Features:
             log('started failed: ' + traceback.format_exc())
         self.reaper.run()
         try:
-            self.auto.refresh(self.app.fleet.snapshot()['machines'])
+            self._refresh_inventory()
         except Exception:
-            log('caps failed: ' + traceback.format_exc())
-        try:
-            self.projects.refresh(self.app.fleet.snapshot()['machines'])
-        except Exception:
-            log('projects failed: ' + traceback.format_exc())
+            log('machine inventory failed: ' + traceback.format_exc())
         try:
             self.browse.refresh_all()
         except Exception:
@@ -4844,6 +4863,16 @@ class Features:
             self.switches.after_poll()
         except Exception:
             log('model switches failed: ' + traceback.format_exc())
+
+    def _refresh_inventory(self):
+        # Both readers only inspect names, online state and folder names.
+        # No derived chat state or per-session copy is needed for either.
+        machines = self.app.fleet._machine_snap()
+        for service, label in ((self.auto, 'caps'), (self.projects, 'projects')):
+            try:
+                service.refresh(machines)
+            except Exception:
+                log(label + ' failed: ' + traceback.format_exc())
 
     def decorate(self, snap):
         for m in snap['machines']:  # the fleet's stored rows stay as the machines sent them

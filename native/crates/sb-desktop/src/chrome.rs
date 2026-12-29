@@ -608,6 +608,8 @@ impl BoardView {
             let hovered = self.tab_hover == Some(i);
             let tab_id = self.tabs[i].entity_id();
             let tb = self.tabs[i].read(cx);
+            let show_label =
+                !tb.label.is_empty() && (tb.local.is_some() || !sb_core::board::hide_computers(&c.app.snap));
             let on = self.tab == i + 1;
             let can_star = tb.key.is_some();
             let press = t.press;
@@ -748,7 +750,7 @@ impl BoardView {
                     } else {
                         ui::line(topic).flex_grow(1.).flex_shrink(1.).min_w(px(12.)).into_any_element()
                     })
-                    .when(!editing && !tb.label.is_empty() && label_w >= 24., |d| {
+                    .when(!editing && show_label && label_w >= 24., |d| {
                         // A short title leaves room: the label takes it rather than being cut to "Thi…".
                         let label_w = tab_label_w(tab_w, label_w, topic_chars, tb.label.chars().count());
                         d.child(
@@ -968,6 +970,8 @@ impl BoardView {
             last = Some(p);
             let tab_id = self.tabs[i].entity_id();
             let tb = self.tabs[i].read(cx);
+            let show_label =
+                !tb.label.is_empty() && (tb.local.is_some() || !sb_core::board::hide_computers(&c.app.snap));
             let on = self.tab == i + 1;
             let topic = sb_core::names::split(&tb.title).0;
             let (hover, press) = (t.hover, t.press);
@@ -1021,7 +1025,7 @@ impl BoardView {
                         cx,
                     )))
                     .child(ui::line(topic).flex_1())
-                    .when(!tb.label.is_empty(), |d| {
+                    .when(show_label, |d| {
                         d.child(
                             ui::line(tb.label.clone())
                                 .flex_none()
@@ -1328,9 +1332,9 @@ impl BoardView {
         use crate::acct_ui as au;
         use sb_core::accounts::{self as ac, ChipBody, WinKind};
         let t = c.t;
-        let groups = c.app.usage_groups();
-        let focus = self.focus_account(c, &groups);
-        let accts = ac::usage_list(&groups, focus.as_deref());
+        let groups = c.usage_groups();
+        let focus = self.focus_account(c, groups);
+        let accts = ac::usage_list(groups, focus.as_deref());
         let multiple = |agent| accts.iter().filter(|a| a.agent == agent).count() > 1;
         let Some(chip) = ac::chip(&accts, focus.as_deref(), c.now) else { return (div().into_any_element(), 0.) };
         let w = self.win_w;
@@ -1661,7 +1665,11 @@ impl BoardView {
                                 "add-new".into(),
                                 "plus",
                                 "New chat".into(),
-                                "Choose a computer, folder and agent".into(),
+                                if sb_core::board::hide_computers(&c.app.snap) {
+                                    "Choose a folder and agent".into()
+                                } else {
+                                    "Choose a computer, folder and agent".into()
+                                },
                                 Some(ui::term_cap("N")),
                             )
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {

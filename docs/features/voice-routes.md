@@ -90,11 +90,11 @@ From the board, the panel uses `/api/voice_mode` with `op: board`. The older `/a
 
 ## On iPhone
 
-Wait for **Listening** or the start sound. The phone needs microphone and speech permission and downloads Apple’s speech model for your language the first time. For a long explanation, choose **Take your time** before you start and tap **Send** when you finish. In **Hold to talk**, press and keep holding while you speak.
+Wait for **Listening** or the start sound. The phone needs microphone and speech permission and downloads Apple’s speech model for your language the first time. For a long explanation, start with “Let me talk” and finish with “I’m done.” That keeps pauses in the same message. In **Hold to talk**, press and keep holding while you speak.
 
-The first sound after you finish means the phone heard your turn. Check the chat if delivery is uncertain. During long work you may hear a short update or a soft sound. You can speak again. Say “Hold on” to quiet the reply. In a working chat, say “Stop”, “Stop working” or “Cancel that” on its own to request cancellation. Tap to grant permission.
+The first sound after you finish means the phone heard your turn. Check the chat if delivery is uncertain. During long work you may hear a short update or a soft sound. You can speak again. Tap the words being read aloud or say “Hold on” to quiet the reply. In a working chat, say “Stop”, “Stop working” or “Cancel that” on its own to request cancellation. Tap to grant permission.
 
-Use **Send now** to finish a normal turn early or **Clear words** to remove the current words. If a message may have arrived, check the chat before sending it again.
+If a message may have arrived, check the chat before sending it again.
 
 Both voices use the phone for recognition. Microphone audio stays on the phone. Recognized text goes to your chat. If you choose ChatGPT voice, OpenAI receives text to read aloud through your plan. If that reader disconnects, the phone takes over. You may hear the current sentence again. Ending voice leaves work already sent running.
 

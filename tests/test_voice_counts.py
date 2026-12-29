@@ -33,6 +33,20 @@ class CountedCalls(unittest.TestCase):
         self.assertNotIn('?', result['say'])
         return result['ticket']
 
+    def test_other_project_needs_a_destination_before_counting(self):
+        b = setup()
+        b.projects[0].update(name='Windy', copies=[dict(machine='desk', folder='weather')])
+        words = 'How is the other project going?'
+        question = say(b, words)
+        self.assertEqual(question['say'], 'Which project?')
+        self.assertNotIn('go', question)
+        self.assertNotIn('focus', question)
+        token = self.announcement(say(b, 'Windy', question['ticket']))
+        self.assertFalse(b.sent)
+        say(b, 'yes', token, auto=True)
+        self.assertEqual([x['folder'] for x in b.sent], ['weather'])
+        self.assertTrue(b.sent[0]['prompt'].startswith(words))
+
     def test_check_ins(self):
         for line, name, scene in itertools.product(CHECKS, ("Windy", "Wendy", "Windy's", "win dee"),
                                                    ('one', 'two', 'project', 'none')):

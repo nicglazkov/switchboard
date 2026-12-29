@@ -51,7 +51,8 @@ mkdir -p dist
 rm -f dist/Switchboard-Setup-*.exe
 scp -q "$H:$D/dist/Switchboard-Setup-*.exe" dist/
 scp -q "$H:$D/dist/Switchboard-windows.zip" dist/Switchboard-windows.zip
-scp -q "$H:$D/dist/Switchboard-windows.zip.build" dist/Switchboard-windows.zip.build || true
+rm -f dist/Switchboard-windows.zip.build
+scp -q "$H:$D/dist/Switchboard-windows.zip.build" dist/Switchboard-windows.zip.build
 scp -q "$H:$D/dist/switchboard-node.exe" dist/switchboard-node.exe
 scp -q "$H:$D/dist/switchboard-hub.exe" dist/switchboard-hub.exe
 mkdir -p dist/symbols

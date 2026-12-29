@@ -40,15 +40,18 @@ fn finish_saves() {
     }
 }
 
-fn quit_notice(state: &Path) -> Option<String> {
+fn quit_notice(state: &Path, rollback: Option<String>) -> Option<String> {
     let mut notes = Vec::new();
     for (ext, words) in [
         ("save-incomplete", "Your last edit may be missing. Check your drafts."),
         ("install-failed", "The update didn’t install on quit. Try again in Settings > Updates."),
     ] {
         if std::fs::remove_file(state.with_extension(ext)).is_ok() {
-            notes.push(words);
+            notes.push(words.to_owned());
         }
+    }
+    if let Some(version) = rollback {
+        notes.push(format!("{} To try it again, open Settings, then Updates.", rolled_back_words(&version)));
     }
     (!notes.is_empty()).then(|| notes.join(" "))
 }
@@ -59,9 +62,10 @@ fn quit_notices_are_independent_and_shown_once() {
     let state = dir.join("update.json");
     mark_failure(&state.with_extension("save-incomplete"));
     mark_failure(&state.with_extension("install-failed"));
-    let text = quit_notice(&state).unwrap();
+    let text = quit_notice(&state, Some("2.0".into())).unwrap();
+    assert!(text.contains("Version 2.0") && text.contains("restored"));
     assert!(text.contains("edit") && text.contains("update"));
-    assert!(quit_notice(&state).is_none());
+    assert!(quit_notice(&state, None).is_none());
     std::fs::remove_dir(dir).unwrap();
 }
 
@@ -139,7 +143,7 @@ impl AppState {
         .detach();
         // A new version that didn't start was put back: said once, and kept for Settings > Updates.
         if let Some(state) = up::state_path() {
-            if let Some(note) = quit_notice(&state) {
+            if let Some(note) = quit_notice(&state, up::take_rollback_news(&state)) {
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(Duration::from_secs(2)).await;
                     let _ = this.update(cx, |s, cx| s.toast(note, None, true, cx));
@@ -148,21 +152,6 @@ impl AppState {
             }
             let st = up::load_state(&state);
             self.rolled_back = st.bad_build.is_some().then(|| st.bad_version.unwrap_or_default());
-            if let Some(v) = up::take_rollback_news(&state) {
-                cx.spawn(async move |this, cx| {
-                    // Once the window is up.
-                    cx.background_executor().timer(Duration::from_secs(2)).await;
-                    let _ = this.update(cx, |s, cx| {
-                        s.toast(
-                            rolled_back_words(&v),
-                            Some("To try it again, open Settings, then Updates.".into()),
-                            true,
-                            cx,
-                        )
-                    });
-                })
-                .detach();
-            }
         }
         cx.on_app_quit(|s, _| {
             s.typed_flush();
@@ -261,8 +250,7 @@ impl AppState {
                 s.update_fails = if res.is_err() { s.update_fails.saturating_add(1) } else { 0 };
                 match res {
                     // A download or a queued install keeps the offer it is for.
-                    Ok(o) if matches!(s.upd, Upd::Idle | Upd::Failed(_)) => s.update = o,
-                    Ok(_) => {}
+                    Ok(o) => replace_offer(&mut s.update, &mut s.upd, o),
                     Err(e) => log::info!("update check: {e}"),
                 }
                 cx.notify();
@@ -349,7 +337,7 @@ impl AppState {
             }
             (Err(e), _) => Upd::Failed(e),
         };
-        self.said_failed(cx);
+        cx.notify();
     }
 
     /// The version that waits for a quit goes in now, and Switchboard reopens as it.
@@ -379,15 +367,6 @@ impl AppState {
         };
         if matches!(self.upd, Upd::Failed(_)) {
             crate::save::stay();
-        }
-        self.said_failed(cx);
-    }
-
-    fn said_failed(&mut self, cx: &mut Context<Self>) {
-        // The header may be all that shows of it (the popup closed during the download): say it failed.
-        if let Upd::Failed(e) = &self.upd {
-            let e = e.clone();
-            self.toast("Couldn't install the update", Some(e), true, cx);
         }
         cx.notify();
     }
@@ -812,11 +791,12 @@ impl BoardView {
     }
 
     /// What the update is, with Restart to update and Install on quit (or how the download is going).
-    pub fn update_pop(&self, c: &Ctx, w: f32) -> Option<AnyElement> {
+    pub fn update_pop(&mut self, c: &Ctx, w: f32) -> Option<AnyElement> {
         if !self.update_open {
             return None;
         }
         if !show_offer(c.app) && c.app.pending_updates.is_empty() && c.app.pending_warning.is_none() {
+            self.update_open = false;
             return None;
         }
         let t = c.t;
@@ -824,11 +804,9 @@ impl BoardView {
         let app_offer = c.app.update.as_ref().filter(|_| show_offer(c.app)).map(|o| {
             let built = o.built.map(|b| format!("Built {}. ", sb_core::fmt::md(b))).unwrap_or_default();
             let queued = matches!(c.app.upd, Upd::OnQuit(_));
-            let note = if queued {
-                format!("{built}The update will install when you quit. Your chats keep running.")
-            } else {
-                format!("{built}Restart Switchboard to install now, or install when you quit. Your chats keep running.")
-            };
+            let now = AppState::now();
+            let working = c.app.snap.machines.iter().flat_map(|m| &m.sessions).filter(|s| s.working(now)).count();
+            let note = format!("{built}{}", install_note(queued, working));
             let btn = |id: &'static str, label: &'static str| {
                 ui::ghost(&t, id, Some(label), None).h(crate::ui::font(32.)).px(px(10.)).text_size(crate::ui::font(13.))
             };
@@ -957,6 +935,8 @@ impl BoardView {
                             if !Arc::ptr_eq(&source, &core) {
                                 return;
                             }
+                            this.update_open = false;
+                            cx.notify();
                             let target = item.clone();
                             let client = core.clone();
                             let request = target.clone();
@@ -968,14 +948,11 @@ impl BoardView {
                                         .await;
                                     let _ = app.update(cx, |s, cx| {
                                         if Arc::ptr_eq(&core, &s.page_core) {
-                                            s.pending_seq += 1;
-                                            match result {
-                                                Ok(()) => s
-                                                    .pending_updates
-                                                    .retain(|i| i.id != target.id || i.target != target.target),
-                                                Err(_) => {
-                                                    s.pending_warning = Some("Couldn’t save Later. Try again.".into());
-                                                }
+                                            if result.is_ok() {
+                                                s.pending_seq += 1;
+                                                saved_later(&mut s.pending_updates, &target, &mut s.pending_warning);
+                                            } else {
+                                                s.pending_warning = Some(LATER_FAILED.into());
                                             }
                                             cx.notify();
                                         }
@@ -1026,6 +1003,46 @@ impl BoardView {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+const LATER_FAILED: &str = "Couldn’t save Later. Try again.";
+
+fn install_note(queued: bool, working: usize) -> String {
+    let action = if queued {
+        "The update will install when you quit."
+    } else {
+        "Restart Switchboard to install now, or install when you quit."
+    };
+    match working {
+        0 => format!("{action} Your chats keep running."),
+        1 => format!("{action} One chat is working and will keep running."),
+        n => format!("{action} {n} chats are working and will keep running."),
+    }
+}
+
+#[test]
+fn app_only_updates_report_work_even_without_a_computer_offer() {
+    assert!(install_note(false, 1).contains("One chat is working"));
+    assert!(install_note(true, 3).contains("3 chats are working"));
+    assert!(install_note(true, 3).contains("when you quit"));
+    assert!(!install_note(false, 0).contains("are working"));
+}
+
+fn saved_later(rows: &mut Vec<up::ComputerUpdate>, target: &up::ComputerUpdate, warning: &mut Option<String>) {
+    // A refresh may have seen this computer start updating while Later was in flight.
+    rows.retain(|i| i.state == "running" || i.id != target.id || i.target != target.target);
+    if warning.as_deref() == Some(LATER_FAILED) {
+        *warning = None;
+    }
+}
+
+fn replace_offer(current: &mut Option<Offer>, state: &mut Upd, next: Option<Offer>) {
+    if matches!(state, Upd::Idle | Upd::Failed(_)) {
+        if current.as_ref().map(|o| &o.build) != next.as_ref().map(|o| &o.build) {
+            *state = Upd::Idle;
+        }
+        *current = next;
     }
 }
 
@@ -1126,6 +1143,75 @@ mod tests {
         let empty = |error| up::PendingList { updates: vec![], error };
         assert_eq!(computer_offers(empty(Some("offline".into())), &before).len(), 1);
         assert!(computer_offers(empty(None), &before).is_empty());
+    }
+
+    #[test]
+    fn later_keeps_a_newly_running_update_and_clears_only_its_own_error() {
+        let mut row: up::ComputerUpdate = serde_json::from_str(
+            r#"{"id":"server","target":"2","kind":"server",
+            "state":"off","later":false,"label":"Home","chats":1,"restarts":[]}"#,
+        )
+        .unwrap();
+        let target = row.clone();
+        row.state = "running".into();
+        let mut rows = vec![row];
+        let mut warning = Some(LATER_FAILED.into());
+        saved_later(&mut rows, &target, &mut warning);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(warning, None);
+        rows[0].state = "off".into();
+        warning = Some("Offline".into());
+        saved_later(&mut rows, &target, &mut warning);
+        assert!(rows.is_empty());
+        assert_eq!(warning.as_deref(), Some("Offline"));
+    }
+
+    #[test]
+    fn a_failed_download_belongs_only_to_that_build() {
+        let offer = |build: &str| {
+            Some(Offer {
+                from: "1".into(),
+                version: "2".into(),
+                build: build.into(),
+                built: None,
+                url: String::new(),
+                sha256: String::new(),
+                size: 1,
+                file: String::new(),
+                page: String::new(),
+            })
+        };
+        let mut current = offer("42");
+        let mut state = Upd::Failed("Retry".into());
+        replace_offer(&mut current, &mut state, offer("42"));
+        assert!(matches!(state, Upd::Failed(_)));
+        replace_offer(&mut current, &mut state, offer("43"));
+        assert!(matches!(state, Upd::Idle));
+        assert_eq!(current, offer("43"));
+        state = Upd::Failed("Retry".into());
+        replace_offer(&mut current, &mut state, None);
+        assert!(matches!(state, Upd::Idle));
+    }
+
+    #[gpui::test]
+    fn an_empty_update_popup_does_not_reopen_for_the_next_check(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::state::init_for_test);
+        let w = cx.add_window(|window, cx| BoardView::new(None, window, cx));
+        w.update(cx, |v, _, cx| {
+            v.update_open = true;
+            let app = v.app.clone();
+            let c = Ctx {
+                usage: Default::default(),
+                t: crate::theme::Theme::get(cx),
+                app: app.read(cx),
+                now: 0.,
+                cx,
+                card_w: 120.,
+            };
+            assert!(v.update_pop(&c, 900.).is_none());
+            assert!(!v.update_open);
+        })
+        .unwrap();
     }
 
     #[test]

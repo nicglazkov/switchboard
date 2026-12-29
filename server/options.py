@@ -89,7 +89,7 @@ ANSWERS = ('keep', 'off')
 
 # Setup asks about notifications too, as one switch over all the kinds in NOTIFY (each has its own in Settings).
 NOTIFY_ALL = ('notifications', 'notify', 'Phone notifications',
-              'Send iPhone alerts for held messages, finished tasks and the other types chosen in Settings.',
+              'Turning this on enables iPhone alerts for questions and held messages. Choose other alerts in Settings.',
               "Alert text is sent through Apple's push service or a configured notification gateway. Requires a "
               'notification setup in ~/.config/switchboard/apns.json on your home computer.',
               'Notifications use none of your plan.',
@@ -139,7 +139,7 @@ def _k(n):
     return f'{n // 1000}k' if n % 1000 == 0 and n < 1_000_000 else '1M' if n == 1_000_000 else f'{n:,}'
 
 
-# Notifications, one setting for each kind: (key, label, what it sends). All on unless turned off.
+# Notifications, one setting for each kind: (key, label, what it sends). See NOTIFY_DEFAULT_ON for the initial selection.
 NOTIFY = (
     ('ask', 'Questions',
      'Get one alert when a chat asks a question or needs permission. Switchboard waits about 10 seconds first. This '
@@ -279,18 +279,19 @@ def fresh():
 
 def migrate(stored, existing):
     """The options after the one-time migrations: (options, migrations, ran). `stored` is prefs.json as read; an
-    install that had one before the first step gets every option of that time on, once. Each later option has a
-    step of its own (LATER)."""
-    done = [m for m in stored.get('migrations') or [] if isinstance(m, str)]
+    install that had one before the first step gets the old defaults only for absent keys. Each later option has
+    a step of its own (LATER)."""
+    markers = stored.get('migrations')
+    done = [m for m in markers if isinstance(m, str)] if isinstance(markers, list) else []
     opts, ran = clean(stored), False
     if MIGRATION not in done:
         if existing:
-            opts.update({k: True for k in KEYS if k in SEEN_FIRST and k not in LATER_KEYS and k not in OFF_KEYS})
+            opts.update({k: True for k in KEYS if k not in stored and k in SEEN_FIRST and k not in LATER_KEYS and k not in OFF_KEYS})
         done, ran = done + [MIGRATION], True
     for name, keys in LATER:
         if name not in done:
             if existing and any(opts[k] for k, kind, *_ in OPTIONS if kind == 'ai' and k not in LATER_KEYS):
-                opts.update({k: True for k in keys})
+                opts.update({k: True for k in keys if k not in stored})
             done, ran = done + [name], True
     return opts, done, ran
 
@@ -364,8 +365,8 @@ def setup_view(raw):
 
 
 def setup_changes(raw, body):
-    """The POST /api/prefs body for {key: true or false} as setup sends it. Phone notifications turn every kind on, and
-    leave them as they are when some already are. ValueError when a key or a value isn't one."""
+    """The POST /api/prefs body for {key: true or false} as setup sends it. Turning on notifications selects the
+    default kinds if none were already selected. ValueError when a key or a value isn't one."""
     if not isinstance(body, dict):
         raise ValueError('send {setting: true or false}')
     for k, v in body.items():

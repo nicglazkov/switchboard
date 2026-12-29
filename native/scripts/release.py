@@ -614,7 +614,6 @@ class Release:
     def do_mac(self):
         self.take('mac')
         until = {'SB_MAC_EASY_UNTIL': str(int(time.time()) + MAC_WAIT_HOURS * 3600)}
-        self.bash('mac', 'native/scripts/build-mac.sh', env=self.env(SB_REMOTE='src/switchboard-release', **until))
         self.bash('mac', 'native/scripts/build-dmg.sh', env=self.env(SB_REMOTE='src/switchboard-release-dmg', SB_SIGN_STEP='build', **until))
         return self.dist_files('unsigned-mac.sha256', 'Switchboard-mac.zip', 'Switchboard-mac.zip.build', f'Switchboard-{self.version}.dmg',
                                'switchboard-node-mac', 'switchboard-hub-mac')
@@ -958,7 +957,9 @@ class Release:
 
     def do_page(self):
         self.may_publish('page')
-        self.bash('page', 'native/scripts/publish.sh', env=self.env('page'))
+        # publish.sh rechecks each build. Give it the same comparison as may_publish.
+        env = self.env('page', SB_BUDGET_PACKAGES=self.out, SB_BUDGET_LAST=os.path.join(WORK, 'published-budget.json'))
+        self.bash('page', 'native/scripts/publish.sh', env=env)
 
 
 def github(path, *args):

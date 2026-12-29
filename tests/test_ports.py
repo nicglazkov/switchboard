@@ -234,6 +234,10 @@ class Which(unittest.TestCase):
         self.assertEqual(pick(8130, 8140, 8132), (8150, 8131, 8142))
         self.assertEqual(ports.pick((8120, 8126, 8127), lambda p: p < 8130), (8140, 8146, 8147), 'never 8130, 8136 or 8137')
 
+    def test_occupied_ports_at_the_top_of_each_range_can_move(self):
+        busy = {65535, 32767, 8140}
+        self.assertEqual(ports.pick((65535, 8141, 32767), busy.__contains__), (8142, 8141, 8143))
+
     def test_the_lines_for_a_new_computer_carry_ports_that_are_not_the_usual_ones(self):
         self.assertNotIn('port', str(nodes.agent_lines('192.0.2.10', 'K7M2QX')).lower())
         with mock.patch.object(nodes, 'DOWNLOADS_PORT', 8141), mock.patch.object(nodes, 'HUB_PORT', 8142):
@@ -280,6 +284,16 @@ Aktive Verbindungen
    2: 0100007F:1FC3 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4244 1 0 100 0 0 10 0
 '''
         self.assertEqual(ports._linux_inodes(said, 8130), {'4242'})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'net').mkdir()
+            (root / 'net' / 'tcp').write_text(said)
+            fd = root / '321' / 'fd'
+            fd.mkdir(parents=True)
+            for n in ('4', '5'):
+                (fd / n).touch()
+            with mock.patch.object(os, 'readlink', side_effect=[FileNotFoundError(), 'socket:[4242]']):
+                self.assertEqual(ports._linux_pids(8130, tmp), [321])
 
     def test_a_real_one(self):
         from tests.helpers import require_process_list

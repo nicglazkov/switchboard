@@ -98,6 +98,24 @@ class ThreadsTest(unittest.TestCase):
             t.observe([{'name': 'desk', 'sessions': [row]}], save=False)
             self.assertEqual(next(iter(t.graph()[0].values()))['ended'], row['active'])
 
+    def test_history_counts_ties_and_unlisted_chats_until_start_changes(self):
+        t = self.make().feat.threads
+        for n in (2, 3):
+            t.record('desk/' + sid(n), 'desk/' + sid(1), 'resumed')
+
+        def counts(*rows):
+            m = dict(name='desk', sessions=list(rows))
+            t.decorate(dict(machines=[m]))
+            return {s['sid']: s['history'] for s in m['sessions'] + m.get('replaced', [])}
+
+        first = chat(1, 'A', 4, 3)
+        second = chat(2, 'B', 2, 1)
+        third = chat(3, 'C', 2, 0)
+        self.assertEqual(counts(third, first, second), {sid(1): 0, sid(2): 2, sid(3): 2})
+        self.assertEqual(counts(second, third), {sid(2): 2, sid(3): 2})
+        third['started'] += 1
+        self.assertEqual(counts(second, third), {sid(2): 1, sid(3): 2})
+
     def test_same_topic_same_folder_is_one_thread(self):
         self.make()
         self.m.sessions['desk'] = [chat(1, 'Home Assistant', 50, 40), chat(2, 'Oct 12 9:00a Home Assistant (fresh)', 20, 1),
@@ -467,6 +485,31 @@ class QuietSaves(unittest.TestCase):
         app._call = call
         return app.feat.browse
 
+    def test_invalid_or_future_browse_time_does_not_block_refresh(self):
+        b = self.browse()
+        b.app.fleet.state['desk'].update(online=True, features=['browse'])
+        for stamp in ('unknown', self.now[0] + 3600):
+            b.idx['desk'] = {'at': stamp}
+            b.refresh_all(wait=8)
+            self.assertIn(sid(1), b.idx['desk']['rows'])
+
+    def test_warm_browse_skips_worker_and_full_board_until_due(self):
+        b = self.browse()
+        b.app.fleet.state['desk'].update(online=True, features=['browse'])
+        self.assertTrue(b.refresh('desk'))
+        with mock.patch.object(b.app.fleet, 'snapshot', wraps=b.app.fleet.snapshot) as full, \
+                mock.patch.object(features.threading, 'Thread') as worker:
+            for _ in range(3):
+                self.now[0] += 20
+                b.refresh_all()
+            worker.assert_not_called()
+            full.assert_not_called()
+            b.refresh_all(force=True)
+            self.assertEqual(worker.call_count, 1)
+            self.now[0] += features.BROWSE_EVERY
+            b.refresh_all()
+            self.assertEqual(worker.call_count, 2)
+
     def test_incomplete_inventory_keeps_the_index(self):
         from unittest.mock import patch
         b = self.browse()
@@ -481,7 +524,7 @@ class QuietSaves(unittest.TestCase):
                 self.assertFalse(b.refresh('desk', force=True))
                 self.assertIn(sid(1), b.idx['desk']['rows'])
         b.app._fleet_shut = True
-        with patch.object(b.app.fleet, 'machines', {}), patch.object(b.app.fleet, 'snapshot', return_value={'machines': []}):
+        with patch.object(b.app.fleet, 'machines', {}), patch.object(b.app.fleet, '_machine_snap', return_value=[]):
             b.refresh_all()
         self.assertIn(sid(1), b.idx['desk']['rows'])
         self.partial = False

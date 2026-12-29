@@ -22,21 +22,53 @@ class Rehearsal(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'hub, helper, node'):
             lab.check_versions('2', dict(server='2', hub='1'))
 
+    def test_process_comparison_ignores_exited_and_vanished_programs(self):
+        with tempfile.TemporaryDirectory() as root:
+            proc = Path(root)
+            for pid, state in [('1', 'S'), ('2', 'Z'), ('3', None)]:
+                (proc / pid).mkdir()
+                if state:
+                    (proc / pid / 'stat').write_text(f'{pid} (a) name) {state} 1')
+            self.assertEqual(lab.live_processes(proc), {'1'})
+
+    def test_damage_detected_before_restore_or_uninstall(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            samples = lab.seed_chats(home)
+            marker = home / '.config/switchboard/rehearsal.txt'
+            marker.parent.mkdir(parents=True)
+            marker.write_text('before')
+            (home / '.claude/history.jsonl').unlink()
+            for action in ('Update', 'Restore'):
+                with self.assertRaisesRegex(ValueError, action + ' changed .claude/history.jsonl'):
+                    lab.check_personal(home, samples, action)
+
+    def test_changed_provider_files_fail_uninstall(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            samples = lab.seed_chats(home)
+            for name, data in samples.items():
+                (home / name).write_bytes(b'changed')
+                with self.assertRaisesRegex(ValueError, name):
+                    lab.check_uninstall(home, samples)
+                (home / name).write_bytes(data)
+
     def test_uninstall_checks_programs_and_personal_files(self):
         with tempfile.TemporaryDirectory() as root:
             home = Path(root)
+            samples = lab.seed_chats(home)
             marker = home / '.config/switchboard/rehearsal.txt'
             marker.parent.mkdir(parents=True)
             marker.write_text('before')
             app = home / '.local/share/switchboard/app'
             app.mkdir(parents=True)
             with self.assertRaisesRegex(ValueError, 'Still installed'):
-                lab.check_uninstall(home)
+                lab.check_uninstall(home, samples)
             app.rmdir()
-            lab.check_uninstall(home)
+            lab.check_uninstall(home, samples)
             marker.write_text('changed')
             with self.assertRaisesRegex(ValueError, 'personal'):
-                lab.check_uninstall(home)
+                lab.check_uninstall(home, samples)
 
     def test_restore_keeps_both_copies(self):
         with tempfile.TemporaryDirectory() as root:
@@ -148,6 +180,32 @@ for line in sys.stdin:
         guide = (root / 'docs/release-by-hand.md').read_text(encoding='utf-8')
         self.assertIn('run `collect`, `check`, `rehearse`, `symbols`, `try` and `updates` again before publishing', guide)
 
+    def test_updates_reject_partial_collect(self):
+        import hashlib
+        import subprocess
+        import sys
+        script = Path(__file__).resolve().parents[1] / 'scripts/agents/release/steps.py'
+        if not script.is_file():
+            self.skipTest('Private release scripts are absent from the export')
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            out = root / 'release'
+            out.mkdir()
+            templates = root / 'templates'
+            templates.mkdir()
+            for name in ('update-mac.sh', 'update-windows.ps1'):
+                (templates / name).write_text('@SHA:sb.py@')
+            digest = hashlib.sha256(b'old').hexdigest()
+            (root / 'release.sha256').write_text(digest + '  sb.py\n')
+            command = [sys.executable, str(script), 'updates', '1.2.3', str(out), str(templates), folder, 'unused']
+            (out / 'sb.py').write_bytes(b'new')
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('sb.py changed since collect', result.stderr)
+            (out / 'sb.py').write_bytes(b'old')
+            subprocess.run(command, capture_output=True, check=True)
+            self.assertEqual((root / 'update-windows.ps1').read_text(), digest)
+
     def test_rollback_clears_alerts_before_the_server_changes(self):
         guide = Path(__file__).resolve().parents[1] / 'docs/release-by-hand.md'
         if not guide.is_file():
@@ -164,4 +222,85 @@ for line in sys.stdin:
         release = (steps / 'release.sh').read_text()
         self.assertIn('check rehearse symbols', release)
         self.assertIn('passed rehearse', release)
-        self.assertIn('for f in check symbols try rehearse;', (steps / 'publish.sh').read_text())
+        self.assertIn('for f in check symbols try rehearse updates;', (steps / 'publish.sh').read_text())
+
+    def release_script(self, name='release.sh'):
+        path = Path(__file__).resolve().parents[1] / 'scripts/agents/release' / name
+        if not path.is_file():
+            self.skipTest('Private release scripts are absent from the export')
+        return path.read_text()
+
+    def test_release_dependencies(self):
+        script = self.release_script()
+        plan = script.split('  all) checkout', 1)[1]
+        sequence = ['parallel_steps linux mac-sign windows python', '"$V" kit', '"$V" collect',
+                    'parallel_steps check rehearse symbols updates', '"$V" try', '"$V" give-back']
+        for part in sequence:
+            self.assertIn(part, plan)
+            plan = plan.split(part, 1)[1]
+        mac = script.split('  mac-sign)', 1)[1].split(';;', 1)[0]
+        self.assertLess(mac.index('"$V" mac'), mac.index('"$V" sign'))
+        self.assertNotIn('build-mac.sh', script)
+        self.assertIn('parallel_steps try-linux try-mac try-windows\n  passed try', script)
+
+    def test_failed_parallel_step_drains_siblings_and_stops(self):
+        import shutil
+        import subprocess
+        if not shutil.which('bash'):
+            self.skipTest('Bash required')
+        function = self.release_script().split('parallel_steps() {', 1)[1].split('\n}', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / 'fake.sh').write_text('echo "$2"\n[ "$2" != linux ]\n')
+            result = subprocess.run(['bash', '-c', '''
+set -eu
+DRY=0 V=1.2.3 LOGS="$1" ME="$1/fake.sh"
+say() { :; }
+stop() { echo "$*"; exit 1; }
+parallel_steps() {''' + function + '''
+}
+parallel_steps linux windows
+echo continued
+''', 'release', directory], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn('failed: linux', result.stdout)
+            self.assertNotIn('continued', result.stdout)
+            self.assertEqual((folder / 'windows-step.log').read_text(), 'windows\n')
+
+    def test_report_separates_old_offline_and_unverified(self):
+        import contextlib
+        import io
+        import json
+        from unittest.mock import patch
+        source = self.release_script('on-server.sh').split("<<'PYTHON'", 1)[1].split("\n", 1)[1].split('\nPYTHON', 1)[0]
+        rows = [{'version': '1.2.3'}, {'version': '1.2.2'}, {'nodes': [
+            {'name': 'Work', 'online': True, 'version': '1.2.1'},
+            {'name': 'Personal', 'online': False, 'version': '1.2.3'}]}]
+        rows.append({'machines': [{'name': 'Desk', 'online': True, 'versions': {'agent': 'abcd123'}}]})
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as folder, patch.dict('os.environ', {
+            'SWITCHBOARD_CONFIG_DIR': folder, 'SWITCHBOARD_PORT': '', 'SWITCHBOARD_HUB_PORT': '8202'
+        }), patch('sys.argv', ['-', '1.2.3', '123abcd']), contextlib.redirect_stdout(out):
+            (Path(folder) / 'ports.json').write_text('{"server":8140,"hub":8142,"downloads":8131}')
+
+            def report(data, status):
+                results = [io.BytesIO(json.dumps(r).encode()) for r in data] if data else OSError
+                with patch('urllib.request.urlopen', side_effect=results) as fetch, self.assertRaises(SystemExit) as rc:
+                    exec(source, {})
+                self.assertEqual(rc.exception.code, status)
+                self.assertEqual([c.args[0] for c in fetch.call_args_list], [
+                    'http://127.0.0.1:8140/api/server', 'http://127.0.0.1:8202/healthz',
+                    'http://127.0.0.1:8202/internal/nodes', 'http://127.0.0.1:8140/api/machines'])
+
+            report(rows, 1)
+            report(None, 1)
+            rows[1]['version'] = rows[2]['nodes'][0]['version'] = '1.2.3'
+            rows[2]['nodes'][1]['online'] = True
+            report(rows, 1)  # only the helper differs
+            rows[3]['machines'][0]['versions']['agent'] = '123abcd'
+            report(rows, 0)
+        self.assertIn('Desk helper abcd123 expected 123abcd', out.getvalue())
+        self.assertIn('exit "$status"', self.release_script('on-server.sh'))
+        for line in ('server 1.2.3 OK', 'hub 1.2.2 expected 1.2.3', 'Work 1.2.1 expected 1.2.3',
+                     'Personal OFFLINE', 'server not verified', 'Could not check linked computers.'):
+            self.assertIn(line, out.getvalue())

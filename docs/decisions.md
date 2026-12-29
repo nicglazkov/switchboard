@@ -263,7 +263,7 @@ usage that will expire unused protects nothing.
 - 2026-12-02: The details panel always floats over the board's right side and never docks beside it (this
   replaces the 2026-10-16 docking rule). The board is laid out for the whole window, so opening, closing or
   resizing the panel moves no column. A selected card under the panel is brought out by scrolling the whole
-  board sideways. Mockups of the five options weighed: `docs/plans/board-panel-mockups.html`.
+  board sideways.
 - 2026-12-16: Accounts (#91). Each Claude Code account other than the default one is a folder named by
   `CLAUDE_CONFIG_DIR`, registered in `SB_HOME/accounts.json`. The default account sets no variable, so a
   computer with no registry runs exactly as before. Every call to Claude Code, every read of a Claude folder and
@@ -555,17 +555,13 @@ usage that will expire unused protects nothing.
   question, saving other settings and running setup again don't. The server has the words, so every app says the same.
 - 2026-12-24: Setup asks about every optional setting, and they all start off, phone notifications included (#316).
   The words are in `server/options.py` and nowhere else. Choices are saved together at the end, so quitting halfway
-  changes nothing. A setting added later is off everywhere and is mentioned once (`options_seen`). The home computer's
-  server starts at login without a question, because the other devices need it. Setup says so first and at the end, with
-  `--no-service` to turn it off, which updates keep. There are no automatic updates to ask about.
+  changes nothing. A setting added later is off everywhere and is mentioned once (`options_seen`). The original automatic login behavior was later replaced by an opt-in choice. See [Install](install.md). There are no automatic updates to ask about.
 - 2026-12-24: Setup's picture is drawn by its own crate with wgpu, away from the window, and handed to the app as images
   (#315). The text, switches and fields stay real controls, so the keyboard and screen readers work. It draws only while
   something moves, and still pictures take over when it can't.
   The words are in `server/options.py` and nowhere else. They name everything a setting sends, and
   `tests/test_options_sends.py` builds each request to check that. Choices are saved together at the end, so quitting
-  halfway changes nothing. A setting added later is off everywhere and is mentioned once (`options_seen`). The home
-  computer's server starts at login without a question, because the other devices need it. Setup says so first and at
-  the end, with `--no-service` to turn it off, which updates keep. There are no automatic updates to ask about.
+  halfway changes nothing. A setting added later is off everywhere and is mentioned once (`options_seen`). There are no automatic updates to ask about.
 - 2026-12-25: Setup's first picture may take a second on Windows, so a still picture fills in after 0.3 seconds (#315). It
   is painted where the drawn one will have the same islands, and that one comes in over it. The search for the graphics chip starts before the window opens and is done once.
 - 2026-12-24: A Codex chat counts as stopped once tmux says its session is gone and the Codex program under it has ended

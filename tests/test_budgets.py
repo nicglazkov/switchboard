@@ -216,6 +216,34 @@ class BudgetLogicTest(unittest.TestCase):
             self.assertIn('Linux overnight run', gaps)
             self.assertIn('grew by 3 since build 41.', str(output.call_args_list))
 
+    def test_review_asks_for_cleanup_and_limit_reasons(self):
+        template = (ROOT / '.github/pull_request_template.md').read_text(encoding='utf-8').lower()
+        for phrase in ('files', 'packages', 'background programs', 'when they go away', 'explain any increase'):
+            self.assertIn(phrase, template)
+
+    def test_page_recheck_compares_published_snapshot_and_overnight_counts(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {}, clear=True), patch('builtins.print') as out:
+            root = Path(td)
+            last = root / 'published-budget.json'
+            package = root / 'Switchboard-mac.zip'
+            for build, size in [('41', 2), ('42', 5)]:
+                package.write_bytes(b'x' * size)
+                policy = self.mod.POLICY
+                measured = dict.fromkeys({**policy['synthetic'], **policy['systems']['linux']['synthetic']}, 0)
+                measured.update(soak_elapsed_s=28800, soak_open_files=size, soak_programs=size)
+                (root / 'linux.json').write_text(json.dumps(dict(build=build, system='linux', measured=measured)))
+                parts = {k: dict.fromkeys(self.mod.sampler.FIELDS, 1) for k in self.mod.sampler.PARTS}
+                for system in self.mod.POLICY['systems']:
+                    rows = (dict(system=system, build=build, seconds=t, parts=parts) for t in (0, 30, 60))
+                    (root / (system + '.jsonl')).write_text(''.join(json.dumps(row) + '\n' for row in rows))
+                if build == '41':
+                    self.assertEqual(self.mod.release_check(root, build, packages=root, snapshot=last), [])
+            os.environ.update(SB_BUDGET_DIR=td, SB_BUDGET_LAST=str(last), SB_BUDGET_PACKAGES=td)
+            self.assertEqual(self.mod.main(['--release', '42']), 0)
+            for label in ('download bytes Switchboard-mac.zip', 'linux benchmark soak_open_files', 'linux benchmark soak_programs'):
+                self.assertIn(label + ' grew by 3 since build 41.', str(out.call_args_list))
+
     def test_missing_folder_requires_a_build_specific_record(self):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {}, clear=True):

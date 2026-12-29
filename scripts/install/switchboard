@@ -452,6 +452,15 @@ except OSError as e:
   return 1
 }
 
+# Only the rollback names recognized by server/leftovers.py SET_ASIDE.
+remove_set_aside() {
+  local d
+  for d in "${SHARE:?}"/{app,python}.bad*; do
+    [[ "${d##*/}" =~ ^(app|python)\.bad(-[0-9]+)?$ ]] || continue
+    rm -rf "$d" || return 1
+  done
+  return 0
+}
 uninstall() {
   local purge=0 yes=0 keys=0 a out="" d sb="$HOME/.claude/switchboard/sb.py" had_keys=0 node=0 swept=0 stuck=0 how what tool="" f chats=""
   local args=() nodeargs=()
@@ -542,7 +551,8 @@ EOF
   fi
   for d in app app.old app.new downloads downloads.new downloads.old update env env.new no-service; do rm -rf "${SHARE:?}/$d"; done
   # (what an update that was killed can leave)
-  rm -rf "${SHARE:?}/app.gone" "${SHARE:?}"/app.bad* "${SHARE:?}"/python.bad* "$BIN/switchboard-hub.new" "$BIN/switchboard-hub.old.new" "$BIN/switchboard.new"
+  remove_set_aside || left "$(tilde "$SHARE")  update files that could not be removed"
+  rm -rf "${SHARE:?}/app.gone" "$BIN/switchboard-hub.new" "$BIN/switchboard-hub.old.new" "$BIN/switchboard.new"
   clean_apple_pycache
   removed "the switchboard command"
 

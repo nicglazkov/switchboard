@@ -223,6 +223,71 @@ class QuietPollTest(RpcBase):
         self.assertEqual(top(str(self.sub)), os.path.realpath(self.sub.parent))
         self.assertEqual(self.git, [])
 
+    def sleeper(self, n):
+        """A chat of its own. With the same title or first message it would count as a copy of the last one."""
+        path = Path(self.transcript(SID_A[:-1] + str(n), str(self.sub), NOW - 60, title=f'Chat {n}', url_id='cse_' + str(n)))
+        path.write_text(path.read_text(encoding='utf-8').replace('first thing I asked', f'thing {n}'), encoding='utf-8')
+        os.utime(path, (NOW - 60, NOW - 60))
+
+    def test_polling_a_missing_or_empty_queue_never_creates_directories(self):
+        home = self.root / 'unused'
+        with mock.patch.object(self.sb, 'SB_HOME', home):
+            self.assertEqual(self.sb.launch_queue(), 0)
+            self.assertFalse(home.exists())
+            (home / 'queue').mkdir(parents=True)
+            with mock.patch.object(Path, 'mkdir', side_effect=AssertionError('idle mkdir')):
+                self.assertEqual(self.sb.launch_queue(), 0)
+
+    def test_list_shares_folder_and_settings_only_during_one_poll(self):
+        sb = self.sb
+        for n in range(10):
+            self.sleeper(n)
+        with mock.patch.object(sb.sys, 'platform', 'darwin' if LINUX else sys.platform), \
+                mock.patch.object(sb, '_apple_stand_in', lambda exe: False), \
+                mock.patch.object(sb, 'computer_use_on') as enabled, \
+                mock.patch.object(sb, 'compact_or_none') as compact:
+            for i in range(1, 11):
+                enabled.return_value = bool(i % 2)
+                compact.return_value = {'value': 100000 + i}
+                result = sb.rpc({'verb': 'list'}, NOW + i, agents=[])
+                self.assertEqual(result['compact'], compact.return_value)
+                self.assertEqual(len(result['sessions']), 10)
+                for row in result['sessions']:
+                    self.assertEqual(bool(row['flags'].get('computer')), enabled.return_value)
+                self.assertEqual((enabled.call_count, compact.call_count), (i, i))
+
+    def test_three_warm_lists_with_ten_sleepers(self):
+        # One nominal minute. Print counts only, never paths or arguments.
+        sb = self.sb
+        for n in range(10):
+            self.sleeper(n)
+        sb.rpc({'verb': 'list'}, NOW, agents=[])
+        counts = dict(scandir=0, listdir=0, starts=0)
+        thread = threading.current_thread()
+
+        def count(key, call):
+            def counted(*args, **kwargs):
+                if threading.current_thread() is thread:
+                    counts[key] += 1
+                return call(*args, **kwargs)
+            return counted
+
+        with mock.patch.object(os, 'scandir', count('scandir', os.scandir)), \
+                mock.patch.object(os, 'listdir', count('listdir', os.listdir)), \
+                mock.patch.object(sb.subprocess, 'Popen', count('starts', sb.subprocess.Popen)), \
+                mock.patch.object(sb, 'session_meta', wraps=sb.session_meta) as meta:
+            for second in (20, 40, 60):
+                result = sb.rpc({'verb': 'list'}, NOW + second, agents=[])
+                self.assertEqual(len(result['sessions']), 10)
+            meta.assert_not_called()
+        if os.environ.get('SB_TRIES_HOME'):
+            print('TRY_IDLE_MINUTE', counts)
+
+    def test_roam_reads_settings_once_even_when_readable(self):
+        with mock.patch.object(self.sb, 'agent_conf', side_effect=[{}, {'roam': False}, {'unread': True}]) as read:
+            self.assertEqual([self.sb._reported_roam() for _ in range(3)], [True, False, None])
+            self.assertEqual(read.call_count, 3)
+
     def test_ten_polls_with_nothing_new_start_and_write_nothing(self):
         self.transcript(SID_A, str(self.sub), NOW - 60)
         self.on(self.root / 'proj')

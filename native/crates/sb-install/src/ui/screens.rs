@@ -135,6 +135,24 @@ impl Motion for Div {
     }
 }
 
+fn progress_label(rows: &[super::Row], stuck: bool) -> Option<String> {
+    if stuck {
+        return Some(format!("{NAME} didn't quit. Choose whether to force quit or cancel."));
+    }
+    rows.iter().find(|row| row.state == RowState::Active).map(|row| row.task.label())
+}
+
+#[test]
+fn progress_announces_the_active_step_and_when_a_decision_is_needed() {
+    let mut row = super::Row { task: crate::flow::Task::Quit, state: RowState::Waiting, detail: String::new() };
+    assert_eq!(progress_label(&[row.clone()], false), None);
+    row.state = RowState::Active;
+    assert_eq!(progress_label(&[row.clone()], false), Some(row.task.label()));
+    assert!(progress_label(&[row.clone()], true).unwrap().contains("cancel"));
+    row.state = RowState::Done;
+    assert_eq!(progress_label(&[row], false), None);
+}
+
 fn progress(states: impl Iterator<Item = RowState>) -> f32 {
     let mut total = 0;
     let mut done = 0;
@@ -886,6 +904,15 @@ impl Installer {
                 Err(_) => format!("Installing {NAME}"),
             }
         };
+        let spoken = progress_label(&self.rows, self.stuck).map(|text| {
+            div()
+                .id("installer-progress")
+                .role(gpui::Role::Status)
+                .aria_label(text)
+                .a11y_synthetic_children(|b| b.parent_node().set_live(gpui::accesskit::Live::Polite))
+                .absolute()
+                .size(px(1.))
+        });
         let frac = progress(self.rows.iter().map(|r| r.state));
         let bar = div()
             .w_full()
@@ -981,6 +1008,7 @@ impl Installer {
             .flex_col()
             .gap(px(8.))
             .child(title(t, head))
+            .children(spoken)
             .child(div().mt(px(10.)).child(bar))
             .child(div().mt(px(14.)).child(rows))
             .children(stuck)

@@ -389,7 +389,14 @@ impl BoardView {
                     let app_e = this.app.clone();
                     let cx = &*cx;
                     let app = app_e.read(cx);
-                    let c = Ctx { t: Theme::get(cx), app, now: AppState::now(), cx, card_w: 400. };
+                    let c = Ctx {
+                        usage: Default::default(),
+                        t: Theme::get(cx),
+                        app,
+                        now: AppState::now(),
+                        cx,
+                        card_w: 400.,
+                    };
                     let Some(l) = &this.sub_list else { return Vec::new() };
                     let Some(parent) = app.snap.session(&l.parent) else { return Vec::new() };
                     range

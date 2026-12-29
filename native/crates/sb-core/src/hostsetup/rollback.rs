@@ -320,6 +320,22 @@ impl Receipt {
         )
     }
 
+    /// Recheck the saved files after a failed stop or partial move.
+    pub fn remaining(&self, os: Os) -> String {
+        self.remaining_at(os, root(os).as_deref())
+    }
+
+    fn remaining_at(&self, os: Os, home: Option<&Path>) -> String {
+        let left = match home.and_then(|home| self.pending(os, home)) {
+            Some(items) if !items.is_empty() => {
+                let names = items.into_iter().map(|(name, _)| name).collect::<Vec<_>>().join("\n");
+                format!("Still to back up:\n{names}")
+            }
+            _ => "Couldn’t verify the backup. Check the listed files and their .setup-backup copies.".into(),
+        };
+        format!("{left}\nChoose Stop and back up server again to retry.")
+    }
+
     pub fn undo(&self, os: Os) -> bool {
         let Some(home) = root(os) else { return false };
         self.apply(os, &home, |controller| {
@@ -440,6 +456,10 @@ fn windows_undo_resumes_after_moving_the_app_without_touching_settings() {
         ("Switchboard/switchboard.ps1".into(), stamp(&ctl, "switchboard.ps1").unwrap()),
     ]);
     fs::rename(&app, base.join("app.setup-backup")).unwrap();
+    let left = receipt.remaining_at(Os::Windows, Some(&home));
+    assert!(left.contains("Switchboard/switchboard.ps1"));
+    assert!(!left.contains("Switchboard/app"));
+    assert!(left.contains("Stop and back up server"));
     assert!(receipt.apply(Os::Windows, &home, |path| path == ctl.as_path()));
     assert!(receipt.apply(Os::Windows, &home, |_| panic!("already stopped")));
     assert!(!ctl.exists());
@@ -474,6 +494,7 @@ fn undo_install_preserves_contents_and_resumes_after_a_move() {
     assert!(!old.checked_services());
     fs::write(app.join("extra"), "added after setup").unwrap();
     assert!(!r.apply(Os::Linux, &home, |_| panic!()));
+    assert!(r.remaining_at(Os::Linux, Some(&home)).contains("Couldn’t verify"));
     fs::remove_file(app.join("extra")).unwrap();
     assert!(!old.apply(Os::Linux, &home, |_| panic!()));
     lock.try_lock().unwrap();

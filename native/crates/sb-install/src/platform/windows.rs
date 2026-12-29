@@ -1020,6 +1020,31 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn windows_uninstall_from_inside_the_app_folder() {
+        use super::super::Platform;
+        // Only the child changes its working directory. Other tests may run in parallel.
+        if std::env::var_os("SB_TRY_CWD_CHILD").is_none() {
+            let result = sb_core::quiet::command(std::env::current_exe().unwrap())
+                .arg("windows_uninstall_from_inside_the_app_folder")
+                .env("SB_TRY_CWD_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+        let root = crate::testdir::path("sb-install-cwd");
+        let places = Places::sandbox(&root, r"Software\SwitchboardTest-cwd").unwrap();
+        let app = root.join(NAME);
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join(uninstaller_name()), "test").unwrap();
+        std::env::set_current_dir(&app).unwrap();
+        Windows::new(places).remove_app(&app).unwrap();
+        assert!(!app.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn cancelled_setup_keeps_empty_settings() {
         use super::super::Platform;
         let root = crate::testdir::path("sb-install-cancel");

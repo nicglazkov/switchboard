@@ -29,6 +29,21 @@ fn update_finished(u: Option<&ApiServerUpdate>, after: f64) -> bool {
     u.is_some_and(|u| u.ok.is_some() && u.started > after)
 }
 
+fn restarted(previous: f64, current: f64, away: bool, elapsed: f64) -> bool {
+    if previous > 0. && current > 0. {
+        previous != current
+    } else {
+        away || elapsed > 12. // Older homes without a startup time.
+    }
+}
+
+#[test]
+fn a_network_gap_or_a_slow_reply_is_not_a_server_restart() {
+    assert!(!restarted(100., 100., true, 15.));
+    assert!(restarted(100., 105., false, 5.));
+    assert!(restarted(0., 0., true, 5.));
+}
+
 /// An update the server is in the middle of (whoever started it).
 fn update_running(i: &ApiServer) -> bool {
     i.update.as_ref().is_some_and(|u| u.ok.is_none() && u.started > 0.)
@@ -169,11 +184,12 @@ impl SettingsView {
         }
         self.srv.loading = true;
         let ticket = self.srv.load_ticket;
-        let core = self.app.read(cx).core.clone();
+        let epoch = self.machine_home;
+        let core = self.app.read(cx).page_core.clone();
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.server_info() }).await;
             let _ = this.update(cx, |v, cx| {
-                if !v.srv.finish_load(ticket) {
+                if epoch != v.app.read(cx).prefs_epoch || !v.srv.finish_load(ticket) {
                     return;
                 }
                 v.srv.old = matches!(&res, Err(sb_core::net::CoreError::Server { status: 404, .. }));
@@ -199,7 +215,8 @@ impl SettingsView {
             return;
         }
         self.srv.checking = true;
-        let core = self.app.read(cx).core.clone();
+        let epoch = self.machine_home;
+        let core = self.app.read(cx).page_core.clone();
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.server_offer(&ver) }).await;
             // Screenshots: SB_SHOT_SERVER_OFFER=<version> stands in for a newer kit in the signed list.
@@ -214,6 +231,9 @@ impl SettingsView {
                 _ => res,
             };
             let _ = this.update(cx, |v, cx| {
+                if epoch != v.app.read(cx).prefs_epoch {
+                    return;
+                }
                 v.srv.checking = false;
                 v.srv.offer = Some(res.map_err(|e| e.to_string()));
                 cx.notify();
@@ -229,11 +249,12 @@ impl SettingsView {
         self.srv.sending = true;
         self.srv.error = None;
         cx.notify();
-        let core = self.app.read(cx).core.clone();
+        let epoch = self.machine_home;
+        let core = self.app.read(cx).page_core.clone();
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.server_update(&o.version, &o.sha256) }).await;
             let _ = this.update(cx, |v, cx| {
-                if !v.srv.finish_send(v.section) {
+                if epoch != v.app.read(cx).prefs_epoch || !v.srv.finish_send(v.section) {
                     return;
                 }
                 match res {
@@ -253,11 +274,12 @@ impl SettingsView {
         self.srv.sending = true;
         self.srv.error = None;
         cx.notify();
-        let core = self.app.read(cx).core.clone();
+        let epoch = self.machine_home;
+        let core = self.app.read(cx).page_core.clone();
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { core.server_login(on) }).await;
             let _ = this.update(cx, |v, cx| {
-                if !v.srv.finish_send(v.section) {
+                if epoch != v.app.read(cx).prefs_epoch || !v.srv.finish_send(v.section) {
                     return;
                 }
                 if let Err(e) = result {
@@ -289,11 +311,12 @@ impl SettingsView {
         self.srv.sending = true;
         self.srv.error = None;
         cx.notify();
-        let core = self.app.read(cx).core.clone();
+        let epoch = self.machine_home;
+        let core = self.app.read(cx).page_core.clone();
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.server_restart() }).await;
             let _ = this.update(cx, |v, cx| {
-                if !v.srv.finish_send(v.section) {
+                if epoch != v.app.read(cx).prefs_epoch || !v.srv.finish_send(v.section) {
                     return;
                 }
                 match res {
@@ -312,18 +335,21 @@ impl SettingsView {
         self.srv.watch += 1;
         let ticket = self.srv.watch;
         let since = AppState::now();
-        let shown = self.srv.info.as_ref().and_then(|i| i.as_ref().ok()).and_then(|i| i.update.as_ref());
+        let info = self.srv.info.as_ref().and_then(|i| i.as_ref().ok());
+        let previous = info.map_or(0., |i| i.started);
+        let shown = info.and_then(|i| i.update.as_ref());
         let after = shown.map_or(0., |u| if resume { u.started - 0.001 } else { u.started });
         self.srv.waiting = Some((kind, since));
         self.srv.away = false;
-        let core = self.app.read(cx).core.clone();
+        let epoch = self.machine_home;
+        let core = self.app.read(cx).page_core.clone();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(POLL).await;
                 let c = core.clone();
                 let res = cx.background_executor().spawn(async move { c.server_info() }).await;
                 let go_on = this.update(cx, |v, cx| {
-                    if v.srv.watch != ticket {
+                    if epoch != v.app.read(cx).prefs_epoch || v.srv.watch != ticket {
                         return false;
                     }
                     let now = AppState::now();
@@ -334,9 +360,7 @@ impl SettingsView {
                         }
                         Ok(i) => {
                             let fin = match kind {
-                                // Over once it has an answer, and has been away (or long enough that it went
-                                // and came back between two looks).
-                                Kind::Restart => v.srv.away || now - since > 12.,
+                                Kind::Restart => restarted(previous, i.started, v.srv.away, now - since),
                                 Kind::Update => update_finished(i.update.as_ref(), after),
                             };
                             v.srv.info = Some(Ok(i.clone()));
@@ -348,7 +372,7 @@ impl SettingsView {
                     if done || late {
                         v.srv.waiting = None;
                         if late && !done {
-                            v.srv.error = Some(if v.srv.away {
+                            v.srv.error = Some(if kind == Kind::Restart || v.srv.away {
                                 "The server hasn't restarted yet. Wait a minute, then check your home computer.".into()
                             } else {
                                 "The update is taking longer than usual. Check the update log.".into()
@@ -376,10 +400,14 @@ impl SettingsView {
     fn server_logs(&mut self, part: &'static str, cx: &mut Context<Self>) {
         self.srv.logs = Some(Logs { part, text: None });
         cx.notify();
-        let core = self.app.read(cx).core.clone();
+        let epoch = self.machine_home;
+        let core = self.app.read(cx).page_core.clone();
         cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { core.server_logs(part, LOG_LINES) }).await;
             let _ = this.update(cx, |v, cx| {
+                if epoch != v.app.read(cx).prefs_epoch {
+                    return;
+                }
                 if let Some(l) = v.srv.logs.as_mut().filter(|l| l.part == part) {
                     l.text = Some(res.map_err(|e| e.to_string()));
                 }
@@ -1155,4 +1183,28 @@ mod tests {
         assert!(install_line().starts_with("curl -fsSL https://"));
         assert!(install_line().ends_with("/releases/latest/download/get-server.sh | bash"));
     }
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn a_home_change_discards_server_actions_and_pending_replies(cx: &mut gpui::TestAppContext) {
+    let w = super::view_tests::settings(super::Section::Appearance, cx);
+    w.update(cx, |v, _, cx| {
+        v.srv.restart_armed = Some(AppState::now());
+        v.srv.info = Some(Err("Old server".into()));
+        v.srv.waiting = Some((Kind::Restart, AppState::now()));
+        v.server_logs("server", cx);
+        v.server_load(false, cx);
+        v.app.update(cx, |s, cx| {
+            s.prefs_epoch += 1;
+            cx.notify();
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    w.read_with(cx, |v, _| {
+        assert!(v.srv.info.is_none() && v.srv.logs.is_none());
+        assert!(v.srv.restart_armed.is_none() && v.srv.waiting.is_none() && !v.srv.loading);
+    })
+    .unwrap();
 }

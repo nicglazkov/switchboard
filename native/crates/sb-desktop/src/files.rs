@@ -36,6 +36,10 @@ fn choose_accessible_name(label: &str, blocked: bool) -> String {
     if blocked { format!("{label}, unavailable") } else { label.to_owned() }
 }
 
+fn show_file_picker(machines: &[(String, String, bool)], current: &str) -> bool {
+    machines.len() != 1 || machines[0].0 != current
+}
+
 fn machine_segments(width: f32, machines: &[(String, String, bool)]) -> bool {
     // Leave space for Files, Add a computer, Reload, insets and gaps.
     let buttons = machines.iter().map(|(_, label, _)| 44. + label.chars().count() as f32 * 13.).sum::<f32>();
@@ -740,6 +744,11 @@ impl FilesView {
     fn sidebar(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
         let nav = self.nav.read(cx);
         let label = nav.machine_label(cx);
+        let heading = if sb_core::board::hide_computers(&self.app.read(cx).snap) {
+            "Places".to_string()
+        } else {
+            format!("On {label}")
+        };
         let folder = nav.folder.clone();
         let mut col = div()
             .id("fx-side")
@@ -761,7 +770,7 @@ impl FilesView {
                 state: "ok".into(),
                 ..Default::default()
             };
-            col = col.child(group(format!("On {label}"))).child(
+            col = col.child(group(heading.clone())).child(
                 place_row(t, "fx-p-claude", &claude, places::contains("", &folder))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go(String::new(), cx))),
             );
@@ -808,7 +817,7 @@ impl FilesView {
             }
             col = col.child(div().h(px(12.)));
         }
-        col = col.child(group(format!("On {label}")));
+        col = col.child(group(heading.clone()));
         for (i, pl) in p.usual().enumerate() {
             col = col.child(row(pl, i));
         }
@@ -1534,6 +1543,7 @@ impl FilesView {
         let scale = ui::text_scale(self.app.read(cx).settings.ui_text_scale);
         let width = f32::from(window.viewport_size().width) / scale;
         let stacked = stack_preview(width);
+        let show_picker = show_file_picker(&machines, &cur_machine);
         let mseg = if scale <= 1. && machine_segments(width, &machines) {
             let mut seg = ui::seg_box(&t);
             for (name, label, ok) in machines {
@@ -1602,7 +1612,7 @@ impl FilesView {
             .border_color(t.rule)
             .bg(t.bg2)
             .child(div().flex_none().text_size(crate::ui::font(15.)).font_weight(FontWeight::BOLD).child("Files"))
-            .child(mseg)
+            .when(show_picker, |d| d.child(mseg))
             .child(div().flex_1())
             .child(
                 ui::ghost(&t, "fx-pair", None, None)
@@ -1706,7 +1716,11 @@ impl FilesView {
 
     /// The chooser: a title, the sidebar and the folder's list, and Cancel and Choose at the foot.
     fn chooser_body(&self, t: &Theme, title: String, ok: String, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let label = self.nav.read(cx).machine_label(cx);
+        let label = if sb_core::board::hide_computers(&self.app.read(cx).snap) {
+            String::new()
+        } else {
+            format!("on {}", self.nav.read(cx).machine_label(cx))
+        };
         let blocked = self.choose_blocked(cx);
         let picked_name = self.choose.as_ref().and_then(|c| c.picked.as_ref()).map(|f| {
             let claude = self.nav.read(cx).claude_name();
@@ -1734,7 +1748,7 @@ impl FilesView {
                     .font_weight(FontWeight::BOLD)
                     .child(title.clone()),
             )
-            .child(ui::line(format!("on {label}")).flex_1().min_w_0().text_size(ui::font(12.5)).text_color(t.dim))
+            .child(ui::line(label).flex_1().min_w_0().text_size(ui::font(12.5)).text_color(t.dim))
             .child(
                 ui::icon_btn(t, "fx-reload", "restore", 28.)
                     .track_focus(&self.ends[0])
@@ -2305,6 +2319,9 @@ mod tests {
     #[test]
     fn computer_picker_keeps_long_labels_out_of_the_toolbar() {
         let short = vec![("id".into(), "Studio".into(), true); 3];
+        assert!(!super::show_file_picker(&short[..1], "id"));
+        assert!(super::show_file_picker(&short[..1], "previous"));
+        assert!(super::show_file_picker(&short, "id"));
         assert!(super::machine_segments(1024., &short));
         let wide = vec![("id".into(), "W".repeat(15), true); 4];
         assert!(!super::machine_segments(1024., &wide));

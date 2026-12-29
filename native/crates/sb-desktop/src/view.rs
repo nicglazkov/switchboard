@@ -125,6 +125,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", FocusPrev, Some("Board && cardMenu")),
         KeyBinding::new("tab", FocusNext, k),
         KeyBinding::new("shift-tab", FocusPrev, k),
+        KeyBinding::new("escape", Escape, Some("DetachedDetails")),
+        KeyBinding::new("secondary-w", CloseTab, Some("DetachedDetails")),
+        KeyBinding::new("tab", FocusNext, Some("DetachedDetails")),
+        KeyBinding::new("shift-tab", FocusPrev, Some("DetachedDetails")),
         KeyBinding::new("escape", Escape, Some("Settings")),
         KeyBinding::new("tab", FocusNext, Some("Settings")),
         KeyBinding::new("shift-tab", FocusPrev, Some("Settings")),
@@ -258,6 +262,7 @@ pub fn bind_keys(cx: &mut App) {
         cx.bind_keys([
             KeyBinding::new("ctrl-shift-w", CloseTab, b),
             KeyBinding::new("ctrl-shift-w", CloseTab, Some("TermWindow")),
+            KeyBinding::new("ctrl-shift-w", CloseTab, Some("DetachedDetails")),
             KeyBinding::new("ctrl-shift-t", NewTerminal, b),
             KeyBinding::new("ctrl-shift-o", ChatPalette, b),
             KeyBinding::new("ctrl-shift-b", Browse, b),
@@ -512,8 +517,6 @@ pub struct BoardView {
     drawn_once: bool,
     /// The details popped out into their own window (detached.rs), which follows the selection; None = the sheet.
     pub detached: Option<gpui::AnyWindowHandle>,
-    /// Lanes showing every row instead of the cap.
-    pub open: HashSet<String>,
     pub overlay: Overlay,
     /// The Week chip's usage panel is open; the bar under the pointer there (a day of this week, or a past week).
     pub plan_open: bool,
@@ -648,8 +651,6 @@ pub struct BoardView {
     pub arc_scroll: gpui::UniformListScrollHandle,
     /// The open dropdown on the board (the flags drawer's effort or permissions), if any.
     pub drop: ui::Drop,
-    /// Rows per cell before "n more", from the window height.
-    pub cap: usize,
     /// Terminal tabs, after the board. `tab` 0 is the board, n is `tabs[n - 1]`.
     pub tabs: Vec<Entity<TermTab>>,
     /// Set while the last launch's tabs reopen, so each one opening does not save a half-built list.
@@ -1065,6 +1066,14 @@ impl BoardView {
                 }
             }));
         }
+        // The details window follows just this board, including a torn-off lane.
+        subs.push(cx.on_release(|this, cx| {
+            if let Some(h) = this.detached.take() {
+                cx.defer(move |cx| {
+                    let _ = h.update(cx, |_, window, _| window.remove_window());
+                });
+            }
+        }));
         window.focus(&focus, cx);
         let shot = std::env::var("SB_SHOT").ok().filter(|s| !s.is_empty() && solo.is_none());
         let hist = crate::history::Hist::new(window, cx);
@@ -1118,7 +1127,6 @@ impl BoardView {
             focus_seen: None,
             setup_seen: false,
             detached: None,
-            open: HashSet::new(),
             overlay: Overlay::None,
             plan_open: false,
             plan_epoch: 0,
@@ -1199,7 +1207,6 @@ impl BoardView {
             usage_scroll: ScrollHandle::new(),
             arc_scroll: gpui::UniformListScrollHandle::new(),
             drop: ui::Drop::default(),
-            cap: 4,
             tabs: Vec::new(),
             tab: 0,
             restoring: false,
@@ -1302,31 +1309,28 @@ impl BoardView {
     fn order(&self, cx: &App) -> Vec<String> {
         let b = self.board(cx);
         let app = self.app.read(cx);
-        let (open, shut): (HashSet<String>, HashSet<String>) =
-            if self.solo.is_some() || app.settings.group_by_project || board::hide_computers(&app.snap) {
-                (b.lanes.iter().map(|l| l.machine.clone()).collect(), HashSet::new())
-            } else {
-                (self.open.clone(), app.settings.shut.iter().cloned().collect())
-            };
+        let grouped = app.settings.group_by_project || board::hide_computers(&app.snap);
+        let shut = |machine: &str| self.solo.is_none() && !grouped && app.is_shut(machine);
         // Board::order, with the Quiet rows that show.
         let mut keys = Vec::new();
-        for lane in b.lanes.iter().filter(|l| !shut.contains(&l.machine)) {
+        for lane in b.lanes.iter().filter(|l| !shut(&l.machine)) {
             for (ci, cell) in lane.cells.iter().enumerate() {
                 let col = Column::ALL[ci];
                 if col.quiet() {
                     keys.extend(cell[..lane.quiet_shown].iter().cloned());
                 } else {
-                    let n = if open.contains(&lane.machine) { cell.len() } else { cell.len().min(self.cap) };
+                    let n = crate::lanes::visible_rows(col, cell.len(), self.expanded_cold.contains(&lane.machine));
                     keys.extend(cell[..n].iter().cloned());
                 }
             }
         }
         // The sub-chat rows under each, as they show. One that has a card too is only stepped on once.
         let mut out: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
         for k in keys {
             let subs = self.subs_showing(app, &b, &k).rows;
             for x in std::iter::once(&k).chain(&subs) {
-                if !out.contains(x) {
+                if seen.insert(x.clone()) {
                     out.push(x.clone());
                 }
             }
@@ -1365,8 +1369,8 @@ impl BoardView {
                 if self.solo.is_none() && self.app.read(cx).is_shut(&machine) {
                     self.app.update(cx, |s, cx| s.set_shut(&machine, false, cx));
                 }
-                if row >= if col.quiet() { b.lanes[li].quiet_shown } else { self.cap } {
-                    self.open.insert(machine);
+                if col == Column::Cold && row >= board::QUIET_KEEP {
+                    self.expanded_cold.insert(machine);
                 }
                 self.show_sub(k, &b, cx);
                 if reveal {
@@ -3403,7 +3407,39 @@ impl BoardView {
 
 // ---------- rendering ----------
 
+// One frame only. The chip and the open Usage panel read the same board.
+#[derive(Default)]
+pub(crate) struct FrameUsage(std::cell::OnceCell<Vec<sb_core::accounts::UsageGroup>>);
+
+impl FrameUsage {
+    fn groups(&self, build: impl FnOnce() -> Vec<sb_core::accounts::UsageGroup>) -> &[sb_core::accounts::UsageGroup] {
+        self.0.get_or_init(build)
+    }
+}
+
+impl Ctx<'_> {
+    pub fn usage_groups(&self) -> &[sb_core::accounts::UsageGroup] {
+        self.usage.groups(|| self.app.usage_groups())
+    }
+}
+
+#[test]
+fn usage_is_grouped_once_per_frame() {
+    let mut calls = 0;
+    for _ in 0..2 {
+        let usage = FrameUsage::default();
+        for _ in 0..2 {
+            usage.groups(|| {
+                calls += 1;
+                Vec::new()
+            });
+        }
+    }
+    assert_eq!(calls, 2);
+}
+
 pub struct Ctx<'a> {
+    pub(crate) usage: FrameUsage,
     pub t: Theme,
     pub app: &'a AppState,
     pub now: f64,
@@ -4041,13 +4077,6 @@ impl Render for BoardView {
         let term_tab = self.tab.checked_sub(1).and_then(|i| self.tabs.get(i)).cloned();
         let vp = window.viewport_size();
         let (w, h) = (f32::from(vp.width), f32::from(vp.height));
-        self.cap = if h >= 860. {
-            4
-        } else if h >= 700. {
-            3
-        } else {
-            2
-        };
         let decorations = match crate::frame::client(window) {
             Some(tiling) => Decorations::Client { tiling },
             None => window.window_decorations(),
@@ -4083,7 +4112,7 @@ impl Render for BoardView {
         }
         // The board's geometry, worked out once: a Quiet row puts its time under the name when the column is narrow.
         let card_w = ((g.grid_w(w) - g.label - 50.) / 4.85 - 16.).max(80.);
-        let c = Ctx { t, app, now, cx, card_w };
+        let c = Ctx { usage: Default::default(), t, app, now, cx, card_w };
 
         let mut root = div()
             .id("root")
@@ -5936,6 +5965,40 @@ mod tests {
         v.update_in(cx, |v, window, _| assert!(v.confirm_buttons[0].is_focused(window)));
         cx.simulate_keystrokes("escape");
         assert!(app.read_with(cx, |a, _| a.trust_ask.is_none()));
+    }
+
+    #[gpui::test]
+    fn keyboard_reaches_every_working_card_on_a_busy_board(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        cx.update(|cx| {
+            let now = super::AppState::now();
+            let rows: Vec<_> = (0..200)
+                .map(|i| {
+                    serde_json::json!({
+                        "sid": format!("s{i}"), "title": format!("Work {i}"), "folder": "app",
+                        "activity": "working", "status": "busy", "active": now
+                    })
+                })
+                .collect();
+            let raw = serde_json::json!({"machines": [
+                {"name": "one", "online": true, "sessions": rows},
+                {"name": "two", "online": true, "sessions": []}
+            ]});
+            let snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), now);
+            app.update(cx, |s, _| {
+                s.settings.group_by_project = false;
+                s.snap = snap;
+            });
+        });
+        let w = cx.add_window(|window, cx| super::BoardView::new(None, window, cx));
+        w.update(cx, |v, _, cx| {
+            let order = v.order(cx);
+            assert_eq!(order.len(), 200);
+            v.sel = Some(order[3].clone());
+            v.step(1, cx);
+            assert_eq!(v.sel.as_ref(), Some(&order[4]));
+        })
+        .unwrap();
     }
 
     #[gpui::test]

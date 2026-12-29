@@ -61,6 +61,40 @@ class Paths(unittest.TestCase):
                 self.assertEqual([u.text for u in task.iter(f'{NS}UserId')], [f'PC & co\\{user}'] * 2)
                 self.assertFalse(Path(args[5]).exists(), 'the file is only for schtasks')
 
+    def test_checksums_from_a_text_or_binary_web_response(self):
+        text = (INSTALL / 'install-agent.ps1').read_text(encoding='ascii')
+        part = text[text.index('function PinOf('):text.index('\n$Py = $null')]
+        out = self.run_ps(part + """
+$list = "abc  sb.py`r`ndef *switchboard-node.exe`r`n"
+PinOf $list 'sb.py'
+PinOf ([Text.Encoding]::UTF8.GetBytes($list)) 'switchboard-node.exe'
+PinOf $list 'missing'
+""")
+        self.assertEqual(out.splitlines(), ['abc', 'def'])
+
+    def test_only_a_home_without_a_hub_needs_the_openssh_client(self):
+        text = (INSTALL / 'install-server.ps1').read_text(encoding='ascii')
+        part = text[text.index('if (Get-Command ssh '):text.index('# ---------------------------------------------------------------- the ports')]
+        out = self.run_ps("""
+function Get-Command { return $null }
+function Say($m) { 'ok' }
+function Die($m) { 'missing' }
+function Test-Path { return $true }
+$HubSrc = 'kit'
+""" + part + '$HubSrc = $null\n' + part + '$NoHub = $true\n' + part)
+        self.assertEqual(out.splitlines(), ['ok', 'ok', 'missing'])
+
+    def test_helper_setup_only_promises_a_board_row_after_linking(self):
+        text = (INSTALL / 'install-agent.ps1').read_text(encoding='ascii')
+        self.assertNotIn('irm https://claude.ai/install.ps1', text)
+        self.assertIn('run this again with -Update', text)
+        self.assertIn("Downloading Switchboard's Python", text)
+        part = text[text.index("    if ($Code -or $Pair) { Say 'Done."):text.rindex('} finally {')]
+        script = 'function Say($m) { $m }\n'
+        self.assertIn('Add a computer', self.run_ps(script + part))
+        self.assertIn('shows up', self.run_ps(script + "$Code = 'test'\n" + part))
+        self.assertNotIn('shows up', self.run_ps(script + "$SshKey = 'test'\n" + part))
+
     def test_the_helpers_installer_finds_this_pcs_python(self):
         text = (INSTALL / 'install-agent.ps1').read_text(encoding='utf-8')
         part = text[text.index('function Quietly('):text.index('\nfunction Die(')] + '\n' + text[text.index("foreach ($c in @('python', 'py'))"):text.index('\nif (-not $Py) {')]

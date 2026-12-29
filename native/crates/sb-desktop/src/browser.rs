@@ -83,6 +83,19 @@ fn states_asked(filter: &str) -> Vec<Option<&'static str>> {
     }
 }
 
+/// Start both halves of Quiet before waiting. Keep the filter order for each page's offset.
+async fn browse_pages<T, E, F>(queries: Vec<String>, start: impl FnMut(String) -> F) -> Result<Vec<T>, E>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    let reads: Vec<_> = queries.into_iter().map(start).collect();
+    let mut pages = Vec::with_capacity(reads.len());
+    for read in reads {
+        pages.push(read.await?);
+    }
+    Ok(pages)
+}
+
 /// A row's state as History shows it: a chat that is not running is a quiet chat.
 fn state_shown(state: Option<&str>) -> Option<&str> {
     match state {
@@ -588,10 +601,11 @@ impl BrowserView {
         cx.notify();
         let core = self.app.read(cx).core.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { queries.iter().map(|q| core.browse(q)).collect::<Result<Vec<_>, _>>() })
-                .await;
+            let res = browse_pages(queries, |q| {
+                let reader = core.clone();
+                cx.background_executor().spawn(async move { reader.browse(&q) })
+            })
+            .await;
             let _ = this.update(cx, |s, cx| {
                 // (they are the same whatever was looked for, and Messages needs them too)
                 if let Some(f) = res.as_ref().ok().and_then(|p| p.first()?.facets.as_ref()) {
@@ -904,7 +918,10 @@ impl BrowserView {
         let on = self.sel.as_deref() == Some(k.as_str());
         let title = r.title.clone().filter(|x| !x.trim().is_empty()).unwrap_or_else(|| "Untitled".into());
         let (topic, tag) = names::split(&title);
-        let mut meta = vec![r.label.clone().unwrap_or_else(|| r.machine.clone())];
+        let mut meta = Vec::new();
+        if !sb_core::board::hide_computers(&self.app.read(cx).snap) {
+            meta.push(r.label.clone().unwrap_or_else(|| r.machine.clone()));
+        }
         if let Some(f) = r.folder.clone().filter(|f| !f.is_empty()) {
             meta.push(f);
         }
@@ -1085,7 +1102,9 @@ impl BrowserView {
         if let Some(st) = o.started.or(o.last).filter(|v| *v > 0.) {
             meta.push(format!("{} {}", fmt::date_year(st), fmt::time(st)));
         }
-        meta.push(o.label.clone().unwrap_or_else(|| o.machine.clone()));
+        if !sb_core::board::hide_computers(&self.app.read(cx).snap) {
+            meta.push(o.label.clone().unwrap_or_else(|| o.machine.clone()));
+        }
         if let Some(c) = o.ctx.filter(|c| *c > 0.) {
             meta.push(fmt::k(c as u64));
         }
@@ -1379,14 +1398,17 @@ impl BrowserView {
         let state = Self::state_word(&r).unwrap_or("");
         let acp = acp(&r);
         let agy = acp.is_some();
-        let mut facts = vec![Self::fact(
-            t,
-            "Where",
-            format!(
-                "{label}{}",
-                r.folder.as_ref().filter(|f| !f.is_empty()).map(|f| format!(", {f}")).unwrap_or_default()
-            ),
-        )];
+        let single = sb_core::board::hide_computers(&app.snap);
+        let mut facts = Vec::new();
+        let folder = r.folder.as_deref().filter(|f| !f.is_empty());
+        if !single || folder.is_some() {
+            let place = match folder {
+                Some(f) if single => f.to_string(),
+                Some(f) => format!("{label}, {f}"),
+                None => label.clone(),
+            };
+            facts.push(Self::fact(t, "Where", place));
+        }
         if let Some(a) = acp {
             facts.push(Self::fact(t, "Agent", a.name().into()));
         }
@@ -1564,8 +1586,12 @@ impl BrowserView {
                         .text_color(t.faint)
                         .child(format!("Recent messages: {l}")),
                     _ if agy => div(),
-                    _ => ui::loading(t, "br-read", format!("Loading the chat from {label}"))
-                        .text_size(crate::ui::font(12.5)),
+                    _ => ui::loading(
+                        t,
+                        "br-read",
+                        if single { "Loading the chat".to_string() } else { format!("Loading the chat from {label}") },
+                    )
+                    .text_size(crate::ui::font(12.5)),
                 })
             }
         }
@@ -1581,8 +1607,12 @@ impl BrowserView {
                         .text_size(crate::ui::font(12.5))
                         .text_color(t.faint)
                 }
-                None => ui::loading(t, "br-note", format!("Reading the summary on {label}"))
-                    .text_size(crate::ui::font(12.5)),
+                None => ui::loading(
+                    t,
+                    "br-note",
+                    if single { "Reading the summary".to_string() } else { format!("Reading the summary on {label}") },
+                )
+                .text_size(crate::ui::font(12.5)),
             };
             body = body.child(
                 div()
@@ -1718,6 +1748,7 @@ impl BrowserView {
             self.app.read(cx).snap.machines.iter().map(|m| (m.name.clone(), m.label.clone())).collect();
         // The machine filter: segmented buttons for up to four choices, a dropdown past that.
         let mut mchoices = vec![(String::new(), "All computers".to_string())];
+        let show_machines = machines.len() != 1 || !self.machine.is_empty();
         mchoices.extend(machines);
         let scale = ui::text_scale(self.app.read(cx).settings.ui_text_scale);
         let mseg = if history_segments(f32::from(window.viewport_size().width), scale, &mchoices) {
@@ -2070,7 +2101,7 @@ impl BrowserView {
                             .flex_wrap()
                             .items_center()
                             .gap(px(10.))
-                            .child(mseg)
+                            .when(show_machines, |d| d.child(mseg))
                             .child(folder_btn)
                             .children(agents)
                             .children(since)
@@ -2115,6 +2146,21 @@ enum HistLine {
 mod tests {
     use super::{STATES, clipped, is_old, merged, state_shown, states_asked, times};
     use sb_core::api::ApiBrowseRow;
+
+    #[test]
+    fn quiet_starts_both_reads_before_waiting_and_keeps_offsets_in_order() {
+        let starts = std::cell::Cell::new(0);
+        let queries = vec![String::from("quiet"), String::from("stopped")];
+        let result = smol::block_on(super::browse_pages(queries.clone(), |query| {
+            starts.set(starts.get() + 1);
+            let count = &starts;
+            async move {
+                assert_eq!(count.get(), 2);
+                Ok::<_, ()>(query)
+            }
+        }));
+        assert_eq!(result, Ok(queries));
+    }
 
     fn row(sid: &str, last: f64, state: &str) -> ApiBrowseRow {
         ApiBrowseRow { sid: sid.into(), last: Some(last), state: Some(state.into()), ..Default::default() }

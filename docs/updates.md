@@ -87,12 +87,17 @@ The apps on the releases page have the key. If you build the app yourself, see
 The app looks 90 seconds after it opens, and then once a day. To look now, open **Settings**, select **Updates**,
 and click **Check now**. When there is a new version, **Update ready** appears at the top of the window.
 
+The same notice lists waiting server and helper updates by computer. The desktop app checks that list
+every two minutes. On iPhone, turn on **Show waiting updates** to see the server and helper list.
+Choose **Later** to hide an offer until a new version arrives. A failed installation appears again so
+you can check it. **Check now** brings back a desktop app update you put off.
+
 ### Choose when to install it
 
 Click **Update ready**, then pick one:
 
 - **Update and restart** downloads the new version, installs it and opens Switchboard again.
-- **Update on quit** downloads the new version now and installs it the next time you quit.
+- **Install on quit** downloads the new version now and installs it the next time you quit.
 - **Close** closes the panel without downloading anything.
 
 **What's new** in the same panel opens the release's notes. While the update is in progress, the label at the top
@@ -111,7 +116,7 @@ The page shows four steps: **Download**, **Check**, **Install** and **Restart**.
 app reconnects automatically when the home computer is back. **What's new** opens the release's notes.
 
 !!! note ""
-    A home computer on Windows, one you start by hand from a copy of the code, and one older than version 0.8.11
+    Windows installations without standard scheduled tasks, servers started by hand and versions older than 0.8.11
     can't update themselves from the app. Update them by hand. The same goes for one installed from a kit that was
     made without an update key. It says "This server has no release key".
 
@@ -149,7 +154,7 @@ Updating by hand keeps your computers, settings and history.
     Run the install line again on the home computer:
 
     ```sh
-    curl -fsSL https://github.com/nicglazkov/switchboard/releases/latest/download/get-server.sh | bash
+    curl -fsSL https://github.com/nicglazkov/switchboard/releases/latest/download/get-server.sh | bash -s -- --kit https://github.com/nicglazkov/switchboard/releases/latest/download/switchboard-server-kit.tar.gz
     ```
 
     For a home computer older than 0.8.11, **Settings**, **Server** shows this line under **Update this server manually**,
@@ -178,7 +183,7 @@ After the home computer is updated, the files it hands to computers you add are 
 ## Update the helper on a computer
 
 The helper doesn't update automatically, and the installer keeps a helper that is already there unless you add
-`--update`.
+`--update` on Mac or Linux, or `-Update` in PowerShell.
 
 Update the home computer first. Until a computer's helper is version 0.9.25 or newer, its page in **Settings** doesn't
 show **Install** and **Update** for Claude Code and Codex. Switching a chat to another agent, sub-chats and
@@ -202,7 +207,8 @@ permission questions needs 0.9.28 or newer on both.
     & ([scriptblock]::Create((iwr -UseBasicParsing http://192.0.2.10:8131/install-agent.ps1).Content)) -Server 192.0.2.10 -Update
     ```
 
-Replace `192.0.2.10` with your home computer's address.
+Replace `192.0.2.10` with your home computer's address. If the downloads port changed, replace
+`8131` in the URL and pass the same number with `--downloads-port` or `-DownloadsPort`.
 
 This replaces `sb.py` with the one your home computer hands out and sets it up in Claude Code again. To replace
 `switchboard-node` as well, get a new code with `switchboard setup --code` on the home computer and add
@@ -286,7 +292,7 @@ never ends, restart the home computer.
 ### Update server isn't offered
 
 1. Check the line under the version in **Settings**, **Server**. It says why this home computer can't update
-   itself, for example because it runs on Windows.
+   itself, for example because Windows could not verify the sign-in tasks.
 2. If it says the app can't check releases, the app was built without an update key. Use an app from the releases
    page.
 3. Update the home computer by hand.

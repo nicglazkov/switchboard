@@ -4,9 +4,13 @@
 
 **Stop or undo** shows what has changed and which steps you can reverse. You can return to unfinished setup later. To discard unfinished choices, choose **Start over**, then **Clear choices**. Installed programs, saved changes and chats stay in place.
 
-Choose **Undo** for one change or **Undo listed changes** for the group. Review the description and choose **Confirm undo**. To disconnect just the devices you select, use **Include in undo** and **Unpair selected devices**. Earlier pairings stay. Undo keeps chats, folders, accounts and sign-ins.
+Choose **Undo** for one change. For several changes, choose **Undo listed changes** or **Undo changes and keep server running**, then **Confirm undo**. Undo keeps chats, folders, accounts and sign-ins.
 
-If setup installed a new home server and could verify its files, undo the other listed changes first. Choose **Stop and back up server**, then **Confirm stop and back up**. Other devices will lose access. Switchboard renames the listed files and folders by adding `.setup-backup` to each name. It keeps their contents in the same place. Earlier installations stay in place. If a step can’t be confirmed, check what’s still listed before trying again.
+To disconnect a device paired during setup, choose **Include in undo** beside its name. Choose **Keep paired** to take it off the list. For one device use **Undo** and **Confirm undo**. For several devices use **Unpair selected devices** and **Confirm unpairing**. Earlier pairings stay.
+
+If setup installed a new home server and could verify its files, undo the other listed changes first. Choose **Stop and back up server**, then **Confirm stop and back up**. Other devices will lose access. Switchboard renames the listed files and folders by adding `.setup-backup` to each name. It keeps their contents in the same place. Earlier installations stay in place.
+
+If a backup stops halfway, check the remaining names and choose **Stop and back up server** again. Leave existing `.setup-backup` copies in place. If Switchboard can’t verify the files, check for changes before retrying.
 
 ## Get a computer ready
 

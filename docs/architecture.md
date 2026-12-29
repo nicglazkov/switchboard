@@ -110,7 +110,7 @@ those words.
   every setting as seen (`options_seen` in `prefs.json`), so `{}` only does that.
 - `POST /api/setup/options/answer {answer: "keep"|"off"}`: answers the one-time question to an install that had them turned on
   by mistake (#276). The first answer counts, and a later one gets `took: false`. While the question is open, or an update brought a
-  setting, `GET /api/sessions` has `optional`. See `docs/specs/2026-12-24-optional-settings-question.md`.
+  setting, `GET /api/sessions` has `optional`. See [Settings](settings.md).
 
 A setting added later is off on every server until someone turns it on. Don't add it to `SEEN_FIRST`.
 
@@ -241,10 +241,10 @@ to an address on the same computer only. The hub reads the mode from `keys` in `
 
 Two computers that can't reach each other directly meet at a relay, which passes encrypted packets and can't
 read them. The relay is the stock `iroh-relay`, version 1.5.0. `scripts/deploy-relay.sh` sets one up, and
-`scripts/relay/README.md` describes it. A short code needs a relay, because the code alone must find home. A
+[Run your own relay](features/run-your-own-relay.md) describes it. A short code needs a relay, because the code alone must find home. A
 link carries home's id and works without one.
 
-### The push gateway: `gateway/`
+### The push gateway
 
 Apple and Google accept notifications only from whoever published the app. The gateway is a small Go service
 that holds those keys, so that no home computer has to. It has one route, `POST /v1/push`.
@@ -256,8 +256,6 @@ that holds those keys, so that no home computer has to. It has one route, `POST 
 - It keeps nothing on disk. Its replay and rate-limit counters are in memory.
 - `"mode": "direct"` in `apns.json` still sends straight to Apple with your own key, for someone who builds the
   app themselves.
-
-`gateway/README.md` has the request format and the sealed format for the phone's side.
 
 ## The app: `native/crates/sb-desktop` and `sb-core`
 
@@ -321,7 +319,7 @@ computers find it.
 The server kit is the server, `agent/sb.py`, the installer and, when the build has them, the hub and the node
 binary, in the repository's own layout so `install-server.sh` finds them two folders up from itself
 (`native/scripts/server-kit.sh`). The Mac app carries it in `Contents/Resources/server-kit` (built by
-`scripts/remote/mac-build.sh`, with a universal hub), the Linux tar.gz beside the program, and `SB_SERVER_KIT` points
+`native/scripts/remote/mac-build.sh`, with a universal hub), the Linux tar.gz beside the program, and `SB_SERVER_KIT` points
 at one for a test. Windows has no kit yet: the sheet says so and links to the setup guide.
 
 **Remembering.** The server lists its own addresses in its summary (`server/addresses.py`): its LAN IPv4 addresses,

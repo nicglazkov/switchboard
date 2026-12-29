@@ -385,6 +385,33 @@ class Server(unittest.TestCase):
     def post(self, **b):
         return self.app.post('/api/projects', b)
 
+    def test_poll_inventory_shares_raw_folders_without_deriving_chat_state(self):
+        self.chats['desk'] = [dict(sid='abc', folder='work', title='Test')]
+        self.app.fleet.poll()
+        with mock.patch.object(self.app.fleet, '_live', side_effect=AssertionError('derived a chat')), \
+                mock.patch.object(self.app.feat.auto, 'refresh', side_effect=OSError()) as caps, \
+                mock.patch.object(self.p, 'refresh') as projects_refresh:
+            self.app.feat._refresh_inventory()
+        machines, = caps.call_args.args
+        self.assertIs(projects_refresh.call_args.args[0], machines)
+        self.assertEqual(projects._chat_folders(next(m for m in machines if m['name'] == 'desk')), {'work'})
+
+    def test_poll_skips_recent_and_already_tried_folders(self):
+        machines = [dict(name='desk', sessions=[dict(folder='new')])]
+        self.asked.clear()
+        with mock.patch.object(projects, '_chat_folders', side_effect=AssertionError('too soon')):
+            self.p.refresh(machines)
+        self.now += projects.SOON
+        self.p.refresh(machines, wait=5)
+        self.assertEqual(len(self.asked), 1)
+        self.now += projects.SOON
+        with mock.patch.object(self.p, 'project_of', side_effect=AssertionError('already tried')):
+            self.p.refresh(machines, wait=5)
+        self.assertEqual(len(self.asked), 1)
+        self.now += projects.EVERY
+        self.p.refresh(machines, wait=5)
+        self.assertEqual(len(self.asked), 2)
+
     def test_two_copies_on_two_computers_are_one_project(self):
         q, = self.view()
         self.assertEqual((q['name'], q['where'], q['maybe_same']), ('app', 'github.com/studio/app', []))

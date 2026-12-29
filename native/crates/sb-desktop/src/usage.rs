@@ -53,9 +53,9 @@ impl BoardView {
         let cx = c.cx;
         c.app.usage_shown.set(c.now);
         c.app.accounts_shown.set(c.now);
-        let groups = c.app.usage_groups();
-        let focus = self.focus_account(c, &groups);
-        let accts = ac::usage_list(&groups, focus.as_deref());
+        let groups = c.usage_groups();
+        let focus = self.focus_account(c, groups);
+        let accts = ac::usage_list(groups, focus.as_deref());
         let rows = ac::popover_order(&accts, focus.as_deref());
         // The "This chat" tag only when a chat is in focus and its account is listed; on the bare board (or for a
         // chat on an account not in the list) the default account stands in, untagged.

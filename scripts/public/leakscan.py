@@ -25,10 +25,14 @@ A line that contains "leakscan: allow" is skipped. Exit status is 1 when anythin
 """
 
 import argparse
+import hashlib
+import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 TEXT_LIMIT = 20 * 1024 * 1024
 SKIP_DIRS = {'.git', 'target', 'node_modules', '__pycache__', '.pytest_cache', 'dist', 'build', '.gradle'}
@@ -192,15 +196,75 @@ def git(root, *args):
     return subprocess.run(['git', '-C', root, *args], check=True, capture_output=True).stdout
 
 
-def scan_history(root, deny, found, skipped):
-    log = git(root, 'log', '--all', '--format=%H%x00%an <%ae>%x00%cn <%ce>%x00%B%x01').decode('utf-8', 'replace')
-    for entry in log.split('\x01'):
-        parts = entry.strip('\n').split('\x00')
-        if len(parts) < 4:
+def fingerprint(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def history_rules(deny, known, deny_file=None):
+    # Include the exact scanner, regex inputs and interpreter. No private patterns on disk.
+    return fingerprint([hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), sys.version,
+                        [(name, r.pattern, r.flags) for name, r in RULES],
+                        [(r.pattern, r.flags) for r in deny], sorted(known),
+                        hashlib.sha256(Path(deny_file).expanduser().read_bytes()).hexdigest() if deny_file else None])
+
+
+def remembered(path, rules):
+    if path:
+        try:
+            data = json.loads(Path(path).read_text(encoding='ascii'))
+            entries = data['clean']
+            if (data['rules'] == rules and isinstance(entries, list)
+                    and data['checksum'] == fingerprint([rules, entries])):
+                return set(entries)
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            pass
+    return set()
+
+
+def remember(path, rules, clean):
+    if not path:
+        return
+    tmp = None
+    try:
+        path = Path(path)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        entries = sorted(clean)
+        with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as f:
+            tmp = f.name
+            json.dump(dict(rules=rules, clean=entries, checksum=fingerprint([rules, entries])), f)
+        os.replace(tmp, path)
+    except OSError:
+        print('leakscan: could not save history cache', file=sys.stderr)
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def scan_history(root, deny, found, skipped, cache=None, rules=None):
+    # Enumerate all refs every time, including after a force push. Retain only clean
+    # entries still reachable. Findings (even known ones) and skips are always replayed.
+    if cache and rules is None:
+        rules = history_rules(deny, set())
+    previous = remembered(cache, rules)
+    clean = set()
+    log = git(root, 'log', '--all', '-z', '--format=%H%x00%an <%ae>%x00%cn <%ce>%x00%B')
+    fields = log.decode('utf-8', 'replace').split('\x00')
+    if fields.pop() or len(fields) % 4:
+        raise ValueError('Incomplete commit log')
+    for i in range(0, len(fields), 4):
+        entry = fields[i:i + 4]
+        sha, author, committer, body = entry
+        key = 'commit:' + sha + ':' + fingerprint(entry)
+        if key in previous:
+            clean.add(key)
             continue
-        sha, author, committer, body = parts
+        before = len(found)
         check_text(f'commit {sha[:10]} author', author + '\n' + committer, deny, False, found)
         check_text(f'commit {sha[:10]} message', body, deny, True, found)
+        if len(found) == before:
+            clean.add(key)
     # Every name a file ever had. (rev-list below gives one name for each content, not all of them.)
     names = git(root, 'log', '--all', '--root', '-m', '--no-renames', '--name-only', '-z', '--format=')
     for name in sorted({n.strip('\n') for n in names.decode('utf-8', 'replace').split('\0')} - {''}):
@@ -214,16 +278,26 @@ def scan_history(root, deny, found, skipped):
         if sha in seen:
             continue
         seen.add(sha)
+        # The same bytes under another name may have different prose/vendor rules.
+        key = 'object:' + sha + ':' + fingerprint(path)
+        if key in previous:
+            clean.add(key)
+            continue
         kind = git(root, 'cat-file', '-t', sha).strip()
         if kind != b'blob':
+            clean.add(key)
             continue
         data = git(root, 'cat-file', 'blob', sha)
         if len(data) > TEXT_LIMIT:
             skipped.append(f'history {sha[:10]} {path}: {too_big(len(data))}')
             continue
         text, is_text = decode(data)
+        before = len(found)
         check_text(f'history {sha[:10]} {path}', text, deny, is_text and path.endswith(PROSE_SUFFIXES), found,
                    not is_text, os.path.basename(path) in THIRD_PARTY)
+        if len(found) == before:
+            clean.add(key)
+    remember(cache, rules, clean)
 
 
 def place(line):
@@ -245,6 +319,7 @@ def main():
     ap.add_argument('paths', nargs='+')
     ap.add_argument('--deny', default=os.environ.get('SWITCHBOARD_DENYLIST'))
     ap.add_argument('--secrets-only', action='store_true', help='Report only secret counts in private CI.')
+    ap.add_argument('--history-cache', help='private history cache outside the checkout')
     ap.add_argument('--history', action='store_true')
     ap.add_argument('--known', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'known-history.txt'))
     ap.add_argument('--write-known', metavar='FILE')
@@ -255,7 +330,8 @@ def main():
     for p in a.paths:
         scan_tree(p, deny, found, skipped, a.strict)
         if a.history:
-            scan_history(p, deny, found, skipped)
+            rules = history_rules(deny, load_known(a.known), a.deny) if a.history_cache else None
+            scan_history(p, deny, found, skipped, a.history_cache, rules)
     if a.secrets_only:
         count = sum(any(': ' + rule + ': ' in line for rule in ('private key', 'api key')) for line in found)
         print(f'leakscan: {count} possible secrets and {len(skipped)} skipped files', file=sys.stderr)

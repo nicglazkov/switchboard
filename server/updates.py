@@ -74,13 +74,18 @@ def server_item(latest, notes, have, state, why_not, host):
         return None
     out = {'id': 'server', 'kind': 'server', 'machine': None, 'label': host, 'have': have or None, 'want': want, 'target': want,
            'state': 'ready', 'can': why_not is None, 'why_not': why_not, 'restarts': ['server', 'hub', 'downloads'], 'notes': notes}
+    if not serverctl.hub_installed():
+        out['restarts'].remove('hub')
     if not have and why_not is None:
         out.update(can=False, why_not="This server can't tell its own version. Run the install line once on the server.")
     if state and state.get('version') == want:
         if state.get('ok') is None:
             out.update(state='running', step=state.get('step'), can=False, why_not='The update is running.')
         elif state.get('ok') is False:
-            out.update(state='failed', error=state.get('error') or "The update didn't finish.")
+            # Later on the offer must not hide a subsequent failed attempt.
+            # The failure itself can still be dismissed until the next attempt.
+            attempt = hashlib.sha256(str(state.get('started')).encode()).hexdigest()[:16]
+            out.update(target=f'{want}+failed.{attempt}', state='failed', error=state.get('error') or "The update didn't finish.")
     return out
 
 
@@ -111,7 +116,7 @@ def finish(items, later, running):
     for i in items:
         i['chats'] = running.get(i['machine'], 0) if i['kind'] == 'helper' else sum(running.values())
         i['chats_keep'] = True
-        i['later'] = later.get(i['id']) == i['target']
+        i['later'] = i['state'] != 'running' and later.get(i['id']) == i['target']
     return items
 
 

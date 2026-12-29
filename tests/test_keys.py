@@ -662,6 +662,11 @@ class DownloadsTest(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             with urllib.request.urlopen(f'http://127.0.0.1:{httpd.server_address[1]}/node/SHA256SUMS', timeout=5) as r:
                 self.assertEqual(r.read(), b'abc  switchboard-node-mac\n')
+                self.assertEqual(r.headers.get_content_type(), 'text/plain')
+            (d / 'files' / 'install-agent.ps1').write_bytes(b'param()')
+            with urllib.request.urlopen(f'http://127.0.0.1:{httpd.server_address[1]}/install-agent.ps1', timeout=5) as r:
+                self.assertEqual(r.headers.get_content_type(), 'text/plain')
+                self.assertEqual(r.read(), b'param()')
 
     def test_neither_the_server_nor_the_downloads_look_up_a_name_before_they_listen(self):
         # where DNS is slow or missing that took so long that an update gave the new server up

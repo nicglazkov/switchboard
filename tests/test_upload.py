@@ -28,6 +28,16 @@ class AgentUploadTest(unittest.TestCase):
                                     'data': base64.b64encode(data[off:off + step]).decode()})
         return r
 
+    def test_storage_failure_names_the_chat_computer(self):
+        import errno
+        from unittest.mock import patch
+        for code, words in ((errno.ENOSPC, 'disk is full'), (errno.EROFS, 'read-only')):
+            with patch.object(self.sb, 'rpc_upload', side_effect=OSError(code, 'write failed')):
+                reply = self.sb.rpc({'verb': 'upload'}, 100, agents=[])
+                self.assertFalse(reply['ok'])
+                self.assertIn(words, reply['error'])
+                self.assertIn('chat computer', reply['error'])
+
     def test_bad_picture_never_leaves_a_file(self):
         for data in (b'not an image', PNG[:30], PNG[:-5], PNG[:43] + b'bad' + PNG[46:]):
             with self.assertRaisesRegex(ValueError, 'picture'):
@@ -205,6 +215,16 @@ class ServerUploadTest(unittest.TestCase):
                 return resp.status, json.loads(resp.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
+
+    def test_home_storage_failure_keeps_server_error_status(self):
+        import errno
+        from unittest.mock import patch
+        for code, words in ((errno.ENOSPC, 'disk is full'), (errno.EROFS, 'read-only')):
+            with patch.object(self.app, 'upload', side_effect=OSError(code, 'write failed')):
+                status, reply = self.post('machine=one&name=a.png', PNG)
+                self.assertEqual(status, 500)
+                self.assertIn('home server', reply['error'])
+                self.assertIn(words, reply['error'])
 
     def test_a_file_lands_on_the_machine_and_its_path_comes_back(self):
         data = PNG

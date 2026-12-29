@@ -38,6 +38,13 @@ impl Change {
         !matches!(self, Self::Server { .. } | Self::Install(_))
     }
 
+    fn local_notification(&self) -> Option<bool> {
+        match self {
+            Self::Switch { key, on, .. } if key == hostsetup::HERE => Some(!*on),
+            _ => None,
+        }
+    }
+
     fn last_install(&self, steps: &[Change]) -> bool {
         matches!(self, Self::Install(r) if r.checked_services()) && steps.len() == 1 && steps.first() == Some(self)
     }
@@ -419,12 +426,20 @@ impl BoardView {
         let app = self.app.read(cx);
         let core = app.core.clone();
         let base = s.base.clone();
-        let here = app.notify_on();
         let old_keys = s.old_keys.clone();
         let after = s.paired_after;
         let node = app.node.clone();
         let known = app.keys.node.clone();
         let (session, pass) = (s.session.clone(), s.pass);
+        // Keep the undo step until the local setting reaches disk. On retry
+        // the in-memory value may already be right after a failed write.
+        let local = change.local_notification().and_then(|restore| {
+            self.app.update(cx, |a, cx| {
+                a.settings.notify = Some(restore);
+                cx.notify();
+                a.track_settings()
+            })
+        });
         s.saving = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -475,7 +490,7 @@ impl BoardView {
                         }
                         Change::Switch { key, on, .. } => {
                             if key == hostsetup::HERE {
-                                return true;
+                                return local_saved(local);
                             }
                             if !server_matches(core.server().as_deref(), &base) {
                                 return false;
@@ -492,6 +507,13 @@ impl BoardView {
                     }
                 })
                 .await;
+            let left = match &change {
+                Change::Install(receipt) if !ok => {
+                    let receipt = receipt.clone();
+                    Some(cx.background_executor().spawn(async move { receipt.remaining(Os::this()) }).await)
+                }
+                _ => None,
+            };
             let _ = this.update(cx, |v, cx| {
                 let Some(s) = v.setup.as_mut().filter(|s| s.owns_save(&session, pass)) else { return };
                 s.saving = false;
@@ -535,14 +557,6 @@ impl BoardView {
                             }
                         }
                         Change::Switch { key, on, label } => {
-                            if key == hostsetup::HERE && here == *on {
-                                v.app.update(cx, |a, _| {
-                                    if a.notify_on() == *on {
-                                        a.settings.notify = Some(!*on);
-                                        a.save_settings();
-                                    }
-                                });
-                            }
                             s.turned.retain(|l| l != label);
                             if let Some(choices) = &mut s.choices {
                                 choices.restored(key, !*on);
@@ -553,6 +567,8 @@ impl BoardView {
                             v.app.update(cx, |a, cx| a.refresh(cx));
                         }
                     }
+                } else if let Some(left) = left {
+                    s.undo_notes.push(left);
                 } else if matches!(&target, Target::Pairs(_)) {
                     s.undo_notes.push(format!("Couldn’t confirm this change. {desc}. Check Devices before retrying."));
                 } else {
@@ -569,6 +585,20 @@ impl BoardView {
         })
         .detach();
     }
+}
+
+fn local_saved(receipt: Option<crate::save::Receipt>) -> bool {
+    receipt.is_some_and(|r| crate::save::before_send([r]).is_ok())
+}
+
+#[test]
+fn local_undo_requires_a_successful_settings_write() {
+    let switch = |key: &str, on| Change::Switch { key: key.into(), label: "Alerts".into(), on };
+    assert_eq!(switch(hostsetup::HERE, true).local_notification(), Some(false));
+    assert_eq!(switch(hostsetup::HERE, false).local_notification(), Some(true));
+    assert_eq!(switch("notifications", true).local_notification(), None);
+    assert!(!local_saved(None));
+    assert!(!local_saved(Some(crate::save::Receipt::failed())));
 }
 
 #[test]

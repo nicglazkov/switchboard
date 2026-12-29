@@ -25,7 +25,7 @@ To go through all three in one sitting, see [Quickstart](quickstart.md).
 |---|---|---|
 | The home computer | macOS or Linux. Windows works [with less](#a-windows-server) | Ports 8130, 8131 and 8132 free. The installer checks, names the program that has one, and can [use another](#when-a-port-is-taken). It doesn't need Claude Code |
 | Each computer with Claude Code | macOS, Linux or Windows | Claude Code, installed and signed in |
-| The app | macOS 11 or newer, Windows, or Linux x86_64 | Nothing |
+| The app | macOS 11 or newer, 64-bit Windows, or Linux x86_64 | On Linux check the [graphics requirements](apps.md) |
 
 The installer brings Python 3.13 for Switchboard's own use, in `~/.local/share/switchboard/python`, for the home
 computer and for the computers you add. Where that build doesn't run, the computer needs its own Python 3.9 or
@@ -60,7 +60,7 @@ the home computer too. On a laptop, the board is out of reach for every other de
     curl -fsSL https://github.com/nicglazkov/switchboard/releases/latest/download/get-server.sh | bash -s -- --kit https://github.com/nicglazkov/switchboard/releases/latest/download/switchboard-server-kit.tar.gz
     ```
 
-    Linux stops your services when you log out. To keep Switchboard running, run this once:
+    If you choose to start the server at login and use systemd, you can keep it running after logout with this optional command:
 
     ```sh
     sudo loginctl enable-linger $USER
@@ -77,12 +77,12 @@ the home computer too. On a laptop, the board is out of reach for every other de
     powershell -ExecutionPolicy Bypass -File scripts\install\install-server.ps1
     ```
 
-    A Windows home computer installed this way does less than a Mac or Linux one. See
+    For details about sign-in tasks, terminals and pairing, see
     [A Windows home computer](#a-windows-server).
 
 On macOS and Linux, the line downloads the server kit, one archive with everything the installer needs, from the
 newest release. It checks the kit's SHA-256 and runs the installer from it. `--kit` says where the kit is.
-Without it, the released `get-server.sh` stops with "no server kit to install from".
+The explicit address also works with copies of the script that have no default kit address.
 
 In a terminal, the installer first checks the computer: its system, Python, the three ports, disk space, and
 whether it runs on a battery. It keeps the full output in `~/.local/share/switchboard/logs/install.log` and
@@ -101,7 +101,11 @@ You can also install from two other places:
 
 ### Answer setup's questions
 
-When you install from a terminal, first-run setup asks four things:
+On Mac and Linux, starting the server at login is optional. Press Enter to leave it off.
+In interactive setup, **Connection** controls how paired devices reach the home computer.
+**Same network** uses no relay. **Choose later** keeps the current choice. You can change it in **Settings → Connections**.
+
+The four numbered steps follow.
 
 1. The home computer's address, which the app and your other computers use to reach it. Setup lists the
    addresses it found: the computer's address on your network, its Tailscale name when Tailscale is running, and
@@ -190,7 +194,8 @@ When something else already uses 8130, 8131 or 8132, the installer says which pr
 another Switchboard. If it can't find the name, it says so. It never stops the other program.
 
 In a terminal it asks whether to use other ports. In an install that asks nothing, add `--other-ports`, or
-`-OtherPorts` on Windows. The first free port ten or more higher is used, so 8130 becomes 8140.
+`-OtherPorts` on Windows. The installer tries ten higher at a time, so for 8130 it tries 8140, then 8150.
+If it reaches the end of the range, it checks for a free port starting at 8140.
 
 The ports are kept in `~/.config/switchboard/ports.json`. Updates use them too, and the lines and codes for adding a
 computer carry them. The app's own setup offers the same with a button.
@@ -289,7 +294,9 @@ computers, settings and history. The helper on each computer updates with one co
 
 ## Uninstall {#uninstalling}
 
-To remove everything Switchboard put on a computer, run:
+To remove the home server and local helper on Mac or Linux, run the following command.
+On Windows use `.\switchboard.ps1 uninstall` from the installed command folder (normally `%LOCALAPPDATA%\Switchboard`) or
+`.\scripts\install\install-server.ps1 -Uninstall` from the kit. [Remove the desktop app](apps.md#remove-the-app) separately.
 
 ```sh
 switchboard uninstall
@@ -419,24 +426,25 @@ switchboard code
 
 ### Add a computer with a code or a link
 
-On the computer you are adding, run the helper's installer with `--pair`:
+On the computer you are adding, unpack the full server kit from the [latest release](https://github.com/nicglazkov/switchboard/releases/latest).
+In the folder containing `agent` and `scripts`, use the command for your system. These examples use the programs in the kit, which a plain source checkout lacks.
 
 === "macOS"
 
     ```sh
-    bash install-agent.sh --pair K7PM-2XQ9 --node ./switchboard-node-mac
+    bash scripts/install/install-agent.sh --pair K7PM-2XQ9 --sb ./agent/sb.py --node ./native/dist/switchboard-node-mac
     ```
 
 === "Linux"
 
     ```sh
-    bash install-agent.sh --pair K7PM-2XQ9 --node ./switchboard-node-linux
+    bash scripts/install/install-agent.sh --pair K7PM-2XQ9 --sb ./agent/sb.py --node ./native/dist/switchboard-node-linux
     ```
 
 === "Windows"
 
     ```powershell
-    powershell -ExecutionPolicy Bypass -File install-agent.ps1 -Pair K7PM-2XQ9 -Node .\switchboard-node.exe
+    powershell -ExecutionPolicy Bypass -File .\scripts\install\install-agent.ps1 -Pair K7PM-2XQ9 -Sb .\agent\sb.py -Node .\native\dist\switchboard-node.exe
     ```
 
 Replace `K7PM-2XQ9` with your code, or with the whole link in quotes.
@@ -451,7 +459,7 @@ Replace `K7PM-2XQ9` with your code, or with the whole link in quotes.
 
 What a Windows home computer can do depends on the copy you install from. The hub is the part that carries
 terminals and adding a computer with a code. On Windows the installer installs the hub only when the copy
-carries `native\dist\switchboard-hub.exe`. The server kit carries it. A plain copy of the repository doesn't, and
+carries `native\dist\switchboard-hub.exe`. The full server kit carries it. With the hub installed, OpenSSH is optional for code linking. A plain copy of the repository doesn't, and
 the installer then says "This copy has no switchboard-hub.exe (native\dist), so there is no hub". With the hub in
 place, it says "The hub is here (terminals, and linking computers with a code)".
 
@@ -459,20 +467,17 @@ place, it says "The hub is here (terminals, and linking computers with a code)".
 |---|---|---|
 | Terminals | The board works, but a chat's terminal doesn't open in the app | Open in the app |
 | Adding computers | Over ssh only, this PC included, so each one needs an ssh server. On Windows that is the OpenSSH Server feature. See [Add your computers](machines.md#over-ssh) | With a code, and no ssh server. This PC links itself to its own server, so its chats show on the board |
-| Device keys | No | `-Keys` at install, or `keys on` later. Other computers and phones can pair with it |
+| Device keys | No | A fresh standard install turns keys on after linking this PC. Use `keys on` to enable them later. Other computers and phones can pair with it |
 | Logon tasks | Two: the server on port 8130 and the downloads on port 8131 | Three: `SwitchboardHub` on port 8132 as well |
 | Firewall rule the installer prints, to run as administrator | Ports 8130 and 8131 | Ports 8130, 8131 and 8132. Computers that joined with a key need no rule |
 
 Either way:
 
-- The logon tasks start when you sign in to Windows, not when the PC starts.
-- The app can't update a Windows home computer. Update it by hand. See [Updates](updates.md#the-server).
-- The `switchboard` commands are in a PowerShell script. See [Commands](commands.md).
-- The desktop app can't turn keys on or close the network port for a Windows home computer, because the server
-  can't restart itself there. The app shows the PowerShell command to run on the home computer instead.
-
-If you can, put the home computer on a Mac or a Linux computer. Any Windows PC can still be one of your
-computers.
+- Choose sign-in startup in **Settings** under **Server**. The tasks run when you sign in. With startup off,
+  use `switchboard.ps1 start` after a restart.
+- A standard installation with scheduled tasks supports restarts and [updates from the app](updates.md#the-server).
+  The tasks can stay installed with their sign-in triggers off.
+- If you installed with `-NoTasks`, use the PowerShell script for server controls. See [Commands](commands.md).
 
 `install-server.ps1` takes these flags:
 

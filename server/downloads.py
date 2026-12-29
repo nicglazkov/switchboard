@@ -50,6 +50,13 @@ _say = logfile.Repeats(lambda line: print(time.strftime('%Y-%m-%d %H:%M:%S'), li
 class Handler(SimpleHTTPRequestHandler):
     timeout = 30
 
+    def guess_type(self, path):
+        # Invoke-WebRequest returns bytes for application/octet-stream. Both
+        # the pasted PowerShell line and the checksum reader expect text.
+        if Path(path).name in ('install-agent.ps1', 'SHA256SUMS'):
+            return 'text/plain; charset=utf-8'
+        return super().guess_type(path)
+
     def log_message(self, fmt, *args):
         _say(self.address_string() + ' ' + (fmt % args).translate(CONTROL))
 

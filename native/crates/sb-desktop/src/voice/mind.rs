@@ -445,6 +445,9 @@ impl Mind {
                     | "[coughing]"
                     | "[noise]"
                     | "[music]"
+                    | "[tv]"
+                    | "[television]"
+                    | "[background speech]"
                     | "(cough)"
                     | "(coughing)"
                     | "[clears throat]"
@@ -461,7 +464,21 @@ impl Mind {
             let recent = if now < self.until { self.echo.as_str() } else { "" };
             let sample = normalized(&format!("{} {}", recent, tail(playback.unwrap_or_default(), 120)));
             // A quick answer after the reader finishes is speech unless the reader actually said it.
-            let assent = matches!(phrase.as_str(), "mm hm" | "mm hmm" | "mhm" | "yeah" | "right" | "okay");
+            let assent = matches!(
+                phrase.as_str(),
+                "mm hm"
+                    | "mm hmm"
+                    | "mhm"
+                    | "yeah"
+                    | "yep"
+                    | "right"
+                    | "okay"
+                    | "ok"
+                    | "sure"
+                    | "i see"
+                    | "got it"
+                    | "cool"
+            );
             let skip = echo_prefix(&text, &sample, self.echo_limit.unwrap_or(3));
             if (playback.is_some() && assent) || skip == text.split_whitespace().count() {
                 self.ignored = phrase;
@@ -518,14 +535,24 @@ impl Mind {
             self.changed = self.sound.unwrap_or(now);
             self.words = words;
         }
-        let key = normalized(&self.words.chars().take(96).collect::<String>());
-        self.locked |= ["take your time", "wait until i'm done", "let me talk", "wait until i ask"]
-            .iter()
-            .any(|s| key.starts_with(*s));
+        // "Let me talk" can grow into "let me talk to Launch".
+        if self.dictating() {
+            self.locked = true;
+        } else if normalized(&self.words.chars().take(32).collect::<String>()).starts_with("let me talk to ") {
+            self.locked = false;
+        }
         let key = normalized(&tail(&self.words, 100));
         let ends = |phrase: &str| key == phrase || key.strip_suffix(phrase).is_some_and(|s| s.ends_with(' '));
         self.release = self.locked && !ends("wait until i'm done") && (ends("i'm done") || ends("okay go ahead"));
         true
+    }
+
+    pub fn dictating(&self) -> bool {
+        let key = normalized(&self.words.chars().take(100).collect::<String>());
+        !key.starts_with("let me talk to ")
+            && ["take your time", "wait until i'm done", "let me talk", "wait until i ask"]
+                .iter()
+                .any(|s| key == *s || key.strip_prefix(*s).is_some_and(|rest| rest.starts_with(' ')))
     }
 
     pub fn seal(&mut self) {
@@ -637,6 +664,8 @@ pub struct Feed {
     pub expect_id: Option<String>,
     pub working: bool,
     pub idle: bool,
+    // Preserve original prose and user text separately from the speech filter.
+    pub transcript: Vec<((u64, String), String)>,
     seen: HashMap<(u64, String), String>,
     pending: Option<String>,
     mentioned: bool,
@@ -649,6 +678,7 @@ impl Feed {
         let last_user = page.items.iter().rposition(|item| item.k == "user");
         if baseline {
             self.seen.clear();
+            self.transcript.clear();
             self.pending = None;
         }
         self.after = Some(page.end);
@@ -660,6 +690,25 @@ impl Feed {
             let offset =
                 item.o.unwrap_or_else(|| if item.id.is_some() { 0 } else { page.start.saturating_add(idx as u64) });
             let key = (offset, format!("{}:{}", item.k, item.id.unwrap_or_default()));
+            if matches!(item.k.as_str(), "user" | "text") {
+                let mut display = raw.clone();
+                if item.k == "user"
+                    && let Some(paste) = item.paste.as_ref().filter(|p| !p.is_empty() && **p != raw)
+                {
+                    if !display.is_empty() {
+                        display.push_str("\n\n");
+                    }
+                    display.push_str(paste);
+                }
+                if let Some((_, line)) = self.transcript.iter_mut().find(|(id, _)| id == &key) {
+                    *line = display;
+                } else if !display.is_empty() {
+                    self.transcript.push((key.clone(), display));
+                    if self.transcript.len() > 40 {
+                        self.transcript.remove(0);
+                    }
+                }
+            }
             let old = self.seen.insert(key, raw.clone());
             if old.as_ref() == Some(&raw) {
                 continue;
@@ -669,7 +718,8 @@ impl Feed {
                 self.pending = None;
                 self.mentioned = false;
                 let current = self.expect_id.is_some() && self.expect_id == item.request_id;
-                let matches = self.expect.as_ref().is_some_and(|w| w == &raw || Some(w) == item.paste.as_ref());
+                let matches = (self.expect_id.is_none() || item.request_id.as_deref().unwrap_or_default().is_empty())
+                    && self.expect.as_ref().is_some_and(|w| w == &raw || Some(w) == item.paste.as_ref());
                 // A fast answer can arrive with the first page. Later resets need a receipt.
                 if self.expect.is_some() && (current || (matches && (!baseline || (initial && last_user == Some(idx)))))
                 {
@@ -839,6 +889,30 @@ mod tests {
     }
 
     #[test]
+    fn the_call_keeps_the_actual_chat_even_when_speech_is_filtered() {
+        let mut feed = Feed::default();
+        feed.read(
+            page(json!([{"k":"user","id":"u","text":"Check."},{"k":"text","id":"a","text":"Working"}]), true),
+            false,
+        );
+        feed.read(
+            page(
+                json!([{"k":"text","id":"a","text":"Working on `main`."},{"k":"user","id":"v","text":"Check."}]),
+                false,
+            ),
+            true,
+        );
+        assert_eq!(
+            feed.transcript.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>(),
+            ["Check.", "Working on `main`.", "Check."]
+        );
+        let mut m = Mind::default();
+        m.recognize("Let me talk", 0., None);
+        m.recognize("Let me talk to Launch.", 1., None);
+        assert!(m.due(2.));
+    }
+
+    #[test]
     fn pauses_follow_the_words_and_long_turns() {
         for (text, seconds, expected) in [
             ("Check this", 1., 0.9),
@@ -886,6 +960,15 @@ mod tests {
             assert!(!safe(s));
         }
         assert!(safe("Can we stop here?"));
+    }
+
+    #[test]
+    fn a_pause_after_wait_until_i_ask_keeps_the_microphone_turn_open() {
+        let mut m = Mind::default();
+        m.recognize("Wait until I ask", 0., None);
+        assert!(!m.due(10.));
+        m.recognize("Wait until I ask. First part. I'm done.", 11., None);
+        assert!(m.due(12.));
     }
 
     #[test]
@@ -1095,7 +1178,7 @@ mod tests {
 
     #[test]
     fn noise_does_not_cut_speech_or_hide_a_later_command() {
-        for sound in ["[cough]", "[laughter]", "Ha ha", "Mm", "Mm-hmm", "Mmhmm", "Uh huh"] {
+        for sound in ["[cough]", "[laughter]", "[television]", "Ha ha", "Mm", "Mm-hmm", "Mmhmm", "Uh huh"] {
             let mut m = Mind::default();
             assert!(!m.recognize(sound, 1., Some("Working on it.")));
             assert!(!m.suppressed);
@@ -1269,6 +1352,10 @@ mod tests {
         let mut f = Feed::default();
         f.read(page(json!([]), false), false);
         f.expect = Some("wait".into());
+        f.expect_id = Some("new".into());
+        let stale = json!([{"k":"user","request_id":"old","text":"wait"},{"k":"text","text":"Wrong."}]);
+        assert!(f.read(page(stale, false), false).is_empty());
+        assert!(f.expect.is_some());
         assert!(f.read(page(json!([{"k":"text","text":"Old answer."}]), false), false).is_empty());
         let reply = "**Read** [this](https://example.org) first. Change `mode` now.\n```\nprivate\n```\ncol | row\nTry /tmp/file before continuing.";
         assert_eq!(

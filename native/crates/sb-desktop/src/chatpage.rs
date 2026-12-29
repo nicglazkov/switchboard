@@ -234,6 +234,7 @@ pub struct ChatPage {
     /// Why the last message, or Stop, didn't go.
     error: Option<String>,
     read_error: Option<String>,
+    older_error: Option<String>,
     agent_panel: Option<AgentPanel>,
     agent_request: u64,
     names: Option<(String, Vec<String>)>,
@@ -247,7 +248,7 @@ pub struct ChatPage {
     transcript_generation: u64,
     stopping: bool,
     /// Tools whose output is open.
-    open: HashSet<String>,
+    open: HashSet<ToolId>,
     list: gpui::ListState,
     auto_before: Option<u64>,
     /// Go to the end on the next frame, wherever the person was.
@@ -330,6 +331,7 @@ impl ChatPage {
             put: None,
             error: None,
             read_error: None,
+            older_error: None,
             agent_panel: None,
             agent_request: 0,
             names: None,
@@ -436,6 +438,7 @@ impl ChatPage {
             match kept.iter().find(|u| u.id == id) {
                 None => {
                     self.page.settled_elsewhere(&id);
+                    self.checked_receipts.remove(&id);
                     self.mine.remove(&id);
                     self.read(cx);
                 }
@@ -489,6 +492,7 @@ impl ChatPage {
             self.mine.contains(&u.id) && !out.iter().any(|s| s.id == u.id && s.state != SendState::Taken)
         };
         let ids: Vec<String> = self.app.read(cx).unsent(&self.chat()).into_iter().filter(gone).map(|u| u.id).collect();
+        self.checked_receipts.retain(|id| out.iter().any(|s| &s.id == id && s.state != SendState::Taken));
         self.mine.retain(|id| out.iter().any(|s| &s.id == id && s.state != SendState::Taken));
         if !ids.is_empty() {
             self.app.update(cx, |a, cx| a.unsent_drop(&ids, cx));
@@ -912,6 +916,7 @@ impl ChatPage {
             // A replacement can have exactly the same offsets and row count.
             self.transcript_generation = self.transcript_generation.wrapping_add(1);
             self.reading_older = false;
+            self.older_error = None;
             self.auto_before = None;
             self.finding = Finding::default();
             self.open.clear();
@@ -921,12 +926,28 @@ impl ChatPage {
         true
     }
 
+    fn prepend_rows(&mut self, added: usize) {
+        self.finding.shift += added as i64 * PARTS;
+        // Some helpers provide no tool ID. Keep expanded output with its original row.
+        if self.open.iter().any(|id| matches!(id, ToolId::Row(_))) {
+            self.open = self
+                .open
+                .drain()
+                .map(|id| match id {
+                    ToolId::Row(n) => ToolId::Row(n + added),
+                    named => named,
+                })
+                .collect();
+        }
+    }
+
     fn read_older(&mut self, cx: &mut Context<Self>) {
         if !self.here(cx) {
             return;
         }
         let Some(at) = self.page.before().filter(|_| !self.reading_older) else { return };
         self.reading_older = true;
+        self.older_error = None;
         let generation = self.transcript_generation;
         let core = self.core.clone();
         let (m, sid) = (self.machine.clone(), self.sid.clone());
@@ -943,7 +964,7 @@ impl ChatPage {
                         p.page.take_older(at, t);
                         let added = p.page.row_count().saturating_sub(had);
                         if added > 0 {
-                            p.finding.shift += added as i64 * PARTS;
+                            p.prepend_rows(added);
                         }
                         if added > 0 && p.list.item_count() == had + 2 {
                             let mut top = p.list.logical_scroll_top();
@@ -952,7 +973,7 @@ impl ChatPage {
                             p.list.scroll_to(top);
                         }
                     }
-                    Err(e) => p.error = Some(e.to_string()),
+                    Err(e) => p.older_error = Some(e.to_string()),
                 }
                 cx.notify();
             });
@@ -974,6 +995,9 @@ impl ChatPage {
 
     /// The person is taken to the current match. `asked`: they went there, so older messages may be loaded for it.
     pub fn find_go(&mut self, asked: bool, cx: &mut Context<Self>) {
+        if asked {
+            self.older_error = None;
+        }
         self.finding.bring = true;
         self.finding.back = if asked { BACK } else { 0 };
         cx.notify();
@@ -1074,7 +1098,7 @@ impl ChatPage {
             Some(hit @ Hit::Past { .. }) => {
                 let at = found.block(hit).map(|(b, _)| b.at);
                 let older = at.is_some_and(|at| self.page.before().is_some_and(|start| at < start));
-                if older && self.finding.back > 0 && !self.reading_older && self.error.is_none() {
+                if older && self.finding.back > 0 && !self.reading_older && self.older_error.is_none() {
                     self.finding.back -= 1;
                     self.finding.bring = true;
                     self.read_older(cx);
@@ -1599,6 +1623,18 @@ impl ChatPage {
         self.session(cx).and_then(|s| Agent::known(s.agent.as_deref())).unwrap_or(self.agent)
     }
 
+    fn show_agents_toggle(&self, cx: &App) -> bool {
+        // The row or its capabilities can vanish while the panel is open.
+        self.agent_panel.is_some()
+            || self.session(cx).is_some_and(|session| {
+                let snap = &self.app.read(cx).snap;
+                snap.agent_has(session, "subagents").unwrap_or_else(|| {
+                    self.whose(cx) == Agent::Claude
+                        && snap.machine(&self.machine).is_some_and(|m| m.features.iter().any(|f| f == "subagents"))
+                })
+            })
+    }
+
     /// The bar on top: what it is doing, and Stop while there is something to stop.
     fn head(&self, t: &Theme, tight: bool, cx: &Context<Self>) -> Div {
         let (work, ask) = (self.working(cx), self.asking(cx) || !self.asks.is_empty());
@@ -1688,30 +1724,17 @@ impl ChatPage {
                     b.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.stop(cx)))
                 })
             })
-            .when(
-                self.session(cx).is_some_and(|session| {
-                    let snap = &self.app.read(cx).snap;
-                    snap.agent_has(session, "subagents").unwrap_or_else(|| {
-                        self.whose(cx) == Agent::Claude
-                            && snap.machine(&self.machine).is_some_and(|m| m.features.iter().any(|f| f == "subagents"))
-                    })
-                }),
-                |d| {
-                    d.child(
-                        ui::link(
-                            t,
-                            "chat-agents",
-                            if self.agent_panel.is_some() { "Hide subagents" } else { "Subagents" },
-                        )
+            .when(self.show_agents_toggle(cx), |d| {
+                d.child(
+                    ui::link(t, "chat-agents", if self.agent_panel.is_some() { "Hide subagents" } else { "Subagents" })
                         .on_click(cx.listener(|p, _: &ClickEvent, _, cx| {
                             if p.agent_panel.take().is_none() {
                                 p.read_agents(None, cx);
                             }
                             cx.notify();
                         })),
-                    )
-                },
-            )
+                )
+            })
             .child(self.foryou.clone())
             .child(self.switch.clone())
     }
@@ -2463,7 +2486,7 @@ impl ChatPage {
         let files = self.app.read(cx).chat_uploads.get(&self.app.read(cx).storage_key(&self.chat()));
         let can = self.can_defer(cx) || (blocked.is_none() && self.can_send(cx) && !self.typed.trim().is_empty());
         // What is wrong now comes before what went wrong; with neither, what a message would do.
-        let line = match (&blocked, &self.error, &self.read_error) {
+        let line = match (&blocked, self.error.as_ref().or(self.older_error.as_ref()), &self.read_error) {
             _ if self.deferred.is_some() => {
                 let note = if files.is_some() { "Sends after upload." } else { "Sends when connected." };
                 Some((note.to_string(), t.dim))
@@ -2480,8 +2503,14 @@ impl ChatPage {
         };
         // A sleeping chat: what stands in a message's way is said once there is one, and with none the button starts it.
         let empty = self.typed.trim().is_empty();
-        let line =
-            line.filter(|_| self.rest.is_none() || !empty || self.error.is_some() || self.away(cx) || files.is_some());
+        let line = line.filter(|_| {
+            self.rest.is_none()
+                || !empty
+                || self.error.is_some()
+                || self.older_error.is_some()
+                || self.away(cx)
+                || files.is_some()
+        });
         let start = files.is_none() && self.rest.as_ref().is_some_and(|r| r.start && (empty || r.no_message.is_some()));
         let send = ui::primary_btn(t, "chat-send", 32.).role(gpui::Role::Button).aria_label("Send").child("Send");
         div().flex_none().w_full().flex().justify_center().border_t_1().border_color(t.line).child(
@@ -2700,8 +2729,14 @@ fn code(t: &Theme) -> Div {
 }
 
 /// A tool with no id is known by its place.
-fn tool_id(id: Option<&str>, n: usize) -> String {
-    id.map(str::to_string).unwrap_or_else(|| format!("#{n}"))
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum ToolId {
+    Named(String),
+    Row(usize),
+}
+
+fn tool_id(id: Option<&str>, n: usize) -> ToolId {
+    id.filter(|id| !id.is_empty()).map_or(ToolId::Row(n), |id| ToolId::Named(id.to_string()))
 }
 
 /// What a tool's own line shows.
@@ -2748,7 +2783,7 @@ impl Render for ChatPage {
         } else if count > had {
             self.list.splice(had - 1..had - 1, count - had);
         }
-        if !self.hidden && self.here(cx) && self.error.is_none() {
+        if !self.hidden && self.here(cx) && self.older_error.is_none() {
             let jump = self.foryou.read(cx).reminder_target(&self.chat(), &self.page, cx);
             match jump {
                 Some(Ok(n)) => {
@@ -2904,6 +2939,49 @@ mod tests {
     }
 
     #[gpui::test]
+    fn expanded_output_follows_an_unnamed_tool_when_older_rows_arrive(cx: &mut TestAppContext) {
+        page(true, "idle", cx).update(cx, |p, _| {
+            p.open.insert(tool_id(None, 2));
+            p.open.insert(tool_id(Some("#2"), 4));
+            p.prepend_rows(5);
+            assert!(!p.open.contains(&tool_id(None, 2)));
+            assert!(p.open.contains(&tool_id(None, 7)));
+            assert!(p.open.contains(&tool_id(Some("#2"), 9)));
+        });
+    }
+
+    #[gpui::test]
+    fn an_open_subagent_panel_keeps_its_close_control_without_a_board_row(cx: &mut TestAppContext) {
+        page(true, "idle", cx).update(cx, |p, cx| {
+            p.app.update(cx, |a, _| a.snap.machines.clear());
+            assert!(!p.show_agents_toggle(cx));
+            p.agent_panel = Some(AgentPanel::Loading);
+            assert!(p.show_agents_toggle(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn retrying_earlier_messages_preserves_the_send_error(cx: &mut TestAppContext) {
+        page(true, "idle", cx).update(cx, |p, cx| {
+            p.take_transcript(
+                None,
+                serde_json::from_value(serde_json::json!({
+                    "start":10, "end":40, "more":true, "items":[{"k":"text","text":"reply"}]
+                }))
+                .unwrap(),
+            );
+            p.error = Some("Send failed".into());
+            p.older_error = Some("Offline".into());
+            p.find_go(true, cx);
+            assert!(p.older_error.is_none());
+            p.older_error = Some("Offline".into());
+            p.read_older(cx);
+            assert!(p.reading_older && p.older_error.is_none());
+            assert_eq!(p.error.as_deref(), Some("Send failed"));
+        });
+    }
+
+    #[gpui::test]
     fn file_listing_shows_progress_until_the_request_finishes(cx: &mut TestAppContext) {
         let p = page(true, "idle", cx);
         p.update(cx, |p, cx| {
@@ -3051,7 +3129,7 @@ mod tests {
             let generation = p.transcript_generation;
             let span = p.page.span();
             p.finding.span = Some(span);
-            p.open.insert("tool".into());
+            p.open.insert(tool_id(Some("tool"), 0));
             p.reading_older = true;
             p.take_transcript(Some(40), part(true, "after"));
             assert_eq!(p.page.span(), span);
@@ -3126,7 +3204,7 @@ mod tests {
         let count = |cx: &gpui::VisualTestContext| bar.read_with(cx, |b, _| sb_core::find::count(&b.found));
         assert_eq!(count(cx), "2 of 2");
         p.read_with(cx, |p, _| {
-            assert!(p.open.contains("t1"), "the output is open");
+            assert!(p.open.contains(&tool_id(Some("t1"), 1)), "the output is open");
             assert_eq!(p.finding.marks[&(PARTS + OUT)], [(2, 7, true)]);
             assert_eq!(p.finding.marks[&TEXT], [(13, 18, false)]);
             assert_eq!(p.typed, "", "nothing went into the box");
@@ -3302,7 +3380,9 @@ mod tests {
             assert_eq!((p.page.out().len(), p.page.out()[0].id.as_str()), (1, id.as_str()));
             p.was_sent(&id, retry_outcome(true, Outcome::Refused("No.".into())), cx);
             assert_eq!(p.page.out()[0].state, SendState::Unsure);
+            p.checked_receipts.insert(id.clone());
             p.back_to_box(cx);
+            assert!(!p.checked_receipts.contains(&id));
             p.send(cx);
             let id = p.page.out()[0].id.clone();
             // A definite no on a fresh message restores it before later edits.

@@ -30,7 +30,7 @@ terminals and start new ones. [Compare platform support](docs/platforms.md).
 
 Switchboard runs on your computers. You don’t need a Switchboard account.
 
-In **Accounts**, choose the computer where the chat will run. Install the agent there and sign in with that provider. A sign-in on another computer doesn’t carry over. If you have several accounts, check the account and folder in **New chat** before starting.
+For your [first chat](docs/chats.md#your-first-chat-with-each-agent), open **Settings → Computers** and choose where the chat will run. Use **Install & sign in** to set up your agent there. A sign-in on another computer doesn’t carry over. If you have several accounts, check the account and folder in **New chat** before starting.
 
 Claude Code and Codex can switch between Chat and Terminal when the helper supports both. Antigravity, OpenCode and GitHub Copilot open as chats without a terminal. Available models and controls depend on the agent and computer. See [platform support](docs/platforms.md) for exceptions.
 
@@ -67,13 +67,17 @@ The board has a row for each computer and sorts each chat into **Needs you**, **
 
 ## Install
 
+On a Mac or in the Linux app from the archive, you can start with the app in step 3 and choose
+**Set up this home computer**. For a terminal install, follow the steps below.
+The [quickstart](docs/quickstart.md) covers the choices and how to resume.
+
 1. Install the server on a Mac or Linux computer that stays on:
 
     ```sh
     curl -fsSL https://github.com/nicglazkov/switchboard/releases/latest/download/get-server.sh | bash -s -- --kit https://github.com/nicglazkov/switchboard/releases/latest/download/switchboard-server-kit.tar.gz
     ```
 
-2. Add your computers. Setup shows a one-time code and a line to paste on each Mac, Linux or Windows computer
+2. If you only need the home computer, choose **Done**. Otherwise add your other computers. Setup shows a one-time code and a line to paste on each Mac, Linux or Windows computer
    where you run coding agents.
 3. Install the app from the [latest release](https://github.com/nicglazkov/switchboard/releases/latest):
 
@@ -84,7 +88,7 @@ The board has a row for each computer and sorts each chat into **Needs you**, **
     | Linux | `Switchboard-linux-x86_64.tar.gz` |
 
 On your home network the app finds the server by itself. If it finds none, the Mac app and the Linux app from
-the `.tar.gz` offer **Run the server on this computer**, which replaces step 1. The Windows app and the plain
+the `.tar.gz` offer **Set up this home computer**, which replaces step 1. The Windows app and the plain
 Linux binary don't carry the server, so there the same button opens the install guide.
 
 Updates come through your server from this repository's releases. They are signed, and install only when you say

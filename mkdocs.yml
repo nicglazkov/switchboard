@@ -33,6 +33,7 @@ exclude_docs: |
   /desktop-wording.md
   /chat-states.md
   /first-launch.md
+  /phone-checks.md
   /requirements.txt
   /overrides/
   /diagrams/README.md

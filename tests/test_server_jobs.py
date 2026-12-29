@@ -139,6 +139,12 @@ class ServerJobTest(unittest.TestCase):
         j = self.wait(app, r['job'])
         self.assertEqual((j['state'], j['error']), ('error', 'boom'))
 
+    def test_bad_model_offers_a_different_choice_before_launch(self):
+        app = self.make()
+        with self.assertRaisesRegex(server.HttpError, 'Choose another model'):
+            app.post('/api/new', {'machine': 'desk', 'model': 'bad model', 'prompt': 'go'})
+        self.assertFalse(any(c['verb'] == 'start' for c in self.m.calls))
+
     def test_new_session_carries_origin_and_mode(self):
         app = self.make()
         r = app.post('/api/new', {'machine': 'desk', 'folder': 'x', 'create': True, 'prompt': 'go', 'mode': 'ultracode'},
@@ -1367,6 +1373,10 @@ class RecoverTest(unittest.TestCase):
         self.m.result = dict(self.UNCHECKED)
         r = unwatched_fresh(app)
         self.wait(app, r['job'])
+        self.assertTrue(app.job("server", r["job"])["unchecked"])
+        activity = app.live_state(app.jobs[r['job']])
+        self.assertTrue(activity['unchecked'])
+        self.assertIn('Check Chats', activity['step'])
         self.assertIn("couldn't check", app.jobs[r['job']]['note'])
         (title, body, _), = self.pushes
         self.assertNotEqual(title, 'Fresh chat ready')

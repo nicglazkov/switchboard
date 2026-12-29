@@ -58,6 +58,26 @@ mod tests {
             .collect()
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn quiet_child_has_no_console() {
+        if std::env::var_os("SB_TRY_CONSOLE_CHILD").is_some() {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetConsoleWindow() -> *mut std::ffi::c_void;
+            }
+            // SAFETY: no arguments and no ownership of the returned handle.
+            assert!(unsafe { GetConsoleWindow() }.is_null());
+            return;
+        }
+        let result = super::command(std::env::current_exe().unwrap())
+            .arg("quiet_child_has_no_console")
+            .env("SB_TRY_CONSOLE_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+    }
+
     #[test]
     fn every_start_in_the_apps_is_quiet_on_windows() {
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();

@@ -1149,7 +1149,7 @@ class ChatsTest(CodexBase):
     @unittest.skipUnless(os.name == 'nt', 'Windows argument passing')
     def test_windows_wrapper_only_real_process_receives_one_literal_prompt(self):
         import shutil
-        node = shutil.which('node.exe')
+        node = os.environ.get('SB_TRY_NODE') if os.environ.get('SB_TRIES_HOME') else shutil.which('node.exe')
         if not node:
             self.skipTest('Node is required for the npm wrapper')
         folder = self.tmp / 'npm path'
@@ -1159,12 +1159,29 @@ class ChatsTest(CodexBase):
         wrapper = folder / 'codex.cmd'
         wrapper.write_text('@exit /b 99')
         prompt = 'first\r\n\r\n    a = "two  spaces"\n\tend  '
-        with mock.patch.object(self.sb, '_which', return_value=node):
+        sb = self.sb
+        with mock.patch.object(sb, '_which', return_value=node), mock.patch.object(sb, 'codex_exe', return_value=str(wrapper)):
+            sb._win_codex_check()
             for extra in ({}, {'fork': SID_X}, {'resume': SID_X}):
                 argv = self.sb.codex_argv(dict(cwd=str(folder), prompt=prompt, **extra), str(wrapper))
-                args = json.loads(subprocess.check_output(argv, cwd=folder, timeout=10))
-                self.assertEqual(args, argv[2:])
-                self.assertEqual(args.count(prompt), 1)
+                received = []
+
+                def launch(args, **kwargs):
+                    process = subprocess.run(args, cwd=kwargs['cwd'], capture_output=True, timeout=10, check=True,
+                                             creationflags=subprocess.CREATE_NO_WINDOW)
+                    received.append(json.loads(process.stdout))
+                    return process
+
+                rec = dict(cwd=str(folder), prompt=prompt, account='personal', **extra)
+                with mock.patch.object(sb, 'codex_run_get', return_value=rec), \
+                     mock.patch.object(sb, 'codex_run_update'), \
+                     mock.patch.object(sb, 'any_account', return_value=dict(id='personal', agent=sb.AGENT_CODEX)), \
+                     mock.patch.object(sb, 'codex_env', return_value={}), \
+                     mock.patch.object(sb, 'codex_tool_flags', return_value=[]), \
+                     mock.patch.object(sb, 'codex_own_flags', return_value=[]):
+                    self.assertEqual(sb.codex_run_main('a' * 20, io.StringIO(), launch), 0)
+                self.assertEqual(received, [argv[2:]])
+                self.assertEqual(received[0].count(prompt), 1)
 
     def test_start_keeps_the_first_message_as_one_verbatim_argument(self):
         self.add()

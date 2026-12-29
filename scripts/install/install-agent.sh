@@ -28,6 +28,10 @@ set -euo pipefail
 SERVER="" CODE="" SSHKEY="" NAME="" LABEL="" SB_SRC="" NODE_SRC="" UPDATE=0 PAIR="" RELAY="" DL_PORT=8131 HUB_PORT=8132
 while [ $# -gt 0 ]; do
   case "$1" in
+    --server|--downloads-port|--hub-port|--code|--pair|--relay|--ssh-key|--name|--label|--sb|--node)
+      [ $# -gt 1 ] || { echo "install-agent.sh: $1 needs a value (see --help)" >&2; exit 2; } ;;
+  esac
+  case "$1" in
     --server) SERVER="$2"; shift ;;
     --downloads-port) DL_PORT="$2"; shift ;;
     --hub-port) HUB_PORT="$2"; shift ;;
@@ -166,12 +170,6 @@ sums_ok() {  # $1 = file, $2 = its name in SHA256SUMS
   [ "$want" = "$got" ]
 }
 
-if ! command -v claude >/dev/null && [ ! -x "$HOME/.local/bin/claude" ] && [ ! -x "$HOME/.claude/local/claude" ]; then
-  say "Claude Code is not installed here yet. Switchboard runs it, so install it too:"
-  say "  curl -fsSL https://claude.ai/install.sh | bash"
-  say "The agent goes in now and starts working once Claude Code is here."
-fi
-
 # ---------------------------------------------------------------- the agent (sb.py)
 SBDIR="$HOME/.claude/switchboard"
 SB="$SBDIR/sb.py"
@@ -261,5 +259,10 @@ if [ -n "$SSHKEY" ]; then
   say "Back on the server, add it as $(id -un)@$(hostname)."
 fi
 
+say "To start chats, open Switchboard and choose Install & sign in for the coding agent you want on this computer."
 say ""
-say "Done. This computer shows up in Switchboard within a minute."
+if [ -n "$CODE$PAIR" ]; then
+  say "Done. This computer shows up in Switchboard within a minute."
+elif [ -z "$SSHKEY" ]; then
+  say "Helper installed. Existing links are unchanged. To link a new computer, run the line from Add a computer on the home computer."
+fi

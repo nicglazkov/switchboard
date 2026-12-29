@@ -156,7 +156,7 @@ today. It isn't on the App Store or TestFlight, there is no download, and its so
 repository. Where these docs mention the iPhone, they apply once you have the app.
 
 The iPhone app pairs with the home computer by a device key, a key the phone makes for itself. You scan a code
-once, and the iPhone finds the home computer from any network with no VPN (virtual private network). See
+once. For access away from home, choose a connection that works on both networks. See
 [Pair a phone](features/pair-a-phone.md).
 
 **Connect by address** stays in the app, and the widgets use addresses. By address, the iPhone reaches the home

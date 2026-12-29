@@ -124,15 +124,18 @@ fi
 
 # Python's tarfile makes the same archive on macOS and Linux: sorted names, one time stamp, no owners.
 python3 - "$REPO" "$KIT" "${VERSION:-unknown}" "$STAMP" "$BINARIES" "$SOURCES" "$WHEELS" "$PYDIR" "$CODE" "$PUBKEY" <<'PY'
-import glob, gzip, io, os, subprocess, sys, tarfile, zipfile
+import contextlib, glob, gzip, io, os, subprocess, sys, tarfile, tempfile, zipfile
 repo, out, version, stamp = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 binaries, sources, wheels, pydir = sys.argv[5] == '1', sys.argv[6] == '1', sys.argv[7], sys.argv[8]
 code, pubkey = sys.argv[9], sys.argv[10]
 top = 'switchboard-server-kit'
-skip_dirs = {'__pycache__', '.pytest_cache'}
+skip_dirs = {'__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.venv'}
 files = []
 for base in ('server', 'scripts/install'):
     for d, dirs, names in os.walk(os.path.join(repo, base)):
+        # Only the pinned wheels below populate server/vendor, even on a reused checkout.
+        if d == os.path.join(repo, 'server') and 'vendor' in dirs:
+            dirs.remove('vendor')
         dirs[:] = sorted(x for x in dirs if x not in skip_dirs)
         files += [os.path.join(d, n) for n in names if not n.endswith(('.pyc', '.pyo')) and n != '.DS_Store']
 files += [os.path.join(repo, 'agent', 'sb.py'), os.path.join(repo, 'LICENSE'),
@@ -161,26 +164,39 @@ files = sorted(set(f for f in files if os.path.isfile(f)))
 
 def add(tar, name, data, mode):
     info = tarfile.TarInfo(f'{top}/{name}')
-    info.size, info.mtime, info.mode = len(data), stamp, mode
+    if isinstance(data, bytes):
+        info.size, data = len(data), io.BytesIO(data)
+    else:
+        info.size = os.fstat(data.fileno()).st_size
+    info.mtime, info.mode = stamp, mode
     info.uid = info.gid = 0
     info.uname = info.gname = ''
-    tar.addfile(info, io.BytesIO(data))
+    tar.addfile(info, data)
 
-raw = io.BytesIO()
-with tarfile.open(fileobj=raw, mode='w', format=tarfile.PAX_FORMAT) as tar:
+@contextlib.contextmanager
+def archive():
+    # Stream the kit, including the Python builds. A late read or compression
+    # failure must not leave a partial file at the download path.
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(out)) as tmp:
+        path = os.path.join(tmp, 'kit')
+        with open(path, 'wb') as fh, gzip.GzipFile(filename='', mode='wb', fileobj=fh, mtime=stamp) as gz:
+            with tarfile.open(fileobj=gz, mode='w|', format=tarfile.PAX_FORMAT) as tar:
+                yield tar
+        os.replace(path, out)
+
+with archive() as tar:
     add(tar, 'VERSION', f'{version}\ncode {code}\n'.encode(), 0o644)
     for f in files:
         rel = os.path.relpath(f, repo)
-        with open(f, 'rb') as fh:
-            data = fh.read()
         mode = 0o755 if os.access(f, os.X_OK) or rel.startswith('native/dist/') and not rel.endswith('.exe') else 0o644
-        add(tar, rel, data, mode)
+        with open(f, 'rb') as fh:
+            add(tar, rel, fh, mode)
     if pubkey:
         add(tar, 'server/update.pub', (pubkey + '\n').encode(), 0o644)
     pythons = []
     for n in sorted(os.listdir(pydir)) if pydir else []:  # as fetch-python.sh left them: archives, SHA256SUMS, VERSION
         with open(os.path.join(pydir, n), 'rb') as fh:
-            add(tar, f'python/{n}', fh.read(), 0o644)
+            add(tar, f'python/{n}', fh, 0o644)
         if n.endswith('.tar.gz'):
             pythons.append(n[len('python-'):-len('.tar.gz')])
     vendored = []
@@ -190,8 +206,6 @@ with tarfile.open(fileobj=raw, mode='w', format=tarfile.PAX_FORMAT) as tar:
                 if not n.endswith('/') and not n.endswith(('.pyc', '.pyo', '/RECORD')):
                     add(tar, f'server/vendor/{n}', z.read(n), 0o644)
         vendored.append(os.path.basename(whl).split('-')[0])
-with open(out, 'wb') as fh, gzip.GzipFile(filename='', mode='wb', fileobj=fh, mtime=stamp) as gz:
-    gz.write(raw.getvalue())
 print(f'{len(files) + 1} files; ready-made builds: {", ".join(kept) or "none"}; Rust sources: {"yes" if sources else "no"}; '
       f'vendored: {", ".join(vendored) or "none"}; Python: {", ".join(pythons) or "none"}')
 PY

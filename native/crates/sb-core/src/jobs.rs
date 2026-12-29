@@ -179,6 +179,8 @@ impl JobState {
 /// One job this app started, as it is followed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
+    #[serde(default)]
+    pub unchecked: bool,
     pub id: String,
     pub kind: JobKind,
     /// The chat it came from, if any ("<machine>:<sid>").
@@ -247,6 +249,7 @@ impl Job {
         now: f64,
     ) -> Job {
         Job {
+            unchecked: false,
             id: id.into(),
             kind,
             key,
@@ -353,6 +356,10 @@ impl Job {
                 self.stopped = j.stopped.as_ref().and_then(|c| c.key()).filter(|_| self.state == JobState::Error);
             }
         }
+        self.unchecked = self.state == JobState::Done && j.unchecked == Some(true);
+        if self.unchecked {
+            self.note = j.note.clone().or_else(|| Some("Check Chats before starting another chat.".into()));
+        }
         if self.state.finished() && self.ended.is_none() {
             self.ended = Some(now);
         }
@@ -397,10 +404,14 @@ impl Job {
                 "Reading the chat".into(),
                 format!("Copying to {}", self.label),
                 format!("Starting on {}", self.label),
-                "Ready".into(),
+                (if self.unchecked { "Started" } else { "Ready" }).into(),
             ];
         }
-        self.kind.steps(&self.label)
+        let mut steps = self.kind.steps(&self.label);
+        if let Some(last) = steps.last_mut().filter(|_| self.unchecked) {
+            *last = "Started".into();
+        }
+        steps
     }
 
     /// Index of the current step.
@@ -478,6 +489,7 @@ impl Job {
         match self.state {
             JobState::Error if self.cancelled && self.kind == JobKind::Stop => "Kept running".into(),
             JobState::Error if self.cancelled => format!("{} cancelled", self.kind.label()),
+            JobState::Done if self.unchecked => "Started".into(),
             JobState::Done if self.kind == JobKind::Continue => format!("The chat is running on {}", self.label),
             JobState::Done => self.kind.ready().trim_end_matches('.').to_string(),
             JobState::Error => format!("{} didn't finish", self.kind.label()),
@@ -571,6 +583,17 @@ mod tests {
         j.update(&serde_json::from_value(v).unwrap(), 1001.0);
         assert_eq!(j.need.as_deref(), Some("trust"));
         assert_eq!((j.detail(1001.0).as_str(), j.stopped.as_deref()), ("It broke.", Some("studio:a1")));
+    }
+
+    #[test]
+    fn an_unverified_start_is_finished_but_not_ready() {
+        let mut j = Job::new("j", JobKind::Start, None, "Work", "Work", None, None, 0.);
+        let reply = serde_json::json!({"state":"done","unchecked":true,"note":"Check Chats."});
+        j.update(&serde_json::from_value(reply).unwrap(), 1.);
+        assert!(j.state.finished());
+        assert_eq!(j.headline(), "Started");
+        assert_eq!(j.detail(1.), "Check Chats.");
+        assert_eq!(j.steps().last().unwrap(), "Started");
     }
 
     #[test]

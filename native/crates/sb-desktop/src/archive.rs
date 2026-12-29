@@ -67,7 +67,11 @@ impl BoardView {
                         Some(t.lamp(l)),
                         app.runs(s),
                         s.topic.clone(),
-                        format!("{}, {}", s.machine_label, fmt::sago(s.active, now)),
+                        if sb_core::board::hide_computers(&app.snap) {
+                            fmt::sago(s.active, now)
+                        } else {
+                            format!("{}, {}", s.machine_label, fmt::sago(s.active, now))
+                        },
                     ))
                 } else {
                     app.snap.replaced_row(k).map(|r| {

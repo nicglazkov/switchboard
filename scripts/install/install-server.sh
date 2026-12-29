@@ -27,10 +27,9 @@
 #                       starts: this computer can then take over as the home computer (on the home computer:
 #                       switchboard-node home move <this computer>), or be made one from a backup
 #                       (switchboard-node home restore <file>). The same as --no-start --no-service --no-link
-#                       --no-setup. Once it is the home computer, run the installer again without --standby so
+#                       --no-setup. Once it is the home computer, run the installer again with --service instead of --standby so
 #                       that it also starts with the computer.
 #   --no-setup          don't run first-run setup at the end
-#   --no-keys          skip automatic device keys on a fresh home computer
 #   --no-link           don't link this computer to its own server (see below)
 #   --no-keys           skip automatic device keys on a fresh home computer
 #   --keys              turn keys on, and print a code and a link for the next computer (see below). "Keys only"
@@ -74,8 +73,8 @@ HUB_BIN="" NODE_DIR="" NO_HUB=0 NO_SERVICE=0 NO_START=0 NO_SETUP=0 NO_LINK=0 YES
 STANDBY=0 SETS="" SERVICE=0 OTHER_PORTS=0 PORTS=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --hub-binary) HUB_BIN="$2"; shift ;;
-    --node-dir) NODE_DIR="$2"; shift ;;
+    --hub-binary) HUB_BIN="${2:?--hub-binary needs a path to switchboard-hub}"; shift ;;
+    --node-dir) NODE_DIR="${2:?--node-dir needs a folder of switchboard-node builds}"; shift ;;
     --no-hub) NO_HUB=1 ;;
     --other-ports) OTHER_PORTS=1 ;;
     --ports) PORTS="${2:-}"; shift ;;
@@ -369,6 +368,15 @@ put_back_all() {
     fi
   fi
 }
+# Only the rollback names recognized by server/leftovers.py SET_ASIDE.
+remove_set_aside() {
+  local d
+  for d in "${SHARE:?}"/{app,python}.bad*; do
+    [[ "${d##*/}" =~ ^(app|python)\.bad(-[0-9]+)?$ ]] || continue
+    rm -rf "$d" || return 1
+  done
+  return 0
+}
 # The only place where app.old is deleted: the new server has answered, or none was to be started.
 keep_new() {
   IN_PLACE=1
@@ -376,7 +384,8 @@ keep_new() {
   rm -rf "${PORTS_OLD:?}" "$PORTS_OLD.new"  # (first: without it an old server that goes back stays on the new ports as a whole)
   # app.old goes in one move, so there is never half a server to go back to
   if [ -d "$SHARE/app.old" ]; then rm -rf "$SHARE/app.gone"; [ -e "$SHARE/app.gone" ] || mv "$SHARE/app.old" "$SHARE/app.gone" || true; fi
-  rm -rf "$SHARE/app.gone" "$SHARE/app.old" "$BIN/switchboard-hub.old" "$HUB_UNIT.old" "$SHARE/python.old" "$SHARE"/app.bad* "$SHARE"/python.bad*
+  rm -rf "$SHARE/app.gone" "$SHARE/app.old" "$BIN/switchboard-hub.old" "$HUB_UNIT.old" "$SHARE/python.old"
+  remove_set_aside
   SWAPPED=0
 }
 is_our_ctl() { [ -f "$1" ] && [ ! -L "$1" ] && head -n 5 "$1" 2>/dev/null | grep -q 'Switchboard server on this machine'; }
@@ -893,7 +902,8 @@ uninstall() {
   [ -f "$HOME/.claude/switchboard/sb.py" ] || rm -rf "$SHARE/python" "$SHARE/python.old"
   rm -rf "$APP" "$SHARE/app.old" "$SHARE/downloads" "$SHARE/run" "$SHARE/update" "$SHARE/env" "$SHARE/env.new" "$SHARE/uninstall" "$BIN/switchboard-hub" "$BIN/switchboard-hub.old" ${ctl:+"$ctl"}
   # (what an update that was killed can leave)
-  rm -rf "$SHARE/app.new" "$SHARE/app.gone" "$SHARE"/app.bad* "$SHARE"/python.bad* "$SHARE/python.new" "$BIN/switchboard-hub.new" "$BIN/switchboard-hub.old.new" "$BIN/switchboard.new"
+  remove_set_aside
+  rm -rf "$SHARE/downloads.new" "$SHARE/downloads.old" "$SHARE/app.new" "$SHARE/app.gone" "$SHARE/python.new" "$BIN/switchboard-hub.new" "$BIN/switchboard-hub.old.new" "$BIN/switchboard.new"
   clean_apple_pycache
   rm -f "$SHARE/install.lock"
   exec 9>&-
@@ -1671,7 +1681,7 @@ s_start() {
   ports_devices
   [ "$MODE" = systemd ] && ! loginctl show-user "$(id -un)" -p Linger 2>/dev/null | grep -q yes && \
     say "Tip: to keep Switchboard running while you're logged out, run: sudo loginctl enable-linger $(id -un)"
-  case ":$PATH:" in *":$BIN:"*) ;; *) say "Tip: add $BIN to your PATH to use the switchboard command." ;; esac
+  case ":$PATH:" in *":$BIN:"*) ;; *) say 'For this terminal, run: export PATH="$HOME/.local/bin:$PATH"' ;; esac
   detail "$("$BIN/switchboard" status | sed -n 's/^  \([a-z]*\) .* running$/\1/p' | tr '\n' ' ' | sed 's/ $//; s/ /, /g') answering"
 }
 
@@ -1746,7 +1756,9 @@ make_offer() {
 keys_next() {  # what to do on the next computer, with the code and the link (each works once, for one computer)
   say "For the next computer (this works once, for a few minutes; 'switchboard code' gives another):"
   printf '%s\n' "$KEYS_CODE" | sed 's/^/  /'
-  say "On that computer, run install-agent.sh (or install-agent.ps1 on Windows) with: --pair <the code or the link>"
+  say "Mac or Linux: use install-agent.sh --pair CODE --node PATH"
+  say "Windows: use install-agent.ps1 -Pair CODE -Node PATH"
+  say "Use the helper installer from the unpacked server kit. Replace CODE with the code or quoted link and PATH with the switchboard-node file for that computer in native/dist."
 }
 
 # ---------------------------------------------------------------- optional settings (--set)
@@ -1793,7 +1805,7 @@ if [ "$FANCY" = 0 ]; then
     exit 0
   fi
   if [ "$NO_START" = 1 ]; then
-    say "Installed. Start it with: switchboard start"
+    say "Installed. Start it with: ~/.local/bin/switchboard start"
     exit 0
   fi
   s_start
@@ -1863,7 +1875,7 @@ add(dns, 'Tailscale, works away from home')
 for x in ips[:1]:
     add(x, 'Tailscale address')
 for a, n in out:
-    print(f'{a}\t{n}')
+    print(f'{setup._host(a)}\t{n}')
 PY
 )
 BONJOUR=1
@@ -1904,8 +1916,12 @@ else
   cl "   $D$parts$R"
 fi
 cl ""
-if [ -n "$ADDRS" ]; then
-  cl "${B}Open it at$R"
+if [ "$("$PY" "$APP/server/keys.py" mode 2>/dev/null || true)" = only ]; then
+  ADDRS=""
+  cl "Keys only is on. To pair a device once the server is running,"
+  cl "run ${ACC}~/.local/bin/switchboard code$R and paste the link into the app."
+elif [ -n "$ADDRS" ]; then
+  cl "${B}Home addresses for the Switchboard desktop app$R"
   aw=0
   while IFS=$'\t' read -r a _; do u="http://$a:$PORT"; [ "${#u}" -gt "$aw" ] && aw=${#u}; done <<<"$ADDRS"
   while IFS=$'\t' read -r a n; do
@@ -1914,16 +1930,16 @@ if [ -n "$ADDRS" ]; then
   done <<<"$ADDRS"
   cl ""
 fi
-cl "${B}Phones and the Mac app$R"
-if [ "$BONJOUR" = 1 ]; then
-  cl "   On this network they find the server on their own (Bonjour)."
-  cl "   Away from home, type the Tailscale name in Settings, Server."
-else
-  cl "   They find a server on their own through Bonjour, which needs"
-  cl "   ${ACC}avahi-utils$R or ${ACC}python3-zeroconf$R here. Until then, type the"
-  cl "   address in Settings, Server."
+if [ -n "$ADDRS" ]; then
+  if [ "$BONJOUR" = 1 ]; then
+    cl "On this network the desktop app can find the server automatically."
+  else
+    cl "Choose Connect by address in the desktop app."
+    cl "For automatic discovery, install ${ACC}avahi-utils$R or ${ACC}python3-zeroconf$R."
+  fi
+  cl "To pair a phone, open Settings > Devices in the desktop app."
+  cl ""
 fi
-cl ""
 cl "${B}When you log in$R"
 while IFS= read -r l; do cl "   $l"; done <<<"$(login_words)"
 cl ""
@@ -1938,15 +1954,15 @@ else
 fi
 case ":$PATH:" in *":$BIN:"*) ;; *)
   cl ""
-  cl "$YEL$G_WARN$R  Add $(tilde "$BIN") to your PATH to use the switchboard command."
+  cl "$YEL$G_WARN$R  For this terminal, run: "'export PATH="$HOME/.local/bin:$PATH"'
 esac
 card
 if [ -n "$KEYS_CODE" ]; then printf '\n' >&3; keys_next | sed 's/^/  /' >&3; fi
 
-# A QR code of the first address, to open the board on a phone. Only when qrencode is already here.
+# A QR code of the first address, for the server information page. Only when qrencode is already here.
 first=$(printf '%s\n' "$ADDRS" | head -n 1 | cut -f 1)
 if [ -n "$first" ] && [ "$NO_START" = 0 ] && [ "$UTF" = 1 ] && command -v qrencode >/dev/null && [ "$(cols)" -ge 40 ]; then
-  printf '\n  %sScan to open http://%s:%s on your phone%s\n' "$D" "$first" "$PORT" "$R" >&3
+  printf '\n  %sScan for app information at http://%s:%s%s\n' "$D" "$first" "$PORT" "$R" >&3
   qrencode -t ANSIUTF8 -m 2 "http://$first:$PORT" 2>/dev/null | sed 's/^/  /' >&3 || true
 fi
 printf '\n  %sThe full install log is in %s%s\n\n' "$D" "$(tilde "$LOGF")" "$R" >&3

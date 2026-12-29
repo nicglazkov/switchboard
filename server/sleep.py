@@ -178,5 +178,5 @@ class Wakes:
                         and not ((j.get('plan') or {}).get('req') or {}).get('fork') \
                         and self.app._chat_of('resume', j.get('machine'), j.get('plan')) == (name, sid):
                     return {'live': True, 'replying': True, 'subagents': [], 'commands': [], 'pending': [], 'lasting': [],
-                            'summary': 'The chat is starting.'}
+                            'summary': 'The chat is starting.', 'starting_job': other}
         return None

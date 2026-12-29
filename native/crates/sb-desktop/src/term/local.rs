@@ -894,3 +894,54 @@ fn full_output_queue_keeps_an_interrupt_failure_without_blocking_close() {
     assert!(matches!(rx.try_recv(), Ok(FromHub::CutOff)));
     assert!(keys.lock().interrupt_notice.is_none());
 }
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires the isolated criteria.py environment"]
+fn close_blocked_windows_shell_in_scratch_home() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+
+    fn watch(pid: u32) -> OwnedHandle {
+        // SAFETY: synchronize-only, not inherited. OwnedHandle closes the process handle.
+        let raw = unsafe { OpenProcess(0x0010_0000, 0, pid) };
+        assert!(!raw.is_null());
+        unsafe { OwnedHandle::from_raw_handle(raw) }
+    }
+
+    let root = std::env::current_dir().unwrap();
+    assert_eq!(root, std::path::PathBuf::from(std::env::var_os("SB_TRIES_HOME").unwrap()));
+    assert_eq!(root, std::path::PathBuf::from(home().unwrap()));
+    let shell = Profile {
+        id: "cmd".into(),
+        name: "cmd".into(),
+        program: std::env::var("COMSPEC").unwrap(),
+        args: vec!["/D".into(), "/Q".into()],
+    };
+    let (conn, pty) = spawn(&shell, 80, 24).unwrap();
+    let parent = watch(pty.pid.unwrap());
+    let command = b"\"%SB_TRY_PYTHON%\" -I -B -c \"import os,time,pathlib;pathlib.Path('ready').write_text(str(os.getpid()));time.sleep(30)\"\r";
+    conn.tx.try_send(ToHub::Input(command.to_vec())).unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    let child = loop {
+        if let Some(pid) = std::fs::read_to_string(root.join("ready")).ok().and_then(|s| s.parse().ok()) {
+            break watch(pid);
+        }
+        assert!(Instant::now() < end, "the nonreading child never started");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let line = b"echo ran>marker\r";
+    assert!(pty.paste(&conn.tx, line.repeat(256 * 1024 / line.len() + 1)));
+    while !pty.keys.lock().writing {
+        assert!(Instant::now() < end, "the paste never blocked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!pty.keys.sent(Duration::from_millis(300)));
+    conn.tx.try_send(ToHub::Close).unwrap();
+    drop((conn, pty));
+    for process in [parent, child] {
+        // SAFETY: the owned handle remains open throughout the bounded wait.
+        assert_eq!(unsafe { WaitForSingleObject(process.as_raw_handle(), 5000) }, 0);
+    }
+    assert!(!root.join("marker").exists());
+}

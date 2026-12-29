@@ -14,6 +14,7 @@ use crate::view::{BoardView, Ctx};
 
 pub struct DetachedView {
     board: WeakEntity<BoardView>,
+    focus: gpui::FocusHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -44,7 +45,9 @@ impl DetachedView {
                 })
             }),
         ];
-        Self { board: weak, _subs: subs }
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        Self { board: weak, focus, _subs: subs }
     }
 }
 
@@ -56,6 +59,17 @@ impl Render for DetachedView {
             None => div().into_any_element(),
         };
         let body = div()
+            .track_focus(&self.focus)
+            .key_context("DetachedDetails")
+            .on_action(|_: &crate::view::FocusNext, window, cx| window.focus_next(cx))
+            .on_action(|_: &crate::view::FocusPrev, window, cx| window.focus_prev(cx))
+            .on_action(|_: &crate::view::CloseTab, window, _| window.remove_window())
+            .on_action(cx.listener(|this, _: &crate::view::Escape, window, cx| {
+                if let Some(board) = this.board.upgrade() {
+                    board.update(cx, |b, cx| b.select(None, cx));
+                }
+                window.remove_window();
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -116,7 +130,7 @@ impl BoardView {
         let now = AppState::now();
         let selected =
             self.sel.as_ref().filter(|k| app.snap.session(k).is_some() || app.snap.replaced_row(k).is_some()).cloned();
-        let c = Ctx { t, app, now, cx, card_w: 200. };
+        let c = Ctx { usage: Default::default(), t, app, now, cx, card_w: 200. };
         match selected {
             Some(k) => div()
                 .size_full()
@@ -148,5 +162,33 @@ impl BoardView {
                 )
                 .into_any_element(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    #[gpui::test]
+    fn detached_details_have_their_own_keyboard_and_end_with_the_lane(cx: &mut TestAppContext) {
+        cx.update(crate::state::init_for_test);
+        cx.update(crate::view::bind_keys);
+        let lane = cx.add_window(|window, cx| BoardView::new(Some("studio".into()), window, cx));
+        let open = |cx: &mut TestAppContext| {
+            lane.update(cx, |board, _, cx| board.pop_out(cx)).unwrap();
+            cx.run_until_parked();
+            cx.windows().into_iter().find(|h| h.downcast::<DetachedView>().is_some()).unwrap()
+        };
+        for keys in ["tab escape", "secondary-w"] {
+            let details = open(cx);
+            VisualTestContext::from_window(details, cx).simulate_keystrokes(keys);
+            cx.run_until_parked();
+            lane.update(cx, |board, _, _| assert!(board.detached.is_none())).unwrap();
+        }
+        open(cx);
+        lane.update(cx, |_, window, _| window.remove_window()).unwrap();
+        cx.run_until_parked();
+        assert!(cx.windows().into_iter().all(|w| w.downcast::<DetachedView>().is_none()));
     }
 }

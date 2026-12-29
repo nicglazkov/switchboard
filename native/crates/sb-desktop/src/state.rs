@@ -220,7 +220,17 @@ fn load_settings(path: &std::path::Path) -> (Settings, Option<SettingsTrouble>) 
         }
         _ => None,
     };
-    (settings.unwrap_or_else(|| Settings { group_by_project: true, ..Settings::default() }), trouble)
+    let mut settings = settings.unwrap_or_else(|| Settings { group_by_project: true, ..Settings::default() });
+    // Older versions recorded the inactive Claude controls even for an ACP start.
+    if !settings.last_acp_request
+        && let Some((_, _, agent, account, model, effort)) = &mut settings.last_chat
+        && sb_core::accounts::Agent::known(Some(agent)).is_some_and(|a| a.is_acp())
+    {
+        *account = None;
+        model.clear();
+        effort.clear();
+    }
+    (settings, trouble)
 }
 
 /// Writes the settings. `asked`: the user changed something, which also starts a settings file that was lost
@@ -450,6 +460,8 @@ pub struct Settings {
     pub installed_port: Option<u16>,
     #[serde(default)]
     pub last_chat: Option<(String, String, String, Option<String>, String, String)>,
+    #[serde(default)]
+    pub last_acp_request: bool,
     /// Setup notices ignored from the Notices tray ("machine:id"): gone until the problem changes.
     #[serde(default)]
     pub setup_seen: Vec<String>,
@@ -1175,6 +1187,9 @@ pub struct AppState {
     pub accounts_err: Option<String>,
     pub accounts_loading: bool,
     accounts_at: f64,
+    account_checks: usize,
+    detail_read: u64,
+    detail_pending: usize,
     /// Asked to read the accounts again while a read was under way: read them again when it ends.
     accounts_again: bool,
     /// The chip's panel or the Accounts window was drawn at this time (they keep the list current while open).
@@ -1381,9 +1396,15 @@ pub fn core_for_test(answer: fn(&str) -> &'static str) -> Arc<Core> {
             let mut r = std::io::BufReader::new(s);
             let (mut first, mut line) = (String::new(), String::new());
             let _ = r.read_line(&mut first);
+            let mut left = 0usize;
             while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    left = n.trim().parse().unwrap_or(0);
+                }
                 line.clear();
             }
+            // Closing with a body unread resets the connection, and the answer is lost.
+            let _ = std::io::Read::read_exact(&mut r, &mut vec![0; left]);
             // (the app asks for this first, and takes it for a server by these counts)
             let body = match first.split(' ').nth(1).unwrap_or_default() {
                 "/api/summary" => r#"{"sessions":0,"running":0,"cold":0,"online":0,"machines":0}"#,
@@ -1502,6 +1523,9 @@ impl AppState {
                 accounts_err: None,
                 accounts_loading: false,
                 accounts_at: 0.0,
+                account_checks: 0,
+                detail_read: 0,
+                detail_pending: 0,
                 accounts_again: false,
                 accounts_shown: std::cell::Cell::new(0.0),
                 acct_usage: HashMap::new(),
@@ -2682,11 +2706,14 @@ impl AppState {
             return;
         }
         cx.notify();
-        let (core, id) = (self.core.clone(), id.to_string());
+        let (core, id, epoch) = (self.page_core.clone(), id.to_string(), self.prefs_epoch);
         cx.spawn(async move |this, cx| {
             let jid = id.clone();
             let res = cx.background_executor().spawn(async move { core.cancel_job(&jid) }).await;
             let _ = this.update(cx, |s, cx| {
+                if epoch != s.prefs_epoch {
+                    return;
+                }
                 s.busy.remove(&busy);
                 match res {
                     Ok(()) => {
@@ -2723,11 +2750,14 @@ impl AppState {
             return;
         }
         cx.notify();
-        let (core, id) = (self.core.clone(), id.to_string());
+        let (core, id, epoch) = (self.page_core.clone(), id.to_string(), self.prefs_epoch);
         cx.spawn(async move |this, cx| {
             let jid = id.clone();
             let res = cx.background_executor().spawn(async move { core.cancel_job(&jid) }).await;
             let _ = this.update(cx, |s, cx| {
+                if epoch != s.prefs_epoch {
+                    return;
+                }
                 s.busy.remove(&busy);
                 match res {
                     Ok(()) => {
@@ -2906,10 +2936,15 @@ impl AppState {
         for key in &new {
             let Some(s) = by_key.get(key.as_str()).copied() else { continue };
             // A sent task says so first: it is not a chat the person started, and they may not know its name.
-            let (title, body) = if s.is_sent() {
-                ("A sub-chat needs you".to_string(), format!("{} on {}", s.topic, s.machine_label))
+            let location = if sb_core::board::hide_computers(&self.snap) {
+                String::new()
             } else {
-                (s.topic.clone(), format!("{} on {}", s.phrase(now), s.machine_label))
+                format!(" on {}", s.machine_label)
+            };
+            let (title, body) = if s.is_sent() {
+                ("A sub-chat needs you".to_string(), format!("{}{location}", s.topic))
+            } else {
+                (s.topic.clone(), format!("{}{location}", s.phrase(now)))
             };
             cx.show_system_notification(SystemNotification {
                 tag: key.clone().into(),
@@ -3296,6 +3331,7 @@ impl AppState {
         self.move_ask = None;
         self.stop_off.clear();
         self.close_stop.clear();
+        self.busy.retain(|k| !k.starts_with("job-off:"));
         self.user_stops.clear();
         self.hidden.clear();
         self.fresh_here.clear();
@@ -3332,6 +3368,20 @@ impl AppState {
         self.usage_loaded = 0.;
         self.usage = None;
         self.usage_error = None;
+        self.accounts_list = None;
+        self.accounts_err = None;
+        self.accounts_at = 0.;
+        self.accounts_loading = false;
+        self.accounts_again = false;
+        self.account_checks = 0;
+        self.detail_pending = 0;
+        self.acct_usage.clear();
+        self.acct_budget.clear();
+        self.told.clear();
+        self.sign_ins.clear();
+        self.ties.clear();
+        self.acct_err = None;
+        self.acct_busy = 0;
         self.prefs_epoch += 1;
         self.prefs = None;
         self.prefs_at = 0.;
@@ -3339,7 +3389,10 @@ impl AppState {
         self.models = None;
         self.look_sent = self.look_edits;
         self.acp_chats_err = None;
-        self.agy_busy.retain(|key| !key.starts_with("chats:") || !key.ends_with(":save"));
+        self.agy_busy.clear();
+        self.setup_said.clear();
+        self.setup_asked.clear();
+        self.setup_from.clear();
         self.snap = Snapshot::empty();
         self.threads.clear();
         self.alerts = Default::default();
@@ -3590,10 +3643,9 @@ impl AppState {
         self.setup_asked.remove(&key);
         cx.notify();
         let body = setup::look(&machine, agent);
-        let page = self.page_core.clone();
-        self.call(
+        self.call_prefs(
             cx,
-            move |_| page.account_op(&body),
+            move |page| page.account_op(&body),
             move |st, res, cx| {
                 st.agy_busy.remove(&busy);
                 match res {
@@ -3658,7 +3710,7 @@ impl AppState {
         let body = setup::body(&machine, agent, op, anyway);
         #[cfg(test)]
         self.test_setup.push(body.clone());
-        self.call(
+        self.call_prefs(
             cx,
             move |core| core.agent_setup(&body),
             move |st, res, cx| {
@@ -3760,7 +3812,7 @@ impl AppState {
         let body = setup::login(&machine, agent);
         #[cfg(test)]
         self.test_setup.push(body.clone());
-        self.call(
+        self.call_prefs(
             cx,
             move |core| core.account_login(&body),
             move |st, res, cx| {
@@ -3793,10 +3845,9 @@ impl AppState {
         }
         cx.notify();
         let body = setup::look(&machine, agent);
-        let page = self.page_core.clone();
-        self.call(
+        self.call_prefs(
             cx,
-            move |_| page.account_op(&body),
+            move |page| page.account_op(&body),
             move |st, res, cx| {
                 st.agy_busy.remove(&busy);
                 if let Err(e) = res {
@@ -4039,7 +4090,8 @@ impl AppState {
         }
         self.accounts_loading = true;
         self.accounts_at = Self::now();
-        self.call(
+        cx.notify();
+        self.call_prefs(
             cx,
             |core| core.accounts(),
             |st, res, cx| {
@@ -4076,10 +4128,37 @@ impl AppState {
         }
     }
 
+    pub fn checking_accounts(&self) -> bool {
+        self.account_checks > 0
+            || self.accounts_loading
+            || self.detail_pending > 0
+            || self.usage_asking
+            || self.usage_loading
+    }
+
+    pub fn recheck_accounts(&mut self, selected: Option<String>, cx: &mut Context<Self>) {
+        self.refresh_accounts(cx);
+        if let Some(id) = selected {
+            if id == sb_core::accounts::DEFAULT_ID {
+                self.refresh(cx);
+                if !self.usage_asking {
+                    self.usage_seq += 1;
+                    self.usage_loading = false;
+                    self.reload_usage(cx);
+                }
+            } else {
+                self.load_acct_usage(id, cx);
+            }
+        }
+    }
+
     /// Asks every machine whether each account is signed in now (op status, refresh).
     pub fn refresh_accounts(&mut self, cx: &mut Context<Self>) {
         let machines: Vec<String> =
             self.snap.machines.iter().filter(|m| !m.is_offline()).map(|m| m.name.clone()).collect();
+        if machines.is_empty() {
+            self.reload_accounts(cx);
+        }
         for m in machines {
             self.ask_accounts(m, cx);
         }
@@ -4096,11 +4175,13 @@ impl AppState {
                 }
             })
             .or_insert(Told::Asking);
-        let page = self.page_core.clone();
-        self.call(
+        self.account_checks += 1;
+        cx.notify();
+        self.call_prefs(
             cx,
-            move |_| page.account_op(&body),
+            move |page| page.account_op(&body),
             move |st, res, cx| {
+                st.account_checks -= 1;
                 st.heard_accounts(&m, res.as_ref().ok());
                 st.reload_accounts(cx);
                 cx.notify();
@@ -4175,8 +4256,13 @@ impl AppState {
     fn send_ties(&mut self, k: (String, String), folders: Vec<String>, cx: &mut Context<Self>) {
         let body = serde_json::json!({"op": "set", "machine": k.0, "account": k.1, "folders": folders});
         let me = cx.entity().downgrade();
+        let epoch = self.prefs_epoch;
         self.account_op(body, cx, move |res, cx| {
-            let _ = me.update(cx, |s, cx| s.ties_answered(k, res.is_ok(), cx));
+            let _ = me.update(cx, |s, cx| {
+                if s.prefs_epoch == epoch {
+                    s.ties_answered(k, res.is_ok(), cx);
+                }
+            });
         });
     }
 
@@ -4204,18 +4290,21 @@ impl AppState {
         self.acct_err = None;
         cx.notify();
         let work = self.work_notice("Account change", body["machine"].as_str().unwrap_or("Accounts").to_owned(), cx);
+        let epoch = self.prefs_epoch;
         let page = self.page_core.clone();
         self.call(
             cx,
             move |_| page.account_op(&body),
             move |st, res, cx| {
                 st.settle_work(&work, matches!(talk::outcome(&res), Outcome::Unsure), cx);
-                st.acct_busy = st.acct_busy.saturating_sub(1);
-                if let Err(e) = &res {
-                    st.acct_err = Some(e.to_string());
+                if st.prefs_epoch == epoch {
+                    st.acct_busy = st.acct_busy.saturating_sub(1);
+                    if let Err(e) = &res {
+                        st.acct_err = Some(e.to_string());
+                    }
+                    st.reload_accounts(cx);
+                    cx.notify();
                 }
-                st.reload_accounts(cx);
-                cx.notify();
                 // Deferred, and run outside any AppState update: `done` updates the Accounts window, which reads
                 // and updates AppState itself (selecting a row loads its usage). Running it inside `me.update` made
                 // that a nested update, which panics ("already being updated") when an account is added.
@@ -4226,10 +4315,15 @@ impl AppState {
 
     /// One account's usage, for its details (the default account's is `usage`).
     pub fn load_acct_usage(&mut self, id: String, cx: &mut Context<Self>) {
+        self.detail_read += 1;
+        let read = self.detail_read;
+        self.detail_pending = 0;
         if id == sb_core::accounts::DEFAULT_ID {
             return self.reload_usage(cx);
         }
-        self.call(
+        self.detail_pending = 2;
+        cx.notify();
+        self.call_prefs(
             cx,
             {
                 let id = id.clone();
@@ -4238,23 +4332,31 @@ impl AppState {
             {
                 let id = id.clone();
                 move |st, res, cx| {
+                    if st.detail_read != read {
+                        return;
+                    }
+                    st.detail_pending -= 1;
+                    cx.notify();
                     if let Ok(u) = res {
                         st.acct_usage.insert(id, u);
-                        cx.notify();
                     }
                 }
             },
         );
-        self.call(
+        self.call_prefs(
             cx,
             {
                 let id = id.clone();
                 move |core| core.account_budget(&id)
             },
             move |st, res, cx| {
+                if st.detail_read != read {
+                    return;
+                }
+                st.detail_pending -= 1;
+                cx.notify();
                 if let Ok(b) = res {
                     st.acct_budget.insert(id, b);
-                    cx.notify();
                 }
             },
         );
@@ -4310,7 +4412,7 @@ impl AppState {
         #[cfg(test)]
         let ticket = self.test_ticket;
         let title = format!("Sign in, {name}");
-        self.call(
+        self.call_prefs(
             cx,
             move |core| {
                 #[cfg(test)]
@@ -4387,10 +4489,9 @@ impl AppState {
     fn check_sign_in(&mut self, machine: String, account: String, attempt: u64, last: bool, cx: &mut Context<Self>) {
         let body = serde_json::json!({"op": "status", "machine": machine, "refresh": true});
         let asked = machine;
-        let page = self.page_core.clone();
-        self.call(
+        self.call_prefs(
             cx,
-            move |_| page.account_op(&body),
+            move |page| page.account_op(&body),
             move |st, res, cx| {
                 st.heard_accounts(&asked, res.as_ref().ok());
                 let signed = res
@@ -6684,6 +6785,26 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_late_cancel_cannot_remove_a_new_homes_job_or_start_it_now(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(super::init_for_test);
+        app.update(cx, |a, cx| {
+            a.page_core = super::core_for_test(|_| r#"{"ok":true}"#);
+            a.jobs.push(job("j", super::JobKind::Stop, Some("studio:a")));
+            a.job_now("j", cx);
+            assert!(a.busy.contains("job-off:j"));
+            a.switch_scope("another".into());
+            assert!(!a.busy.contains("job-off:j"));
+            a.jobs = vec![job("j", super::JobKind::Stop, Some("studio:a"))];
+            a.busy.insert("job-off:j".into());
+        });
+        cx.run_until_parked();
+        app.read_with(cx, |a, _| {
+            assert!(a.busy.contains("job-off:j"));
+            assert_eq!(a.jobs.len(), 1);
+        });
+    }
+
+    #[gpui::test]
     fn a_late_poll_cannot_revive_a_cancelled_job(cx: &mut gpui::TestAppContext) {
         let app = cx.update(super::init_for_test);
         app.update(cx, |a, cx| {
@@ -6760,6 +6881,26 @@ mod tests {
         assert!(!relaunch_started(JobKind::Relaunch, JobState::Queued, JobState::Error), "cancelled: it stays live");
         assert!(!relaunch_started(JobKind::Relaunch, JobState::Running, JobState::Done), "said once");
         assert!(!relaunch_started(JobKind::Resume, JobState::Queued, JobState::Running));
+    }
+
+    #[test]
+    fn old_acp_defaults_do_not_reuse_another_agents_fields() {
+        let dir = crate::testdir::path("sb-last-acp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        for current in [false, true] {
+            let raw = serde_json::json!({
+                "last_chat": ["work", "docs", "antigravity", "other", "chosen", "low"],
+                "last_acp_request": current
+            });
+            std::fs::write(&p, raw.to_string()).unwrap();
+            let (_, folder, _, account, model, effort) = super::load_settings(&p).0.last_chat.unwrap();
+            assert_eq!(folder, "docs");
+            assert_eq!(account.is_some(), current);
+            assert_eq!(model, if current { "chosen" } else { "" });
+            assert_eq!(effort, if current { "low" } else { "" });
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -6964,6 +7105,63 @@ mod list_tests {
             "sessions": [{"sid": "a", "title": "One", "kind": "background", "status": "waiting", "activity": "needs",
                 "active": AppState::now() - 60.}]}]});
         sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), AppState::now())
+    }
+
+    #[gpui::test]
+    fn setup_requests_and_questions_end_at_a_home_change(cx: &mut TestAppContext) {
+        let app = cx.update(init_for_test);
+        app.update(cx, |s, cx| {
+            s.setup_again("studio".into(), Agent::Codex, Op::Install, true, cx);
+            s.setup_check("studio".into(), Agent::Codex, cx);
+            s.setup_question(SetupAsk {
+                machine: "desk".into(),
+                agent: Agent::Codex,
+                op: Op::Update,
+                why: "Still running".into(),
+            });
+            assert!(s.setup_opening("studio", Agent::Codex));
+            s.switch_scope("another".into());
+            assert!(s.agy_busy.is_empty() && s.setup_asked.is_empty());
+        });
+        cx.run_until_parked();
+        app.read_with(cx, |s, _| assert!(s.setup_said.is_empty() && s.test_setup.is_empty()));
+    }
+
+    #[gpui::test]
+    fn old_account_change_cannot_hold_or_unlock_the_new_home(cx: &mut TestAppContext) {
+        let app = cx.update(init_for_test);
+        app.update(cx, |s, cx| {
+            s.account_op(serde_json::json!({"op":"list"}), cx, |_, _| {});
+            assert_eq!(s.acct_busy, 1);
+            s.switch_scope("another".into());
+            assert_eq!(s.acct_busy, 0);
+            s.acct_busy = 1;
+        });
+        cx.run_until_parked();
+        app.read_with(cx, |s, _| assert_eq!(s.acct_busy, 1));
+    }
+
+    #[gpui::test]
+    fn check_again_reads_both_details_and_retires_old_reads(cx: &mut TestAppContext) {
+        let app = cx.update(init_for_test);
+        app.update(cx, |s, cx| {
+            s.accounts_list = Some(Default::default());
+            s.acct_usage.insert("work".into(), Default::default());
+            s.acct_budget.insert("work".into(), Default::default());
+            s.recheck_accounts(Some("work".into()), cx);
+            assert!(s.checking_accounts() && s.accounts_loading);
+            assert_eq!(s.detail_pending, 2);
+            let first = s.detail_read;
+            s.recheck_accounts(Some("work".into()), cx);
+            assert_ne!(first, s.detail_read);
+            assert_eq!(s.detail_pending, 2);
+            s.switch_scope("another".into());
+            assert!(!s.checking_accounts());
+            assert!(s.accounts_list.is_none() && s.acct_budget.is_empty() && s.acct_usage.is_empty());
+            assert_eq!(s.accounts_at, 0.);
+            s.recheck_accounts(Some(sb_core::accounts::DEFAULT_ID.into()), cx);
+            assert!(s.usage_loading);
+        });
     }
 
     #[gpui::test]

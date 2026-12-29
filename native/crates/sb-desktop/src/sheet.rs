@@ -282,6 +282,7 @@ pub struct NewSheet {
     pending_other: Option<String>,
     /// The options were changed here, so the setup used last no longer fills them in.
     touched: bool,
+    restored_effort: bool,
     prefs: Option<ApiPrefs>,
     /// The folder panel adds extra folders (--add-dir) instead of picking the one to work in.
     adding: bool,
@@ -450,6 +451,7 @@ impl NewSheet {
             other,
             pending_other: None,
             touched: false,
+            restored_effort: false,
             prefs: None,
             adding: false,
             chrome_set: false,
@@ -537,7 +539,12 @@ impl NewSheet {
     fn take_prefs(&mut self, p: Option<ApiPrefs>, cx: &mut Context<Self>) {
         let Some(p) = p else { return };
         if let (false, Some(last)) = (self.touched, &p.last) {
-            self.opt = Opts::from_last(last);
+            let mut opt = Opts::from_last(last);
+            // The last local start already chose effort together with its model.
+            if self.restored_effort {
+                opt.effort = self.opt.effort.clone();
+            }
+            self.opt = opt;
             self.pending_other = Some(self.opt.other.clone());
             self.more.fill = true;
         }
@@ -1664,19 +1671,19 @@ impl NewSheet {
             self.machine.clone(),
             asked_folder.clone(),
             req.agent.clone().unwrap_or_else(|| "claude".into()),
-            if self.extra.is_some() {
+            if agy || self.extra.is_some() {
                 req.account.clone()
             } else {
                 self.shown_account(&self.all_accounts(cx), cx).map(|a| a.id)
             },
-            if self.extra.is_some() {
+            if agy || self.extra.is_some() {
                 req.model.clone().unwrap_or_default()
             } else if codex.is_some() {
                 self.codex_model.clone()
             } else {
                 self.model.clone()
             },
-            if self.extra.is_some() {
+            if agy || self.extra.is_some() {
                 req.effort.clone().unwrap_or_default()
             } else if codex.is_some() {
                 self.codex_effort.clone()
@@ -1840,6 +1847,7 @@ impl NewSheet {
                             Ok(job) => {
                                 s.app.update(cx, |app, _| {
                                     app.settings.last_chat_home = Some(home);
+                                    app.settings.last_acp_request = agy;
                                     app.settings.last_chat = Some(last_chat);
                                     app.save_settings();
                                 });
@@ -3381,6 +3389,7 @@ impl Render for NewSheet {
         let other_focused = self.other.focus_handle(cx).is_focused(window);
         let preset_focused = self.preset.focus_handle(cx).is_focused(window);
         let snap = &self.app.read(cx).snap;
+        let setup_only = snap.machines.len() == 1 && self.is_auto();
         let show_computers = snap.machines.len() != 1 || self.machine != snap.machines[0].name;
         let well = if t.dark { t.bg2 } else { t.bg };
         let locked = self.locked();
@@ -3450,15 +3459,16 @@ impl Render for NewSheet {
                     );
                 }
             }
+            let option = if setup_only { "Manual".to_string() } else { m.label.clone() };
             let b = ui::seg_btn(&t, SharedString::from(format!("nm-{}", m.name)), m.name == self.machine, off)
-                .control_name(format!("{} · {}", m.label, lacks.as_deref().unwrap_or(agent.name())))
+                .control_name(format!("{} · {}", option, lacks.as_deref().unwrap_or(agent.name())))
                 .when_some(lacks, |b, why| b.opacity(0.6).tooltip(ui::tip_text(why)))
                 .min_w_0()
                 .h_auto()
                 .min_h(crate::ui::font(26.))
                 .py(px(3.))
-                .child(ui::machine_icon(&m.name, 15., t.machine(m.lamp())))
-                .child(ui::wrap(m.label.clone()).max_w(px(200.)).line_height(relative(1.25)));
+                .when(!setup_only, |b| b.child(ui::machine_icon(&m.name, 15., t.machine(m.lamp()))))
+                .child(ui::wrap(option).max_w(px(200.)).line_height(relative(1.25)));
             #[cfg(test)]
             self.painted_machines.push(index);
             machines = machines.child(if off {
@@ -3581,10 +3591,10 @@ impl Render for NewSheet {
                 d.child(
                     Self::field(
                         &t,
-                        "Computer",
+                        if setup_only { "Setup" } else { "Computer" },
                         div().w_full().flex().flex_col().gap(px(6.)).children(search).child(machines),
                     )
-                    .when(auto, |d| d.child(self.preview_line(&t, cx)))
+                    .when(auto && !setup_only, |d| d.child(self.preview_line(&t, cx)))
                     .when(!auto && self.prev.is_some(), |d| {
                         d.child(
                             ui::link(&t, "auto-project-rule", "Choose a computer for this project in Settings")
@@ -4588,6 +4598,37 @@ mod preview_tests {
             assert_eq!(s.account_to_send(cx).as_deref(), Some("work"));
         });
         cx.update(|_| {});
+    }
+
+    #[gpui::test]
+    fn fresh_chat_uses_the_sole_destination_or_auto_with_a_manual_override(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(crate::state::init_for_test);
+        for count in [1, 5] {
+            let rows: Vec<_> = (0..count)
+                .map(|i| {
+                    serde_json::json!({
+                        "name":format!("id-{i}"), "label":format!("Desk {i}"), "online":true, "sessions":[]
+                    })
+                })
+                .collect();
+            let raw = serde_json::from_value(serde_json::json!({"machines":rows})).unwrap();
+            app.update(cx, |a, _| {
+                a.snap = sb_core::model::normalize(&raw, 1.);
+                a.snap.machines[0].has_caps = true;
+            });
+            let w = cx.add_window(|window, cx| NewSheet::new(app.clone(), None, window, cx));
+            w.update(cx, |s, _, cx| {
+                if count == 1 {
+                    assert_eq!(s.machine, "id-0");
+                    assert!(!s.where_text(cx).contains("Desk 0"));
+                } else {
+                    assert!(s.is_auto());
+                    s.set_machine("id-3".to_string(), cx);
+                    assert_eq!(s.machine, "id-3");
+                }
+            })
+            .unwrap();
+        }
     }
 
     #[gpui::test]

@@ -1,4 +1,4 @@
-# Install the Switchboard helper on a Windows PC that runs Claude Code, and link it to your server.
+# Install the Switchboard helper on a Windows PC that runs coding agents, and link it to your server.
 # No admin rights needed (except to let the server in over ssh as an administrator; see -SshKey).
 # Usually pasted from the server's setup, in PowerShell:
 #
@@ -104,7 +104,9 @@ function OwnPython([string]$archive, [string]$pin) {
         else { Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue }
     }
 }
-function PinOf([string]$sums, [string]$name) {
+function PinOf($sums, [string]$name) {
+    # Older servers send the list as application/octet-stream.
+    if ($sums -is [byte[]]) { $sums = [Text.Encoding]::UTF8.GetString($sums) }
     foreach ($l in ($sums -split "`n")) {
         $p = $l.Trim() -split '\s+', 2
         if ($p.Count -eq 2 -and $p[1].TrimStart('*') -eq $name) { return $p[0] }
@@ -118,6 +120,7 @@ elseif ($Server -and [Environment]::Is64BitOperatingSystem) {
         $pyName = 'python-windows-x86_64.tar.gz'
         $pin = PinOf (Invoke-WebRequest -UseBasicParsing -Uri "http://${Server}:$DownloadsPort/python/SHA256SUMS" -TimeoutSec 30).Content $pyName
         if ($pin) {
+            Say "Downloading Switchboard's Python for this PC..."
             Invoke-WebRequest -UseBasicParsing -Uri "http://${Server}:$DownloadsPort/python/$pyName" -OutFile (Join-Path $Tmp $pyName) -TimeoutSec 600
             $Py = OwnPython (Join-Path $Tmp $pyName) $pin
         }
@@ -149,27 +152,20 @@ if (-not $Py) {
 }
 Say "Python at $Py"
 
-function Fetch([string]$url, [string]$file) { Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $file -TimeoutSec 120 }
+function Fetch([string]$url, [string]$file) {
+    Say "Downloading $(Split-Path -Leaf $file)..."
+    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $file -TimeoutSec 120
+}
 function SumsOk([string]$file, [string]$name) {
     if (-not $Dl) { return $true }
     try { $sums = (Invoke-WebRequest -UseBasicParsing -Uri "$Dl/SHA256SUMS" -TimeoutSec 30).Content } catch { Say '(no SHA256SUMS on the server; not checked)'; return $true }
-    $want = $null
-    foreach ($l in ($sums -split "`n")) {
-        $p = $l.Trim() -split '\s+', 2
-        if ($p.Count -eq 2 -and $p[1].TrimStart('*') -eq $name) { $want = $p[0] }
-    }
+    $want = PinOf $sums $name
     # A list with no line for this file does not vouch for it: whoever can change the file can drop its line.
     if (-not $want) { Say "(the server's SHA256SUMS has no line for $name)"; return $false }
     return (Get-FileHash -Algorithm SHA256 $file).Hash.ToLower() -eq $want.ToLower()
 }
 
 try {
-    if (-not (Get-Command claude -ErrorAction SilentlyContinue) -and -not (Test-Path "$HOME\.local\bin\claude.exe")) {
-        Say 'Claude Code is not installed here yet. Switchboard runs it, so install it too:'
-        Say '  irm https://claude.ai/install.ps1 | iex'
-        Say 'The agent goes in now and starts working once Claude Code is here.'
-    }
-
     # ------------------------------------------------------------ the agent (sb.py)
     $SbDir = Join-Path $HOME '.claude\switchboard'
     $SbPath = Join-Path $SbDir 'sb.py'
@@ -190,7 +186,7 @@ try {
         Copy-Item $new "$SbPath.new" -Force
         Move-Item "$SbPath.new" $SbPath -Force
         & $Py $SbPath install
-        if ($LASTEXITCODE -ne 0) { Die "the agent's installer failed (see above)." }
+        if ($LASTEXITCODE -ne 0) { Die "the helper setup failed. Fix the error above and run this again with -Update." }
         Say "Agent installed: Claude Code's hooks, status line and the switchboard MCP server are set up in $HOME\.claude."
     }
 
@@ -276,7 +272,9 @@ try {
     }
 
     Say ''
-    Say 'Done. This PC shows up in Switchboard within a minute.'
+    if ($Code -or $Pair) { Say 'Done. This PC shows up in Switchboard within a minute.' }
+    elseif (-not $SshKey) { Say 'Helper ready. To link this PC, open Settings, Computers, Add a computer and paste the PowerShell line here.' }
+    Say 'To start chats, install and sign in to the coding agent you want to use on this PC.'
 } finally {
     Remove-Item -Recurse -Force $Tmp -ErrorAction SilentlyContinue
 }

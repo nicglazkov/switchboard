@@ -28,6 +28,32 @@ class DocsLinksTest(unittest.TestCase):
         self.assertIn('off by default on a new install', install)
         self.assertIn('~/.local/bin/switchboard start', install)
 
+    def test_setup_undo_guide_names_single_and_group_actions(self):
+        guide = (DOCS / 'features/computer-setup.md').read_text(encoding='utf-8')
+        for label in ('Undo', 'Undo listed changes', 'Undo changes and keep server running', 'Keep paired',
+                      'Unpair selected devices', 'Confirm unpairing', 'Stop and back up server'):
+            self.assertIn('**' + label + '**', guide)
+        self.assertIn('Leave existing `.setup-backup` copies in place', guide)
+
+    def test_first_install_examples_work_from_the_same_kit(self):
+        install = (DOCS / 'install.md').read_text(encoding='utf-8')
+        for target in ('mac', 'linux'):
+            self.assertIn('--sb ./agent/sb.py --node ./native/dist/switchboard-node-' + target, install)
+        self.assertIn(r'-Sb .\agent\sb.py -Node .\native\dist\switchboard-node.exe', install)
+        quick = (DOCS / 'quickstart.md').read_text(encoding='utf-8')
+        for text in ('Choose later', 'Connect by address', '~/.local/bin/switchboard start', 'home computer itself'):
+            self.assertIn(text, quick)
+        phone = (DOCS / 'features/pair-a-phone.md').read_text(encoding='utf-8')
+        for text in ('Allow camera', 'Type code', 'Turn on the camera', 'Without one, use the link'):
+            self.assertIn(text, phone)
+
+    def test_public_guides_do_not_direct_people_to_private_files(self):
+        pages = ('architecture.md', 'platforms.md', 'decisions.md', 'features/run-your-own-relay.md',
+                 'diagrams/README.md', 'api/README.md')
+        for name in pages:
+            self.assertNotRegex((DOCS / name).read_text(encoding='utf-8'),
+                                r'`(?:docs/(?:specs|plans)|ios|android-native|gateway|scripts/(?:relay|remote))/|[.]kt:\d')
+
     def test_every_link_to_a_heading_leads_to_one(self):
         pages = [*DOCS.glob('*.md'), *(DOCS / 'features').glob('*.md')]
         self.assertTrue(pages)
