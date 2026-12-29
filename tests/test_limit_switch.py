@@ -149,6 +149,24 @@ class LimitSwitchTest(unittest.TestCase):
             self.assertEqual(candidates[aid]['five_pct'], 8)
             self.assertTrue(candidates[aid]['available'])
 
+    def test_manual_choice_keeps_its_account_and_reset_times_through_confirmation(self):
+        def work():
+            return next(c for c in self.ls.options('studio', self.app.sid)['candidates'] if c['id'] == 'work')
+
+        selected = work()
+        self.assertEqual((selected['five_reset'], selected['week_reset']),
+                         (self.app.now + 10800, self.app.now + 200000))
+        self.assertIn('plan', selected['cost_note'])
+        choice = dict(machine='studio', sid=self.app.sid, agent=selected['agent'], account=selected['id'])
+        self.ls.post(dict(choice, op='preview'), origin='desktop')
+        self.assertEqual([c.get('preview') for c in self.app.handover_calls], [True])
+        self.ls.post(dict(choice, op='confirm', confirmed=True), origin='desktop')
+        self.assertEqual([c['account'] for c in self.app.handover_calls], ['work', 'work'])
+        self.assertEqual(self.app.model_calls_on_old, 0)
+        again = work()
+        for field in ('five_reset', 'week_reset', 'cost_note'):
+            self.assertEqual(again[field], selected[field])
+
     def test_preview_returns_carries_lost_and_cost_without_starting(self):
         res = self.ls.post({
             'op': 'preview',

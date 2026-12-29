@@ -18,6 +18,12 @@ On Mac, Windows and Linux, open a supported terminal chat. Choose **Chat** to re
 
 Choose the icon on a chat card to change it. The server shares the choice with other devices. **Settings > Appearance > Chat icons** hides the icons on this computer only.
 
+## Send while Claude Code is working
+
+Send a message as usual. If the background chat has an empty text box and no other terminal attached, Switchboard sends the message to Claude Code without stopping the reply. Claude Code decides when to read it.
+
+If the helper can’t use the text box, the message stays in the usual queue. If delivery is unconfirmed, check the chat before sending again. Switchboard won’t type the message a second time.
+
 ## Send when awake and idle
 
 Type a message without attachments. If the chat is busy, asleep or waiting for an answer, choose **Send when awake and idle**. On iPhone, tap the clock beside the message box. The option needs a connection to your home computer and support from both the server and the chat’s helper.

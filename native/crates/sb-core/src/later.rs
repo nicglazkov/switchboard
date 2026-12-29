@@ -435,11 +435,18 @@ pub struct Dispatch {
 }
 
 impl Dispatch {
+    pub fn can_stop(&self) -> bool {
+        !self.stopping
+            && !matches!(self.state.as_str(), "stopping" | "stopped" | "done" | "failed")
+            && self.can.iter().any(|op| op == "stop")
+    }
+
     pub fn visible(&self, items: &[Item]) -> bool {
         if matches!(self.state.as_str(), "stopped" | "failed" | "done") {
             return false;
         }
         self.stopping
+            || self.state == "stopping"
             || !items.iter().any(|i| {
                 i.can("cancel") && (i.dispatch.as_ref() == Some(&self.id) || self.later.as_ref() == Some(&i.id))
             })
@@ -450,6 +457,7 @@ impl Dispatch {
             "stopped" => "Stopped",
             "done" => "Finished",
             "failed" => "Failed",
+            "stopping" => "Stopping",
             _ if self.stopping => "Stopping",
             "waiting" | "queued" => "Waiting",
             "starting" => "Starting",
@@ -490,6 +498,26 @@ mod tests {
         assert!(item.can_reschedule() && !item.can_edit());
         item.fixed.push("when".into());
         assert!(!item.can_reschedule());
+    }
+
+    #[test]
+    fn stopping_one_of_two_queued_tasks_keeps_the_other_actionable() {
+        let mut rows: Vec<Dispatch> = serde_json::from_str(
+            r#"[
+            {"id":"a","state":"queued","can":["stop"],"from":{"title":"Build"},"note":"Waiting for a slot"},
+            {"id":"b","state":"waiting","can":["stop"],"from":{"title":"Docs"},"note":"Offline"}
+        ]"#,
+        )
+        .unwrap();
+        assert!(rows.iter().all(Dispatch::can_stop));
+        rows[0].state = "stopping".into();
+        assert!(rows[0].visible(&[]) && !rows[0].can_stop());
+        assert_eq!(rows[0].status(), "Stopping");
+        assert_eq!(rows[1].sender(), "Docs");
+        assert_eq!(rows[1].note.as_deref(), Some("Offline"));
+        assert!(rows[1].can_stop());
+        rows[0].state = "stopped".into();
+        assert!(!rows[0].visible(&[]));
     }
 
     #[test]

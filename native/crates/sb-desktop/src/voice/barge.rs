@@ -99,7 +99,7 @@ impl Gate {
         // would give them priority over an echo match.
         let mut spoken = sample.split_whitespace();
         let echo = phrase.split_whitespace().all(|word| spoken.any(|part| part == word));
-        if echo {
+        if echo || super::mind::echo_prefix(text, &sample, 3) == text.split_whitespace().count() {
             return Decision::Ignore;
         }
         if !during {

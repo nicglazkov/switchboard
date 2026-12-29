@@ -742,6 +742,7 @@ exec /usr/bin/grep "$@"
         code, out = self.run_script(kit, '--no-service', '--no-hub', '--no-start', '--yes')
         self.assertNotEqual(code, 0, out)
         self.assertEqual((live / 'SHA256SUMS').read_text(), 'old')
+        self.assertFalse((live / 'python-other.tar.gz').exists())
 
 
     def test_downloads_discard_a_killed_copy_before_hashing(self):
@@ -1637,6 +1638,51 @@ class ServiceFiles(Scripts):
                     self.assertIn('127.0.0.1:8132', f.read_text(), 'the hub is still kept to one address')
                     shutil.rmtree(self.home / Path(listen).parent)
                     (self.share / 'env').unlink()
+
+    def test_launch_agent_inventory_after_partial_removal_and_retry(self):
+        agents = self.home / 'Library/LaunchAgents'
+        agents.mkdir(parents=True)
+        (agents / 'other.plist').write_bytes(b'unchanged')
+        def inventory():
+            return {p.name: p.read_bytes() for p in agents.iterdir()}
+        original = inventory()
+        hub = self.shim('hub-A', HUB % 'A')
+        code, out = self.install('Darwin', '--hub-binary', str(hub))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(inventory()), len(original) + 3)
+        (agents / 'com.switchboard.hub.plist').unlink()
+        for _ in range(2):
+            code, out = self.run_script(INSTALL / 'switchboard', 'uninstall', '--yes')
+            self.assertEqual(code, 0, out)
+            self.assertEqual(inventory(), original, out)
+
+    def test_offline_startup_inventory_after_partial_removal_and_retry(self):
+        units = self.home / '.config/systemd/user'
+        wants = units / 'default.target.wants'
+        wants.mkdir(parents=True)
+        other = wants / 'other.service'
+        other.symlink_to('../other.service')
+
+        def inventory():
+            return {p.relative_to(units): os.readlink(p) if p.is_symlink() else p.read_bytes()
+                    for p in units.rglob('*') if p.is_symlink() or p.is_file()}
+        original = inventory()
+        for command in ('switchboard', 'install-server.sh'):
+            with self.subTest(command=command):
+                hub = self.shim('hub-A', HUB % 'A')
+                code, out = self.install('Linux', '--hub-binary', str(hub))
+                self.assertEqual(code, 0, out)
+                for name in ('switchboard', 'switchboard-hub', 'switchboard-downloads'):
+                    unit = units / (name + '.service')
+                    self.assertTrue(unit.is_file(), unit)
+                    (wants / unit.name).symlink_to(unit if name == 'switchboard' else '../' + unit.name)
+                (units / 'switchboard-downloads.service').unlink()
+                self.shim('systemctl', '#!/bin/sh\nexit 1\n')
+                args = ('uninstall', '--yes') if command == 'switchboard' else ('--uninstall', '--yes', '--plain')
+                for _ in range(2):
+                    code, out = self.run_script(INSTALL / command, *args)
+                    self.assertEqual(code, 0, out)
+                    self.assertEqual(inventory(), original, out)
 
     def test_a_standby_that_fails_leaves_the_services(self):
         self.install('Linux')

@@ -340,6 +340,27 @@ mod tests {
     }
 
     #[test]
+    fn navigation_follows_the_discovered_shell_profile() {
+        use crate::term::shells::{WinFacts, windows_profiles};
+        let profiles = windows_profiles(&WinFacts {
+            pwsh: Some("pwsh.exe".into()),
+            powershell: Some("PowerShell.EXE".into()),
+            cmd: Some("cmd.exe".into()),
+            git_bash: Some("bash.exe".into()),
+            wsl: vec!["Linux".into()],
+            wsl_exe: Some("wsl.exe".into()),
+        });
+        assert_eq!(profiles.len(), 5);
+        for (i, profile) in profiles.iter().enumerate() {
+            for key in ["home", "end", "left", "right"] {
+                let mods = Mods { ctrl: matches!(key, "left" | "right"), ..Mods::NONE };
+                let edit = edit_key(key, mods, false, false, profile.is_windows_shell());
+                assert_eq!(edit.is_none(), i < 3, "{} {key}", profile.name);
+            }
+        }
+    }
+
+    #[test]
     fn powershell_and_command_prompt_get_the_plain_keys() {
         let ctrl = Mods { ctrl: true, ..Mods::NONE };
         for (key, mods, bytes) in [

@@ -5688,7 +5688,8 @@ mod held_paste_tests {
         });
         cx.run_until_parked();
         sent(&rx);
-        for chat in [false, true, false, true] {
+        for (chat, width) in [(false, 720.), (true, 720.), (false, 1440.), (true, 1440.)] {
+            cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(600.)));
             tab.update_in(cx, |t, window, cx| t.choose_view(&key, chat, window, cx));
             cx.run_until_parked();
             tab.read_with(cx, |t, cx| {
@@ -5699,6 +5700,12 @@ mod held_paste_tests {
         }
         page.update(cx, |p, _| {
             assert_eq!(p.typed(), "/review @src/main.rs");
+            p.transcript_for_test()
+                .take_older(500, read(0, 500, false, serde_json::json!([{"k":"user","text":"Late page","o":1}])));
+            p.transcript_for_test().take(
+                Some(500),
+                read(500, 1000, false, serde_json::json!([{"k":"user","text":"Wrong cursor","o":950}])),
+            );
             assert_eq!(p.transcript_for_test().span(), (0, 900, 3));
             assert_eq!(p.transcript_for_test().rows().len(), 2);
         });

@@ -286,7 +286,7 @@ class Later:
         if w['kind'] != 'on' and now < w['at']:
             return f'Waiting for the {carryon.limit_name(w)} limit to reset.' if w['kind'] == 'reset' \
                 else 'Waiting for its start time.'
-        if w['kind'] == 'reset' and not it.get('chat') and now < w['at'] + 15 * 60:
+        if w['kind'] == 'reset' and not it.get('chat'):
             req = it['plan']['req']
             aid = req.get('account') or ('codex-default' if req.get('agent') == 'codex' else None)
             usage = self.app.fleet.usage(account=aid) if aid else self.app.fleet.usage()
@@ -310,7 +310,9 @@ class Later:
                     return f'Waiting for the {WINDOWS[key]} limit to reset.'
                 if key == w['window']:
                     confirmed = closed or (num(pct) and 0 <= pct < 100)
-            if not confirmed:
+            # The grace period is for missing reports. A fresh exhausted window
+            # above still applies when the computer reconnects after the deadline.
+            if not confirmed and now < w['at'] + 15 * 60:
                 return 'Waiting for the computer to report the reset.'
         if it.get('chat') and self._online(it['machine']) and now < (it.get('after') or 0):
             return f'{self.app._label(it["machine"])} could not be reached a moment ago. Waiting to try again.'

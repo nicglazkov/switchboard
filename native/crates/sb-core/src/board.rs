@@ -1491,6 +1491,29 @@ mod tests {
     }
 
     #[test]
+    fn project_placement_explains_only_copies_only_on_a_fleet() {
+        for count in [1, 5] {
+            let machines: Vec<_> = (0..count)
+                .map(|i| {
+                    serde_json::json!({
+                        "name":format!("m{i}"),"label":format!("Box {i}"),"online":true,
+                        "sessions":[{"sid":"same","title":"Build","folder":format!("p{i}"),"project":format!("p{i}"),
+                            "kind":"background","activity":"working","status":"busy","active":NOW}]
+                    })
+                })
+                .collect();
+            let raw = serde_json::json!({"machines":machines,"now":NOW});
+            let snap = crate::model::normalize(&serde_json::from_value(raw).unwrap(), NOW);
+            assert_eq!(hide_computers(&snap), count == 1);
+            let board = build_by_project(&snap, NOW, &HashSet::new());
+            assert_eq!(board.lanes.len(), count);
+            for lane in board.lanes {
+                assert_eq!(lane.only_on.is_some(), count > 1);
+            }
+        }
+    }
+
+    #[test]
     fn project_board_groups_across_computers_and_marks_single_computer_projects() {
         let raw = serde_json::json!({
             "now": NOW,

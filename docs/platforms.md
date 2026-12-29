@@ -56,11 +56,11 @@ Run `python3 scripts/check-platforms.py` locally before review. Use `--base COMM
 | Search chats | Done | Done | Done | Done | Done | Code | Desktop and iPhone open individual matches in context. Coverage depends on the computer’s index. |
 | Compact a thread | Done | Done | Done | Done | Planned | Code | Requires a supported agent. |
 | Account management | Done | Done | Done | Partial | Partial | Code | Phone sign-in options are limited. |
-| Choose an account | Done | Done | Done | Done | Partial | Code | Choose from accounts on the selected computer. Android offers a Codex account picker and shows the Claude Code account. |
+| Choose an account | Done | Done | Done | Done | Partial | Code | Choose from accounts on the selected computer. Android lets you choose a Codex or Claude Code account for a new chat on a specific computer. |
 | Usage | Done | Done | Done | Done | Partial | Code | On either phone, open Usage to add an account or sign in. Verified Google accounts share one row across computers. Android shows usage and reset times when reported. |
 | Daily budget | Done | Done | Done | Done | Partial | Code | The server enforces the configured limit. |
 | Cold chat warning | Done | Done | Done | Done | Done | Code | Review held messages before sending. |
-| Library | Done | Done | Done | Done | Partial | Code | Manage reusable tools and versions. |
+| Library | Done | Done | Done | Done | Partial | Code | Manage reusable tools and versions. Android lets you choose tools for a new Claude chat or save a change in chat details for the next launch. |
 | Library secrets | Done | Partial | Partial | Done | Partial | Code | Windows and Linux may show a command to run. |
 | Attach a tool | Done | Done | Done | Done | Planned | Code | Availability depends on the chat. |
 | Server notes | Done | Done | Done | Partial | Planned | Code | Phone screens show fewer details. |
@@ -70,7 +70,7 @@ Run `python3 scripts/check-platforms.py` locally before review. Use `--base COMM
 | Idle cleanup | Partial | Partial | Partial | Partial | Partial | Code | On iPhone set idle and leftover command waits in Chats and home computer. |
 | Notifications | Partial | Partial | Partial | Done | Partial | Code | Desktop can minimize on close and keep alerts on until Quit. iPhone needs push setup. Android checks for alerts on board updates and periodically in the background. Dismiss a chat alert on iPhone or in desktop Notices to clear it everywhere. |
 | Alert choices | Partial | Partial | Partial | Done | Planned | Code | iPhone offers separate switches. |
-| Widgets | Planned | Planned | Planned | Done | Partial | Code | Android offers Computers. iPhone also has weekly usage widgets. |
+| Widgets | Planned | Planned | Planned | Done | Partial | Code | Android shows online computers, chats that need you, plan usage and a weekly trace. Each widget shows when it last updated. |
 | Desktop status item | Done | Done | Done | N/A | N/A | Code | Click the tray count to step through chats that need you. Linux needs AppIndicator support. |
 | Live Activities | N/A | N/A | N/A | Done | Planned | Code | This uses an iPhone system feature. |
 | Pairing | Partial | Partial | Partial | Done | Done | Code | Phones can scan a code. |
@@ -98,7 +98,7 @@ Run `python3 scripts/check-platforms.py` locally before review. Use `--base COMM
 | Command palette and menus | Done | Done | Done | Partial | Partial | Code | The iPhone Actions list opens from Search or a chat. It includes Jobs, Waiting tasks, Activity, Schedules, Connections and Provider setup when available. Android offers contextual menus. |
 | Claude Code subagents | Done | Done | Done | Done | Planned | Code | Open a supported chat to see subagent text. Child chats have their own list. |
 | Sub-chat trees | Done | Done | Done | Done | Partial | Code | Android has fewer management controls. |
-| Schedule a chat | Done | Done | Done | Done | Planned | Code | Desktop and iPhone list waiting work and support retry and folder approval. Desktop shows the earliest start when known. |
+| Schedule a chat | Done | Done | Done | Done | Partial | Code | Desktop, iPhone and Android list waiting work and support retry and folder approval. Desktop shows the earliest start when known. |
 | Prepare a project | Done | Done | Done | Done | Planned | Code | Review commands, missing tools, key names and account checks before running setup. |
 | Carry on after sleep | Done | Done | Done | Done | Planned | Code | Save after replies, mark work safe to repeat and choose which copy can push through Switchboard. [Direct Git pushes have limits](features/working-together.md#carry-on-when-a-computer-sleeps). |
 | Projects | Done | Done | Done | Done | Partial | Code | Android supports grouping, splitting and undoing joins in Computers. Desktop and iPhone default to projects. Join projects, undo a join, split folders, set the Auto copy and compare notes. Grouping doesn’t save files. Desktop and iPhone show conflicting versions side by side. Choose one to save for the project without changing the original files. |

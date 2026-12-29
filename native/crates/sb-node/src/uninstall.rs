@@ -133,6 +133,11 @@ pub fn plan(p: &Places) -> Vec<Step> {
             steps.push(Step::KeepChats { unit: unit.clone() });
             // (out of what starts at login, while its file is still there to say where that is)
             steps.push(run("systemctl", &["--user", "disable", "switchboard-node"], ""));
+            // A partial removal can leave a dangling link that disable no longer knows about.
+            let link = unit.with_file_name("default.target.wants/switchboard-node.service");
+            if std::fs::read_link(&link).is_ok_and(|to| to == unit || to == Path::new("../switchboard-node.service")) {
+                steps.push(Step::Remove { what: "its login link", path: link });
+            }
             steps.push(Step::Remove { what: "its user service", path: unit });
             // systemd reads its files again only after the stop: once it has seen that this one is gone it is back
             // to its defaults, and stopping the service then ends every chat started from it.
@@ -678,6 +683,25 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retry_removes_only_the_nodes_own_startup_link() {
+        use std::os::unix::fs::symlink;
+
+        let home = crate::testdir::path("sb-node-login-link");
+        let p = places(Os::Linux, &home);
+        let unit = crate::unit::path(&home);
+        let link = unit.with_file_name("default.target.wants/switchboard-node.service");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        for target in [unit.as_path(), Path::new("../switchboard-node.service"), Path::new("../other.service")] {
+            symlink(target, &link).unwrap();
+            let (_, failed) = carry_out(&plan(&p), &|_, _| Err("offline".into()), Duration::ZERO);
+            assert!(!failed);
+            assert_eq!(link.is_symlink(), target == Path::new("../other.service"));
+        }
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

@@ -431,6 +431,16 @@ class TranscriptTest(RpcBase):
                 self.assertIs(r.get('working'), None if want else False)
                 self.assertNotIn('working', self.read(before=1))
 
+    def test_terminal_continuation_after_confirmed_stop_is_working(self):
+        p = self.write([user('2026-10-01T00:00:01Z', 'Begin')])
+        now = time.time()
+        os.utime(p, (now - 300,) * 2)
+        self.look(now - 400, SID)
+        self.look(now - 100)
+        self.assertFalse(self.read()['working'])
+        self.write([user('2026-10-01T00:00:01Z', 'Begin'), user('2026-10-01T00:05:00Z', 'Continue')])
+        self.assertTrue(self.read()['working'])
+
     def test_what_runs_is_not_written_down_at_every_look(self):
         p, now, wrote = self.sb.paths()['state'] / 'running.json', time.time(), []
         put = self.sb._jput

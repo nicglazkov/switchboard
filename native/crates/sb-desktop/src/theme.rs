@@ -576,6 +576,23 @@ mod tests {
     }
 
     #[test]
+    fn both_appearances_use_the_shared_state_colors() {
+        for (t, dark) in [(Theme::light(), false), (Theme::dark(), true)] {
+            for (lamp, light, night) in [
+                (Lamp::Wait, chat_states::NEED_LIGHT, chat_states::NEED_DARK),
+                (Lamp::Run, chat_states::RUN_LIGHT, chat_states::RUN_DARK),
+                (Lamp::Warm, chat_states::WARM_LIGHT, chat_states::WARM_DARK),
+                (Lamp::Cold, chat_states::COLD_LIGHT, chat_states::COLD_DARK),
+                (Lamp::Idle, chat_states::IDLE_LIGHT, chat_states::IDLE_DARK),
+                (Lamp::Stall, chat_states::STALL_LIGHT, chat_states::STALL_DARK),
+            ] {
+                assert_eq!(t.lamp(lamp), c(if dark { night } else { light }));
+                assert!(contrast(t.lamp(lamp), t.panel) >= 4.5);
+            }
+        }
+    }
+
+    #[test]
     fn workspace_reviews_keep_legible_states_and_buttons() {
         for name in ["graphite-dark", "graphite-light", "harbor-dark", "harbor-light"] {
             let base = Theme::for_look(name.ends_with("dark"), None);

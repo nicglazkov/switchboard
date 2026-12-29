@@ -321,6 +321,9 @@ class AnswerTest(AnswerBase):
         self.assertEqual(self.decision(box), {'behavior': 'allow', 'updatedInput': dict(
             QUESTIONS, answers={'Which color?': 'Blue', 'Which rooms?': 'Hall, Attic, Shed'})})
 
+        self.assertFalse(self.rpc('asks')['asks'])
+        self.assertFalse(self.answer(qid, 'answer', answers=[{'pick': [0]}, {'pick': [0]}])['ok'])
+
     def test_a_plan_is_approved_only_as_it_was_shown(self):
         f = self.tmp / 'plan.md'
         ti = {'plan': '# Plan\n1. Do it', 'planFilePath': str(f)}

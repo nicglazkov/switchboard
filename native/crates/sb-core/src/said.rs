@@ -551,12 +551,20 @@ mod tests {
     #[test]
     fn a_cutoff_names_the_computer_and_date() {
         let f: Found = serde_json::from_value(serde_json::json!({
-            "chats": [], "reading": [{"machine":"Laptop", "cut":1700000000}]
+            "chats": [], "reading": [{"machine":"a", "label":"Laptop", "cut":1700000000, "full":true}, {"machine":"b","label":"Other"}]
         }))
         .unwrap();
         let date = crate::fmt::date_year(1_700_000_000.);
         assert!(date.contains("2023"));
-        assert_eq!(f.gaps(), [format!("On Laptop, chats last used before {date} aren't searched.")]);
+        assert!(f.chats.is_empty());
+        assert_eq!(
+            f.gaps(),
+            [
+                format!("On Laptop, chats last used before {date} aren't searched."),
+                "Laptop's disk is almost full, so search is waiting for space and its newest chats may be missing."
+                    .to_string()
+            ]
+        );
     }
 
     #[test]
@@ -586,6 +594,22 @@ mod tests {
 
     fn hit(word: &str) -> Hit {
         Hit { o: 10, parts: vec![(word.into(), true)], ..Default::default() }
+    }
+
+    #[test]
+    fn a_codex_history_hit_points_between_a_patch_and_the_last_reply() {
+        let mut page = Page::default();
+        let reply = serde_json::json!({"start":0,"end":90,"items":[
+            {"k":"tool","id":"patch","o":1,"verb":"Edited","path":"src/file.rs"},
+            {"k":"result","id":"patch","o":2,"add":1,"cut":0,"patch":[["a",0,1,"new()"]]},
+            {"k":"text","o":10,"text":"Middle needle"},
+            {"k":"user","o":20,"text":"Continue"},
+            {"k":"text","o":30,"text":"Done"}]});
+        page.take(None, serde_json::from_value(reply).unwrap());
+        let (rows, at) = lines(&page, 10);
+        let index = line_of(&hit("needle"), &rows, at).unwrap();
+        assert!(matches!(&rows[index], Line::Agent(text) if text == "Middle needle"));
+        assert!(index > 0 && index + 1 < rows.len());
     }
 
     #[test]

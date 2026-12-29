@@ -614,6 +614,12 @@ mod tests {
         let (code, _) = n.mint(3);
         let (_, new) = n.pair(&code, "lab", "Lab", "linux", None, 3).unwrap();
         assert_eq!(n.find(&old), None);
+        {
+            let restarted = Nodes::load(&p);
+            assert_eq!(restarted.find(&old), None);
+            assert_eq!(restarted.find(&new).map(|x| x.name), Some("lab".into()));
+            assert_eq!(restarted.find(&desk).map(|x| x.name), Some("desk".into()));
+        }
         let copy = std::fs::read_to_string(bak_path(&p)).unwrap();
         assert!(!copy.contains(&hash(&old)), "the copy still holds the old token");
         assert!(copy.contains(&hash(&desk)), "what did not change is still in the copy");

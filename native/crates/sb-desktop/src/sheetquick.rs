@@ -1028,9 +1028,13 @@ mod tests {
         let w = cx.add_window(|window, cx| NewSheet::quick(app, window, cx));
         w.update(cx, |s, window, cx| {
             s.pick_auto(cx);
+            s.msg.update(cx, |m, cx| m.set_value("Review both", window, cx));
+            s.attach_quick(vec![], Some(("image.png".into(), vec![1])), window, cx);
             s.attach_quick(vec!["notes.txt".into()], None, window, cx);
             assert!(s.attachment_buttons(&Theme::get(cx), cx).is_some());
             s.whole(window, cx);
+            assert_eq!(s.draft(cx).msg, "Review both");
+            assert_eq!(s.queued_files.as_ref().unwrap().images.len(), 1);
             assert!(s.attachment_buttons(&Theme::get(cx), cx).is_some());
             assert_eq!(s.queued_files.as_ref().unwrap().files.len(), 1);
         })

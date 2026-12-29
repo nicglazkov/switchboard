@@ -230,8 +230,12 @@ class ServerUploadTest(unittest.TestCase):
     def test_a_linked_machine_gets_it_in_small_chunks(self):
         self.calls.clear()
         data = os.urandom(server.UPLOAD_CHUNK_NODE * 2 + 10)
-        st, j = self.post('machine=link&name=big.bin', data)
+        headers = {'X-Request-Id': '01234567-1234-4321-ABCD-0123456789AB'}
+        query = 'machine=link&name=big.bin'
+        st, j = self.post(query, data, headers)
         self.assertEqual(st, 200, j)
+        # If the reply was lost, the phone gets the same receipt without a second set of chunks.
+        self.assertEqual(self.post(query, data, headers), (st, j))
         self.assertEqual([c[1:] for c in self.calls], [(0, server.UPLOAD_CHUNK_NODE), (server.UPLOAD_CHUNK_NODE, server.UPLOAD_CHUNK_NODE),
                                                        (2 * server.UPLOAD_CHUNK_NODE, 10)])
         self.assertEqual(Path(j['path']).read_bytes(), data)

@@ -418,9 +418,24 @@ class ApnsTokenNotInArgvTest(unittest.TestCase):
         a.push('ab' * 32, 'SECRET title', 'SECRET body', '/s/SECRET', collapse='held-SECRET')
         a.push_widgets('ab' * 32)
         a.push_activity('ab' * 32, {'step': 'SECRET'})
-        self.assertEqual(len(runs), 3)
-        for args, stdin in runs:
+        a.push_clear('ab' * 32, 'held-SECRET', 1800000000)
+        self.assertEqual(len(runs), 4)
+        for (args, stdin), kind in zip(runs, ('alert', 'widgets', 'liveactivity', 'background')):
             self.assertEqual(args[0], 'curl')
+            headers, payload, _ = curl_sent(stdin)
+            self.assertIn('apns-push-type: ' + kind, headers)
+            suffix = '' if kind in ('alert', 'background') else '.push-type.' + kind
+            self.assertIn('apns-topic: ' + a.topic + suffix, headers)
+            aps = payload['aps']
+            if kind == 'alert':
+                self.assertEqual(aps['alert']['body'], 'SECRET body')
+            elif kind == 'background':
+                self.assertEqual(payload, {'aps': {'content-available': 1}, 'clear': 'held-SECRET', 'before': 1800000000})
+                self.assertIn('apns-priority: 5', headers)
+            elif kind == 'widgets':
+                self.assertTrue(aps['content-changed'])
+            else:
+                self.assertEqual(aps['content-state'], {'step': 'SECRET'})
             for word in ('SECRET', 'ab' * 32, 'push.apple.com', 'com.example.sb'):
                 self.assertNotIn(word, ' '.join(args))
             heads, _, to = curl_sent(stdin)

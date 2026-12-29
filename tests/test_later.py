@@ -201,10 +201,14 @@ class Later(unittest.TestCase):
 
     def test_it_waits_through_a_restart(self):
         r = self.new()
-        self.app = self.boot()
-        self.assertEqual(self.item(r['later'])['state'], 'waiting')
+        for _ in range(2):
+            self.app = self.boot()
+            self.app.feat.later.tick()
+            self.assertEqual(self.item(r['later'])['state'], 'waiting')
+            self.assertEqual(self.starts(), [])
         self.back()
         self.until(r['later'], 'started')
+        self.assertEqual(self.starts(), ['Fix the login page.'])
         self.app = self.boot()
         self.app.feat.later.tick()
         self.assertEqual((self.item(r['later'])['state'], len(self.starts())), ('started', 1))
@@ -239,6 +243,10 @@ class Later(unittest.TestCase):
         self.op('retry', lid)
         it = self.item(lid)
         self.assertEqual((it['state'], it.get('sid'), len(self.starts())), ('started', CHILD, 0))
+
+        self.app = self.boot()
+        self.app.feat.later.tick()
+        self.assertEqual((self.item(lid)['state'], self.starts()), ('started', []))
 
         # 2. Computer is still running the unclear start: retry refuses with 409 and sends no second start.
         self.op('clear', lid)
@@ -582,6 +590,31 @@ class Later(unittest.TestCase):
             self.app.feat.later.tick()
         self.until(lid, 'started')
         self.assertEqual(self.starts(), ['Check the build'])
+        self.app = self.boot()
+        self.app.fleet.usage = lambda account=None: usage
+        self.back()
+        self.app.feat.later.tick()
+        self.assertEqual(self.starts(), ['Check the build'])
+
+    def test_late_reconnect_honours_a_fresh_exhausted_window(self):
+        usage = dict(five=dict(reset=T0 + 900, pct=80), updated=T0)
+        self.app.fleet.usage = lambda account=None: usage
+        lid = self.new(prompt='After reset', when=dict(kind='reset'))['later']
+        self.now[0] += 2000
+        usage.update(updated=self.now[0], five=dict(reset=T0 + 3000, pct=100))
+        self.back()
+        self.assertEqual(self.starts(), [])
+        self.assertIn('5-hour', self.item(lid)['waiting'])
+        usage['five']['pct'] = 1
+        usage['week'] = dict(reset=T0 + 8000, pct=100)
+        self.app.feat.later.tick()
+        self.assertIn('weekly', self.item(lid)['waiting'])
+        self.now[0] += 6100
+        usage.update(updated=self.now[0], week=dict(reset=T0 + 610000, pct=1))
+        self.app.feat.later.tick()
+        self.until(lid, 'started')
+        self.app.feat.later.tick()
+        self.assertEqual(self.starts(), ['After reset'])
 
     def test_reset_deadline_starts_once_without_another_report(self):
         self.f.down.clear()

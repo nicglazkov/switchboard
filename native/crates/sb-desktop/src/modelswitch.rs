@@ -2027,6 +2027,9 @@ impl ModelSwitch {
                         let mode_val = ch.mode.clone();
                         let card = div()
                             .id(SharedString::from(format!("ms-mode-{i}")))
+                            .role(gpui::Role::RadioButton)
+                            .aria_selected(on)
+                            .aria_label(ch.label.clone())
                             .p(px(10.))
                             .rounded(px(ui::R_CTRL))
                             .border_1()
@@ -2048,7 +2051,7 @@ impl ModelSwitch {
                                             .text_color(t.ink)
                                             .child(ch.label.clone()),
                                     )
-                                    .when(ch.recommended, |d| {
+                                    .when(p.recommended_mode() == Some(ch.mode.as_str()), |d| {
                                         d.child(
                                             div()
                                                 .px(px(6.))

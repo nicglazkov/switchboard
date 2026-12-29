@@ -166,6 +166,93 @@ class AnswerServerTest(unittest.TestCase):
         self.assertEqual(app.post('/api/message', body, APP)['job'], job)
         self.assertEqual(len(self.m.got('resume')), 1)
 
+    def busy_chat(self):
+        app = self.chat(status='busy')
+        self.m.features.append('busy_send')
+        app.fleet.poll()
+        self.m.said['busy'] = dict(status='busy', replying=True, live=True)
+        return app
+
+    def test_two_busy_messages_reach_the_turn_in_order(self):
+        app = self.busy_chat()
+        entered, release = threading.Event(), threading.Event()
+        call = app._call
+
+        def send(name, req, **kw):
+            if req['verb'] == 'busy_send' and req['text'] == 'One':
+                entered.set()
+                release.wait(5)
+            return call(name, req, **kw)
+
+        app._call = send
+        self.m.said['busy_send'] = dict(delivery='sent')
+        body = dict(machine='desk', sid=SID, text='One', id='message-1', wake=True)
+        first = app.post('/api/message', body, APP)['job']
+        try:
+            self.assertTrue(entered.wait(5))
+            second = app.post('/api/message', dict(body, text='Two\nlines', id='message-2', when='now'), APP)['job']
+            self.assertEqual(app.jobs[second]['plan']['after_messages'], [first])
+            self.assertFalse(self.m.got('busy_send'))
+        finally:
+            release.set()
+        for job in (first, second):
+            self.assertEqual(self.wait(app, job)['state'], 'done')
+        self.assertEqual([r['text'] for r in self.m.got('busy_send')], ['One', 'Two\nlines'])
+        self.assertEqual(app.post('/api/message', body, APP)['job'], first)
+        self.assertFalse(self.m.got('resume') or self.m.got('interrupt') or self.m.got('stop'))
+
+    def test_busy_attach_failure_falls_back_once(self):
+        app = self.busy_chat()
+        self.m.said['busy_send'] = dict(delivery='queue')
+        self.m.said['busy'] = dict(status='idle', replying=False, live=False)
+        body = dict(machine='desk', sid=SID, text='One\ntwo', id='message-1', wake=True)
+        job = app.post('/api/message', body, APP)['job']
+        self.assertEqual(self.wait(app, job)['state'], 'done')
+        self.assertEqual(len(self.m.got('busy_send')), 1)
+        req, = self.m.got('resume')
+        self.assertEqual((req['prompt'], req['cut']), (body['text'], False))
+
+    def test_busy_unconfirmed_never_resumes_even_after_restart(self):
+        app = self.busy_chat()
+        self.m.said['busy_send'] = dict(delivery='unclear')
+        body = dict(machine='desk', sid=SID, text='One', id='message-1', wake=True)
+        job = app.post('/api/message', body, APP)['job']
+        result = self.wait(app, job)
+        self.assertTrue(result['maybe_sent'] and result['unclear'])
+        reopened = self.make(self.m, state=self.state)
+        self.assertEqual(reopened.post('/api/message', body, APP)['job'], job)
+        self.assertEqual(len(self.m.got('busy_send')), 1)
+        self.assertFalse(self.m.got('resume'))
+
+    def test_busy_lost_reply_is_not_an_invitation_to_resume(self):
+        app = self.busy_chat()
+        body = dict(machine='desk', sid=SID, text='Continue', id='message-1', wake=True)
+        call = app._call
+
+        def lose(name, req, **kwargs):
+            if req['verb'] == 'busy_send':
+                call(name, req, **kwargs)
+                error = server.HttpError(502, 'Connection lost')
+                error.maybe_delivered = True
+                raise error
+            return call(name, req, **kwargs)
+
+        app._call = lose
+        job = app.post('/api/message', body, APP)['job']
+        result = self.wait(app, job)
+        self.assertTrue(result['unclear'])
+        self.assertEqual(app.post('/api/message', body, APP)['job'], job)
+        self.assertEqual(len(self.m.got('busy_send')), 1)
+        self.assertFalse(self.m.got('resume'))
+
+    def test_busy_old_helper_uses_the_original_queue(self):
+        app = self.chat(status='busy')
+        body = dict(machine='desk', sid=SID, text='Continue', id='message-1', wake=True)
+        job = app.post('/api/message', body, APP)['job']
+        self.assertEqual(self.wait(app, job)['state'], 'done')
+        self.assertFalse(self.m.got('busy_send'))
+        self.assertEqual(len(self.m.got('resume')), 1)
+
     def test_phone_posts_again_while_first_job_is_launching(self):
         app = self.chat(status='busy')
         app._drive = lambda jid: None

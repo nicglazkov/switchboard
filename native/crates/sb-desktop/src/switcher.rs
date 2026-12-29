@@ -932,10 +932,15 @@ mod tests {
         let w = cx.add_window(|window, cx| NewSheet::new(app, None, window, cx));
         w.update(cx, |s, _, cx| {
             s.root = Some("~".into());
-            s.folder.clear();
-            for (machine, pick, expected) in
-                [("desk", None, "work"), ("tower", None, "home"), ("desk", Some("home"), "home")]
-            {
+            for (machine, folder, pick, expected) in [
+                ("desk", "", None, "work"),
+                ("tower", "", None, "home"),
+                ("tower", "other/src", None, "work"),
+                ("desk", "other/src", None, "home"),
+                ("desk", "Desktop/Claude/src", None, "work"),
+                ("desk", "", Some("home"), "home"),
+            ] {
+                s.folder = folder.into();
                 s.machine = machine.into();
                 s.account = pick.map(str::to_owned);
                 assert_eq!(s.shown_account(&s.all_accounts(cx), cx).unwrap().id, expected);
@@ -961,48 +966,50 @@ mod tests {
         .unwrap();
         app.update(cx, |a, _| a.snap = sb_core::model::normalize(&raw, 1.));
         let (sheet, v) = cx.add_window_view(|window, cx| NewSheet::new(app, None, window, cx));
-        v.simulate_resize(gpui::size(px(800.), px(640.)));
-        v.run_until_parked();
-        for theme in [Theme::light(), Theme::dark()] {
-            let index = sheet.update_in(v, |s, _, cx| {
-                theme.install(cx);
-                s.machine = "desk".into();
-                let accounts = s.all_accounts(cx);
-                let group: Vec<_> = accounts.iter().filter(|a| a.agent == Agent::Claude).collect();
-                s.account = Some(group.last().unwrap().id.clone());
-                s.local_models = Some(sb_core::api::ApiModels {
-                    models: (0..25)
-                        .map(|i| sb_core::api::ApiModel { id: format!("m{i}"), ..Default::default() })
-                        .collect(),
-                    ..Default::default()
+        for (width, height) in [(800., 640.), (1440., 900.)] {
+            v.simulate_resize(gpui::size(px(width), px(height)));
+            v.run_until_parked();
+            for theme in [Theme::light(), Theme::dark()] {
+                let index = sheet.update_in(v, |s, _, cx| {
+                    theme.install(cx);
+                    s.machine = "desk".into();
+                    let accounts = s.all_accounts(cx);
+                    let group: Vec<_> = accounts.iter().filter(|a| a.agent == Agent::Claude).collect();
+                    s.account = Some(group.last().unwrap().id.clone());
+                    s.local_models = Some(sb_core::api::ApiModels {
+                        models: (0..25)
+                            .map(|i| sb_core::api::ApiModel { id: format!("m{i}"), ..Default::default() })
+                            .collect(),
+                        ..Default::default()
+                    });
+                    s.model = "m24".into();
+                    s.acct_scroll.set_offset(Default::default());
+                    s.model_scroll.set_offset(Default::default());
+                    cx.notify();
+                    group.len() // one heading before the first account
                 });
-                s.model = "m24".into();
-                s.acct_scroll.set_offset(Default::default());
-                s.model_scroll.set_offset(Default::default());
-                cx.notify();
-                group.len() // one heading before the first account
-            });
-            v.run_until_parked();
-            let trigger = v.debug_bounds("start-switcher").unwrap();
-            v.simulate_click(trigger.center(), Default::default());
-            v.run_until_parked();
-            let panel = v.debug_bounds("start-switcher-menu").unwrap();
-            assert!(panel.top() >= v.debug_bounds("start-switcher").unwrap().bottom() - px(1.));
-            assert!(panel.bottom() <= px(640. - MENU_MARGIN + 1.));
-            assert!(panel.left() >= px(0.) && panel.right() <= px(800.));
-            sheet.read_with(v, |s, _| {
-                for (handle, at) in [(&s.acct_scroll, index), (&s.model_scroll, 25)] {
-                    let (bounds, off) = (handle.bounds(), handle.offset().y);
-                    let row = handle.bounds_for_item(at).unwrap();
-                    assert!(handle.max_offset().y > px(0.) && off < px(0.));
-                    assert!(bounds.top() >= px(s.switch_bottom.get()));
-                    assert!(bounds.bottom() <= px(640. - MENU_MARGIN + 1.));
-                    assert!(row.top() + off >= bounds.top() - px(1.));
-                    assert!(row.bottom() + off <= bounds.bottom() + px(1.));
-                }
-            });
-            sheet.update_in(v, |s, _, cx| s.shot_switcher("", cx));
-            v.run_until_parked();
+                v.run_until_parked();
+                let trigger = v.debug_bounds("start-switcher").unwrap();
+                v.simulate_click(trigger.center(), Default::default());
+                v.run_until_parked();
+                let panel = v.debug_bounds("start-switcher-menu").unwrap();
+                assert!(panel.top() >= v.debug_bounds("start-switcher").unwrap().bottom() - px(1.));
+                assert!(panel.bottom() <= px(height - MENU_MARGIN + 1.));
+                assert!(panel.left() >= px(0.) && panel.right() <= px(width));
+                sheet.read_with(v, |s, _| {
+                    for (handle, at) in [(&s.acct_scroll, index), (&s.model_scroll, 25)] {
+                        let (bounds, off) = (handle.bounds(), handle.offset().y);
+                        let row = handle.bounds_for_item(at).unwrap();
+                        assert!(handle.max_offset().y > px(0.) && off < px(0.));
+                        assert!(bounds.top() >= px(s.switch_bottom.get()));
+                        assert!(bounds.bottom() <= px(height - MENU_MARGIN + 1.));
+                        assert!(row.top() + off >= bounds.top() - px(1.));
+                        assert!(row.bottom() + off <= bounds.bottom() + px(1.));
+                    }
+                });
+                sheet.update_in(v, |s, _, cx| s.shot_switcher("", cx));
+                v.run_until_parked();
+            }
         }
         cx.update(|_| {});
     }

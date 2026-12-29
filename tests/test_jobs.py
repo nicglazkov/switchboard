@@ -901,6 +901,12 @@ class MessageByFileTest(JobBase):
         self.assertIn('current request', ctx)
         self.assertNotIn('fresh session', ctx, 'a plain first message is not a handoff')
 
+    def test_windows_seed_keeps_the_first_indent_and_final_newline(self):
+        code = '    if ready:\n\tprint("two  spaces")\n\n'
+        stub = self.sb.prompt_for_argv('[switchboard:0123456789ab] ' + code, NOW, exe='claude.cmd')
+        self.assertEqual(self.sb.seed_take('0123456789ab', 'msg')[0], code)
+        self.assertNotIn(code, stub)
+
     def test_a_very_long_message_is_read_from_its_file(self):
         said = 'word ' * 30_000
         self.sb.ARG_MAX = 24_000  # as on Windows

@@ -189,6 +189,11 @@ class FailoverTests(unittest.TestCase):
         self.assertNotIn('private', str(point))
         self.assertFalse(point['safe_to_repeat'])
         self.assertEqual(sum(req['verb'] == 'ws_snapshot' for _, req in self.calls), 1)
+        self.state['laptop']['online'] = False
+        self.fo.carry_on(dict(machine='laptop', sid=SID1))
+        applied, = [r for _, r in self.calls if r['verb'] == 'ws_apply']
+        self.assertEqual(applied['bundle_b64'], 'QkFTRTY0')
+        self.assertEqual(sum(r['verb'] == 'start' for _, r in self.calls), 1)
 
     def test_cut_or_full_disk_keeps_the_previous_point_and_stops_auto(self):
         from unittest.mock import patch
@@ -415,6 +420,8 @@ class FailoverTests(unittest.TestCase):
         self.fo.carry_on(dict(machine='laptop', sid=SID1))
         apply, = [r for _, r in self.calls if r['verb'] == 'ws_apply']
         self.assertTrue(apply['standalone'])
+        self.assertEqual(apply['bundle_b64'], 'QkFTRTY0')
+        self.assertEqual(sum(r['verb'] == 'start' for _, r in self.calls), 1)
         self.assertFalse(self.fo.data['releases'])
 
     def test_lost_apply_releases_guard_after_restart_without_starting(self):

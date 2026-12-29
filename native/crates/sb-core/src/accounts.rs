@@ -993,15 +993,29 @@ impl Account {
     /// The folder this account is tied to that holds `folder` (the folder itself or one above it): its length, so
     /// the closest tie wins.
     pub fn tie_len(&self, folder: &str) -> Option<usize> {
+        // Compare Windows paths like the remote helper, even on a Mac or Linux desktop.
+        let windows = |s: &str| {
+            let s = s.trim();
+            matches!(s.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..])
+                || s.starts_with(r"\\")
+                || s.starts_with("//")
+        };
         let f = norm_folder(folder);
         if f.is_empty() {
             return None;
         }
+        let folded = f.to_lowercase();
         self.folders
             .iter()
-            .map(|x| norm_folder(x))
-            .filter(|x| !x.is_empty() && (f == *x || f.starts_with(&format!("{x}/"))))
-            .map(|x| x.len())
+            .filter_map(|x| {
+                let (path, parent) = if windows(folder) || windows(x) {
+                    (&folded, norm_folder(x).to_lowercase())
+                } else {
+                    (&f, norm_folder(x))
+                };
+                (!parent.is_empty() && (path == &parent || path.starts_with(&format!("{parent}/"))))
+                    .then_some(parent.len())
+            })
             .max()
     }
     pub fn tied_to(&self, folder: &str) -> bool {
@@ -1158,6 +1172,10 @@ pub fn build(src: &Sources, now: f64) -> Vec<Account> {
 fn build_rows(src: &Sources, now: f64, reading: bool) -> Vec<(Account, Option<String>)> {
     // id -> (merged row, [(machine, label, state)])
     let mut rows: Vec<(ApiAccountRow, Vec<OnMachine>)> = Vec::new();
+    // The picker groups by ID. Usage can split one ID by provider and sign-in.
+    // Keep first-seen order without rescanning a fleet on every insert.
+    let mut picker_rows = std::collections::HashMap::<String, usize>::new();
+    let mut positions = std::collections::HashMap::<(usize, String), usize>::new();
     let mut add = |machine: &str, label: &str, r: &ApiAccountRow| {
         let id = if r.id.trim().is_empty() { DEFAULT_ID.to_string() } else { r.id.trim().to_string() };
         let on = OnMachine {
@@ -1167,19 +1185,25 @@ fn build_rows(src: &Sources, now: f64, reading: bool) -> Vec<(Account, Option<St
             folders: r.folders.clone(),
         };
         let provider = Agent::known(r.agent.as_deref());
-        match rows.iter_mut().find(|(x, ms)| {
-            x.id == id
-                && (!reading
-                    || (Agent::known(x.agent.as_deref()) == provider
-                        && (ms[0].machine == machine
-                            || (provider != Some(Agent::Codex)
-                                && id != DEFAULT_ID
-                                && x.auth.as_deref() == Some("api_key")
-                                && r.auth.as_deref() == Some("api_key")))))
-        }) {
-            Some((x, ms)) => {
+        let index = if reading {
+            rows.iter().position(|(x, ms)| {
+                x.id == id
+                    && Agent::known(x.agent.as_deref()) == provider
+                    && (ms[0].machine == machine
+                        || (provider != Some(Agent::Codex)
+                            && id != DEFAULT_ID
+                            && x.auth.as_deref() == Some("api_key")
+                            && r.auth.as_deref() == Some("api_key")))
+            })
+        } else {
+            picker_rows.get(&id).copied()
+        };
+        let key = (index.unwrap_or(rows.len()), machine.to_string());
+        match index {
+            Some(i) => {
+                let (x, ms) = &mut rows[i];
                 merge(x, r);
-                match ms.iter_mut().find(|m| m.machine == machine) {
+                match positions.get(&key).and_then(|j| ms.get_mut(*j)) {
                     Some(m) => {
                         if m.state == State::Unknown {
                             m.state = on.state;
@@ -1190,11 +1214,18 @@ fn build_rows(src: &Sources, now: f64, reading: bool) -> Vec<(Account, Option<St
                             }
                         }
                     }
-                    None => ms.push(on),
+                    None => {
+                        positions.insert(key, ms.len());
+                        ms.push(on);
+                    }
                 }
             }
             None => {
                 let mut x = r.clone();
+                if !reading {
+                    picker_rows.insert(id.clone(), rows.len());
+                }
+                positions.insert(key, 0);
                 x.id = id;
                 rows.push((x, vec![on]));
             }
@@ -1961,7 +1992,8 @@ pub fn count_words(n: usize) -> String {
 
 /// The profile a New chat in `folder` opens on: the account tied to it, if any.
 pub fn tied<'a>(accts: &'a [Account], folder: &str) -> Option<&'a Account> {
-    accts.iter().filter_map(|a| a.tie_len(folder).map(|n| (n, a))).max_by_key(|(n, _)| *n).map(|(_, a)| a)
+    // max_by_key keeps the last equal match. The helper keeps the first.
+    accts.iter().rev().filter_map(|a| a.tie_len(folder).map(|n| (n, a))).max_by_key(|(n, _)| *n).map(|(_, a)| a)
 }
 
 /// A usage report's plan, for the default account when there is no report yet.
@@ -2059,6 +2091,34 @@ mod tests {
         assert_eq!(c.body, ChipBody::Windows);
         assert!(c.others.is_empty(), "one account: nothing beside it");
         assert!(!a[0].default_tag(), "a default named Default needs no tag");
+    }
+
+    #[test]
+    fn reconnect_resolves_equal_labels_only_inside_the_current_scope() {
+        let directory = |prefix: &str, count: usize| {
+            let fleet: Vec<_> = (0..count)
+                .map(|n| {
+                    machine(
+                        &format!("{prefix}{n}"),
+                        json!([
+                            {"id":format!("{prefix}-work"),"name":"Work","signed_in":true}
+                        ]),
+                    )
+                })
+                .collect();
+            build_from(&fleet, None)
+        };
+        let first = directory("a", 3000);
+        let picked = start_account(&first, Some("a-work"), None).unwrap();
+        assert_eq!(picked.machines.len(), 3000);
+        let second = directory("b", 3);
+        let next = start_account(&second, Some(&picked.id), None).unwrap();
+        assert!(next.default, "a missing ID must not pick a namesake");
+        let next = start_account(&second, Some("b-work"), None).unwrap();
+        assert_eq!(next.id, "b-work");
+        assert!(next.machines.iter().all(|m| m.machine.starts_with('b')));
+        let back = directory("a", 1);
+        assert_eq!(start_account(&back, Some("a-work"), None).unwrap().machines.len(), 1);
     }
 
     #[test]
@@ -2431,6 +2491,20 @@ mod tests {
         assert_eq!(Color::parse(Some("junk"), false), Color::Named(5));
         assert_eq!(Color::Named(1).hex(), "#6b4fd8");
         assert_eq!(Color::Named(1).rgb(true), 0xA893FF);
+    }
+
+    #[test]
+    fn folder_case_follows_the_chosen_computer() {
+        let rows = machine("desk", json!([{"id":"work","name":"Work","folders":[r"D:\Code\Tools"]}]));
+        let list = build_from(&[rows], None);
+        assert_eq!(tied(&list, "d:/code/TOOLS/src").map(|a| a.id.as_str()), Some("work"));
+        assert!(tied(&list, "d:/code/toolset").is_none());
+        let mut local = list.iter().find(|a| a.id == "work").unwrap().clone();
+        let mut second = local.clone();
+        second.id = "other".into();
+        assert_eq!(tied(&[local.clone(), second], "D:/Code/Tools").unwrap().id, "work");
+        local.folders = vec!["/work/Tools".into()];
+        assert!(!local.tied_to("/work/tools/src"));
     }
 
     #[test]

@@ -1150,9 +1150,10 @@ mod tests {
 
         // the first address goes nowhere, the second refuses: the third, which works, is reached
         let good = TcpListener::bind("127.0.0.1:0").unwrap();
-        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
-        let refused = closed.local_addr().unwrap();
-        drop(closed);
+        // Reserve the port without listening so a parallel test cannot claim it.
+        let closed = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        closed.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into()).unwrap();
+        let refused = closed.local_addr().unwrap().as_socket().unwrap();
         let start = Instant::now();
         let got = smol::block_on(dial_any(&[v4(9), refused, good.local_addr().unwrap()]));
         let got = got.expect("the working address connects");

@@ -403,6 +403,8 @@ class HandoverServerTest(unittest.TestCase):
         self.assertEqual(r['recommended'], 'summary')
         self.assertFalse(r['choices'][1]['available'])
         self.assertIn('too long', r['choices'][1]['reason'])
+        self.assertIn('room for replies', r['choices'][1]['reason'])
+        self.assertNotIn('over its', r['choices'][1]['reason'])
 
     def test_handover_mode_whole_rejected_on_older_helper(self):
         app = self.app()
@@ -553,6 +555,13 @@ class ContinueMoveServerTest(unittest.TestCase):
         self.assertEqual(j['state'], 'error')
         self.assertIn('unchanged and usable', j['error'])
         self.assertEqual(m.got('supersede'), [], 'old chat is never superseded on failure')
+        self.assertFalse(m.got('stop'))
+        app.fleet.poll()
+        source = next(row for row in app.sessions()['machines'] if row['name'] == 'desk')
+        self.assertEqual([row['sid'] for row in source['sessions'] if row['sid'] == SID], [SID])
+        self.assertTrue(app.post('/api/continue', dict(machine='desk', sid=SID, to='tower',
+                                                       folder='moved', preview=True))['choices'])
+        self.assertEqual(len(m.got('import_chat')), 1)
 
     def test_continue_lost_answer_never_starts_twice(self):
         app, m = self.setup_pair(lost_import=1)

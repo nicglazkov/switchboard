@@ -450,7 +450,7 @@ class WorkspaceSnapshotTests(unittest.TestCase):
         (src / 'local.txt').write_bytes(b'only in this commit')
         _git(src, 'add', 'local.txt')
         _git(src, 'commit', '-m', 'local change')
-        payload = bytes(range(256)) * 4096
+        payload = os.urandom(3 << 20)  # A repetitive buffer compresses to a tiny transfer.
         (src / 'large.bin').write_bytes(payload)
         (src / 'keep.txt').write_text('in progress')
         original = _tree_digest(src)
@@ -463,6 +463,7 @@ class WorkspaceSnapshotTests(unittest.TestCase):
                 return sb.rpc(req, 0)
             body.update(req)
             encoded = req['bundle_b64']
+            self.assertGreater(len(encoded), 3 << 20)
             partial = sb.rpc(dict(req, bundle_b64=encoded[:len(encoded) // 8 * 4]), 0)
             self.assertFalse(partial['ok'])
             raise ConnectionError('connection lost during transfer')
@@ -480,6 +481,7 @@ class WorkspaceSnapshotTests(unittest.TestCase):
         self.assertEqual(_git(dst, 'worktree', 'list', '--porcelain').count('worktree '), 2)
         self.assertEqual((Path(first['path']) / 'keep.txt').read_text(), 'in progress')
         self.assertEqual((Path(first['path']) / 'large.bin').read_bytes(), payload)
+        self.assertEqual(_tree_digest(src), original)
         self.assertEqual((Path(first['path']) / 'local.txt').read_bytes(), b'only in this commit')
         self.assertEqual(_git(Path(first['path']), 'rev-parse', 'HEAD'), _git(src, 'rev-parse', 'HEAD'))
         self.assertEqual(_git(Path(first['path']), 'status', '--porcelain'), _git(src, 'status', '--porcelain'))

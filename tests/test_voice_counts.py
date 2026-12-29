@@ -209,8 +209,36 @@ class CountedCalls(unittest.TestCase):
         b.job = lambda *args: dict(machine='desk', sid='fresh', state='done')
         token = self.announcement(say(b, 'Check on Windy'))
         watch = say(b, 'yes', token, auto=True)
+        self.assertTrue(watch.get('started') and watch.get('watch'))
         b.rows.append(dict(title='Windy', sid='fresh', status='busy'))
         self.assertEqual(say(b, '', watch['ticket'])['focus']['sid'], 'fresh')
+
+    def test_live_call_gets_the_finished_start_before_the_row(self):
+        b = setup()
+        starts = []
+
+        def start(*args, **kw):
+            starts.append(True)
+            return dict(ok=True, job='new')
+
+        b.post = start
+        b.job = lambda *args: dict(machine='desk', sid='fresh', state='done')
+        ticket = self.announcement(say(b, 'Check on Windy'))
+        watch = say(b, 'yes', ticket, auto=True)
+        result = say(b, '', watch['ticket'], live=True)
+        self.assertEqual(result.get('focus'), dict(machine='desk', sid='fresh'))
+        self.assertTrue(result.get('started'))
+        self.assertFalse(result.get('watch'))
+        say(b, '', watch['ticket'], live=True)
+        self.assertEqual(len(starts), 1)
+
+    def test_message_job_is_not_a_new_chat(self):
+        b = setup()
+        b.post = lambda *args, **kw: dict(ok=True, job='delivery')
+        ticket = self.announcement(say(b, 'Tell Launch to retry'))
+        watch = say(b, 'yes', ticket, auto=True)
+        self.assertTrue(watch.get('watch'), watch)
+        self.assertFalse(watch.get('started'))
 
     def test_silent_computer_and_failure_poll(self):
         b = setup()

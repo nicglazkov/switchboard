@@ -216,6 +216,10 @@ impl Found {
         new
     }
 
+    fn cached(&self) -> Option<Arc<[Profile]>> {
+        self.get().map(|list| list.shells)
+    }
+
     fn now(&self, look: impl FnOnce() -> Vec<Profile>) -> List {
         self.get().unwrap_or_else(|| {
             self.looked(look());
@@ -244,7 +248,12 @@ impl Found {
 
 static FOUND: Found = Found::new();
 
-/// The shells on this computer. Never waits for another program, so a window can ask for it while it draws.
+/// Menus can draw before the first file search finishes. Never probe PATH while drawing.
+pub fn cached_profiles() -> Option<Arc<[Profile]>> {
+    FOUND.cached()
+}
+
+/// May search the file system on first use.
 pub fn profiles() -> Arc<[Profile]> {
     FOUND.now(look).shells
 }
@@ -470,6 +479,14 @@ mod tests {
         assert_eq!(open(&f, Some("wsl:Ubuntu")), early, "the same tab as before it answered");
         assert_eq!(open(&f, Some("wsl:Gone")).name, "Windows PowerShell");
         assert_eq!(Found::new().to_open(quick, Some("wsl:Ubuntu"), None).unwrap().name, "Windows PowerShell");
+    }
+
+    #[test]
+    fn drawing_a_cold_menu_leaves_discovery_to_the_worker() {
+        let f = Found::new();
+        assert!(f.cached().is_none());
+        assert!(f.looked(Vec::new()));
+        assert!(f.cached().unwrap().is_empty());
     }
 
     #[test]

@@ -172,12 +172,16 @@ pub struct Preview {
 }
 
 impl Preview {
-    /// The recommended available mode ("whole" or "summary"), falling back to the first available choice or "summary".
+    pub fn recommended_mode(&self) -> Option<&str> {
+        self.recommended
+            .as_deref()
+            .filter(|rec| self.choices.iter().any(|c| c.available && c.mode == *rec))
+            .or_else(|| self.choices.iter().find(|c| c.available && c.recommended).map(|c| c.mode.as_str()))
+    }
+
     pub fn default_mode(&self) -> String {
-        if let Some(rec) = &self.recommended
-            && self.choices.iter().any(|c| c.mode == *rec && c.available)
-        {
-            return rec.clone();
+        if let Some(mode) = self.recommended_mode() {
+            return mode.to_owned();
         }
         if let Some(c) = self.choices.iter().find(|c| c.available) {
             return c.mode.clone();
@@ -683,6 +687,9 @@ mod tests {
             "version": null, "action": "install", "command": "get codex"}}}));
         let g = on(&s, "a1").into_iter().find(|g| g.agent == Agent::Codex).unwrap();
         assert!(g.fix.is_none(), "{g:?}");
+        let machine = &s.machines[0];
+        assert!(matches!(crate::setup::codex_there(machine, None),
+            crate::setup::CodexThere::No(why, None) if why.contains("Can't tell")));
         assert!(g.why.as_deref().is_some_and(|w| w.contains("Can't tell") && !w.contains("Install")), "{g:?}");
     }
 
@@ -1078,6 +1085,12 @@ mod tests {
         assert_eq!(p.default_mode(), "whole");
         assert!(p.can_send());
         assert!(p.native_file);
+        let mut top_only = p.clone();
+        top_only.choices[1].recommended = false;
+        assert_eq!(top_only.recommended_mode(), Some("whole"));
+        top_only.choices[1].available = false;
+        assert_eq!(top_only.recommended_mode(), None);
+        assert_eq!(top_only.default_mode(), "summary");
         assert_eq!(p.uncommitted, Some(2.0));
 
         let blocked = r#"{
@@ -1109,6 +1122,7 @@ mod tests {
             }
         }"#;
         let p3: Preview = serde_json::from_str(with_work).unwrap();
+        assert_eq!(p3.default_mode(), "whole", "recommendation only on the choice");
         let w = p3.work.as_ref().unwrap();
         assert!(w.supported && w.can_carry && w.dirty);
         assert_eq!(w.counts_line(), "1 staged, 2 changed, 1 new.");

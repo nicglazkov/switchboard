@@ -123,6 +123,34 @@ esac""")
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual((self.home / 'stopped').read_text().strip(), other.name)
 
+    def test_retry_after_second_launch_agent_fails_skips_the_one_already_stopped(self):
+        self.shim('uname', 'echo Darwin')
+        agents = self.home / 'Library/LaunchAgents'
+        agents.mkdir(parents=True)
+        for part in ('server', 'hub', 'downloads'):
+            (agents / f'com.switchboard.{part}.plist').touch()
+        self.shim('launchctl', """
+label=${2##*/}
+case "$1" in
+  print)
+    [ ! -f "$HOME/$label.stopped" ] || exit 113
+    echo " path = $HOME/Library/LaunchAgents/$label.plist" ;;
+  bootout)
+    if [ "$label" = com.switchboard.hub ] && [ ! -f "$HOME/retry" ]; then exit 1; fi
+    echo "$label" >> "$HOME/stopped"
+    touch "$HOME/$label.stopped" ;;
+esac""")
+        self.assertNotEqual(self.invoke('switchboard', 'stop-setup', 'launchd').returncode, 0)
+        log = self.home / 'stopped'
+        self.assertEqual(log.read_text().splitlines(), ['com.switchboard.server'])
+        (self.home / 'retry').touch()
+        for _ in range(2):
+            result = self.invoke('switchboard', 'stop-setup', 'launchd')
+            self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(log.read_text().splitlines(),
+                         ['com.switchboard.server', 'com.switchboard.hub', 'com.switchboard.downloads'])
+        self.assertEqual(self.helper.read_text(), 'print("old helper ran")\n')
+
     def test_undo_cannot_stop_a_reused_plain_pid(self):
         run = self.home / '.local/share/switchboard/run'
         run.mkdir(parents=True)

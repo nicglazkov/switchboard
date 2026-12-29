@@ -548,6 +548,9 @@ class ClearTest(Base):
         self.assertEqual(self.app.post('/api/alerts', {'dismiss': a['id']}), {'ok': True, 'dismissed': 0}, 'a second device')
         self.look(20, asks())
         self.assertEqual((self.told(), self.app.sessions()['alerts']), ([], []), 'it does not come back')
+        self.app = self.make()
+        self.look(30, asks())
+        self.assertEqual((self.told(), self.app.sessions()['alerts']), ([], []), 'still dismissed on reconnect')
         with self.assertRaises(server.HttpError):
             self.app.post('/api/alerts', {})
 
@@ -840,6 +843,14 @@ class ChatNotifyTest(Base):
         app.post('/api/prefs', {'notify': {'finished': True}}, self.APP)
         app2 = self.make()
         self.assertFalse(app2.prefs()['chat_notify'])
+        self.assertFalse(app2.prefs()['sub_notify'])
+        self.app = app2
+        self.app.feat.subs._link(f'desk/{SID_B}', dict(machine='desk', sid=SID_A, by='chat', at=self.now[0]))
+        parent = s(sid=SID_A, status='idle', title='Parent')
+        child = asks(sid=SID_B, title='Sub')
+        self.look(0, parent, child)
+        self.look(15, parent, child)
+        self.assertEqual(self.app.alerts.listed(), [])
         self.assertFalse(app2.prefs()['notify']['jobs'])
         self.assertTrue(app2.prefs()['notify']['finished'])
 

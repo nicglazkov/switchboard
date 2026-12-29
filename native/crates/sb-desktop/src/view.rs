@@ -1895,12 +1895,25 @@ impl BoardView {
         self.menu = None;
         self.add_open = false;
         self.cont_open = None;
-        let p = {
-            let app = self.app.read(cx);
-            let saved = id.or(app.settings.term_profile.as_deref());
-            sb_core::term::shells::to_open(saved)
-        };
-        let Some(p) = p else { return };
+        use sb_core::term::shells;
+        let saved = id.or(self.app.read(cx).settings.term_profile.as_deref());
+        if shells::cached_profiles().is_none() {
+            // The first PATH search can block on a disconnected drive.
+            let saved = saved.map(str::to_owned);
+            cx.spawn(async move |this, cx| {
+                let profile = cx.background_executor().spawn(async move { shells::to_open(saved.as_deref()) }).await;
+                let _ = this.update(cx, |view, cx| {
+                    cx.refresh_windows();
+                    if let Some(p) = profile {
+                        let tab = cx.new(|cx| TermTab::new(Start::Local(p), cx));
+                        view.add_tab(tab, cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        let Some(p) = shells::to_open(saved) else { return };
         let tab = cx.new(|cx| TermTab::new(Start::Local(p), cx));
         self.add_tab(tab, cx);
     }
@@ -4629,7 +4642,7 @@ impl BoardView {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(if ch.available { t.ink } else { t.dim }),
                                     )
-                                    .when(ch.recommended, |d| {
+                                    .when(p.recommended_mode() == Some(ch.mode.as_str()), |d| {
                                         d.child(
                                             div()
                                                 .px(px(6.))

@@ -2,6 +2,7 @@
 """Switchboard machine agent: status line, hooks, handoffs, installer. Stdlib only."""
 import datetime as _dt
 import errno
+from functools import lru_cache
 import io
 import json
 import math
@@ -11932,9 +11933,13 @@ def rpc(req, now, agents=None):
         if not isinstance(req, dict) or not isinstance(req.get('verb'), str):
             raise ValueError('request must be a JSON object with a verb')
         verb = req['verb']
+        get_agents = (lambda: norm_agents(agents)) if agents is not None else claude_agents
+        if verb == 'busy_send':
+            sid = _need_sid(req)
+            check_message_pictures(req, now)
+            return dict(ok=True, delivery=_busy_send(sid, req.get('text'), get_agents))
         if verb in ('start', 'resume', 'say', 'answer', 'fresh'):
             check_message_pictures(req, now)
-        get_agents = (lambda: norm_agents(agents)) if agents is not None else claude_agents
         if verb == 'voice_plan':
             try:
                 return voice_plan_rpc(req)
@@ -12319,6 +12324,312 @@ def attach_env(account=None):
     if not IS_WIN and not env.get('LANG', '').lower().endswith(('utf-8', 'utf8')):
         env['LANG'] = 'en_US.UTF-8'
     return env
+
+
+_ATTACH_ESCAPE = re.compile(r'\x1b(?:\[([0-?]*)([ -/]*)([@-~])|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]+[0-~]|[0-Z\\^-~])')
+
+
+class _AttachScreen:
+    """Only the visible rows of our own 200 by 50 attach. Claude redraws in place."""
+    def __init__(self):
+        import codecs
+        self.decode = codecs.getincrementaldecoder('utf8')('replace')
+        self.rows = [''] * 50
+        self.x = self.y = 0
+        self.pending = ''
+        self.paste = self.painting = False
+
+    def feed(self, data):
+        import unicodedata
+        s = self.pending + self.decode.decode(data)
+        self.pending = ''
+        i = 0
+        while i < len(s):
+            ch = s[i]
+            if ch == '\x1b':
+                m = _ATTACH_ESCAPE.match(s, i)
+                if not m:
+                    self.pending = s[i:]
+                    break
+                i = m.end()
+                args, op = m[1], m[3]
+                if op is not None:
+                    self.control(args, op)
+                continue
+            i += 1
+            if ch == '\r':
+                self.x = 0
+            elif ch == '\n':
+                self.down()
+            elif ch == '\b':
+                self.x = max(0, self.x - 1)
+            elif ch >= ' ' and not unicodedata.combining(ch):
+                if self.x >= 200:
+                    self.x = 0
+                    self.down()
+                line = self.rows[self.y].ljust(self.x)
+                cell = ch + (' ' if unicodedata.east_asian_width(ch) in ('F', 'W') else '')
+                self.rows[self.y] = line[:self.x] + cell + line[self.x + len(cell):]
+                self.x += len(cell)
+
+    def down(self):
+        if self.y == 49:
+            self.rows.pop(0)
+            self.rows.append('')
+        else:
+            self.y += 1
+
+    def control(self, args, op):
+        if op in 'hl':
+            if args == '?2004':
+                self.paste = op == 'h'
+            if args == '?2026':
+                self.painting = op == 'h'
+            if args == '?1049':
+                self.rows = [''] * 50
+                self.x = self.y = 0
+            return
+        if op not in 'HfABCDEFGdJKX':
+            return
+        parts = [int(x or 0) for x in args.split(';')]
+        n = parts[0] or 1
+        if op in 'Hf':
+            self.y, self.x = n - 1, (parts[1] or 1) - 1 if len(parts) > 1 else 0
+        elif op == 'G':
+            self.x = n - 1
+        elif op == 'd':
+            self.y = n - 1
+        elif op in 'ABCDEF':
+            self.y += n if op in 'BE' else -n if op in 'AF' else 0
+            self.x += n if op == 'C' else -n if op == 'D' else 0
+            if op in 'EF':
+                self.x = 0
+        else:
+            line = self.rows[self.y]
+            if op == 'X':
+                self.rows[self.y] = line[:self.x] + ' ' * min(200, n) + line[self.x + n:]
+            elif parts[0] == 0:
+                self.rows[self.y] = line[:self.x]
+                if op == 'J':
+                    self.rows[self.y+1:] = [''] * (49 - self.y)
+            elif parts[0] == 1:
+                self.rows[self.y] = ' ' * (self.x + 1) + line[self.x+1:]
+                if op == 'J':
+                    self.rows[:self.y] = [''] * self.y
+            elif parts[0] == 2:
+                if op == 'J':
+                    self.rows = [''] * 50
+                else:
+                    self.rows[self.y] = ''
+        self.x, self.y = max(0, min(199, self.x)), max(0, min(49, self.y))
+
+    def box(self):
+        # Match the Claude frames in sb-core/term/textbox.rs. A choice mark alone
+        # is not a prompt. Require bracketed paste and a completed redraw too.
+        if not self.paste or self.painting or self.pending or self.decode.getstate()[0]:
+            return None
+        for i in range(len(self.rows) - 1, 0, -1):
+            row, above = self.rows[i].strip(), self.rows[i-1].strip()
+            framed = above.startswith('╭─') and row.startswith('│')
+            if framed:
+                row = row[1:].rstrip().removesuffix('│').strip()
+            if not row.startswith('>' if framed else '❯'):
+                continue
+            if not framed and not (above.startswith('────') or above.endswith(' ─')):
+                return None
+            content = [row[1:].strip()]
+            for end in range(i + 1, len(self.rows)):
+                line = self.rows[end].strip()
+                if line.startswith('╰─' if framed else '────'):
+                    break
+                if framed and not line.startswith('│'):
+                    return None
+                content.append(line[1:].removesuffix('│').strip() if framed else line)
+            else:
+                return None
+            below = [r for r in self.rows[end + 1:] if r.strip().strip('─')]
+            if any(not r.startswith(' ') or r.strip().startswith(('❯', '>', '!', '│', '╭'))
+                   or re.search(r'enter to|esc to (cancel|close|go back)', r, re.I) for r in below):
+                return None
+            if (len(below) > 3 or not framed and not above.startswith('────')) and not any(
+                    r.strip().startswith(('⏵', '⏸')) for r in below[-2:]):
+                return None
+            value = '\n'.join(content).strip()
+            if value == 'Press up to edit queued messages':
+                return ''  # Claude's own grey hint, not a draft
+            return None if re.match(r'!|\d+[.)]', value) else value
+        return None
+
+
+def _attach_question(sid):
+    unread = []
+    return bool(gate_opens(time.time(), sid, unread) or unread)
+
+
+def _attach_submit(sid, text, transcript, screen, write, entering, clock=time.monotonic):
+    """Only an explicit pre-Enter failure can return to the ordinary queue."""
+    if screen(5, initial=True) != '' or _attach_question(sid):
+        return 'queue'
+    write(b'\x1b[200~' + text.replace('\n', '\r').encode('utf-8') + b'\x1b[201~')
+    shown = screen(3, filled=True)
+    # Claude folds long pastes into a numbered chip and wraps other lines.
+    if not shown or (''.join(shown.split()) != ''.join(text.split())
+                     and not re.fullmatch(r'\[Pasted text #\d+[^\]]*\]', shown)):
+        return 'queue'
+    if _attach_question(sid):
+        return 'queue'
+    transcript.seek(0, 2)
+    entering()
+    write(b'\r')
+    # The box can show a hint after Enter, so only the transcript counts. Never accept an earlier
+    # occurrence of the same words, or a tool echo.
+    until = clock() + 7
+    pending = b''
+    while True:
+        lines = (pending + transcript.read(65536)).split(b'\n')
+        pending = lines.pop()
+        for line in lines:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(record, dict) or record.get('sessionId', sid) != sid:
+                continue
+            if record.get('type') == 'user' and _is_real_user(record):
+                words = _text_of(_msg(record).get('content'))
+                if text.strip() in (words.strip(), PASTE_TAG_RE.sub('', words).strip()):
+                    return 'sent'
+            if record.get('type') == 'queue-operation' and record.get('operation') == 'enqueue':
+                words = str(record.get('content') or '')
+                if text.strip() in (words.strip(), PASTE_TAG_RE.sub('', words).strip()):
+                    return 'sent'
+        if clock() >= until:
+            return 'unclear'
+        if not lines:
+            screen(0.05)  # keeps its output flowing meanwhile
+
+
+def _attach_worker():
+    """Disposable process. Its lifetime bounds even a blocked terminal write.
+    Only this viewer is detached. Never send Ctrl+C, Escape or /exit."""
+    import queue, select
+    sid, bg, text, path = json.load(sys.stdin)
+    argv = attach_argv(bg)
+    child = None
+    if IS_WIN:
+        reader, writer, _, _ = _win_codex_console(argv)
+    else:
+        import pty, fcntl, termios, struct
+        reader, slave = pty.openpty()
+        writer = reader
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 50, 200, 0, 0))
+        # This dedicated process has no threads yet. Give attach its own controlling
+        # terminal as well as a tty on each standard stream.
+        def own_terminal():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        child = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave, preexec_fn=own_terminal)
+        os.close(slave)
+    chunks = queue.Queue(16)
+    view = _AttachScreen()
+
+    over = threading.Event()
+
+    def read():
+        try:
+            while not over.is_set():
+                if child:
+                    # On a Mac, closing a terminal that a thread is still reading waits forever.
+                    if not select.select([reader], [], [], 0.1)[0]:
+                        continue
+                part = os.read(reader, 65536)
+                if not part:
+                    break
+                while not over.is_set():
+                    try:
+                        chunks.put(part, timeout=0.1)
+                        break
+                    except queue.Full:
+                        pass
+        except OSError:
+            pass  # closing a Unix PTY can report EIO instead of EOF
+        if not over.is_set():
+            chunks.put(None)
+
+    def screen(seconds, filled=False, initial=False):
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            try:
+                part = chunks.get(timeout=0.04)
+            except queue.Empty:
+                value = view.box()
+                if value is not None and (initial or bool(value) == filled):
+                    return value
+                continue
+            if part is None:
+                return None
+            view.feed(part)
+        return None
+
+    pump = threading.Thread(target=read, daemon=True)
+    try:
+        pump.start()
+        with open(path, 'rb') as transcript:
+            return _attach_submit(sid, text, transcript, screen, lambda b: _win_codex_input(writer, b),
+                                  lambda: print('enter', flush=True))
+    finally:
+        over.set()
+        if child:
+            pump.join(2)
+        os.close(writer)
+        if child:
+            try:
+                child.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+
+def _busy_send(sid, text, get_agents):
+    if not isinstance(text, str) or not text.strip() or len(text) > 20000 or re.search(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]', text):
+        return 'queue'
+    if re.match(r'[\s\u200b-\u200f\u2060\ufe00-\ufe0f\ufeff]*[!/]', text):
+        return 'queue'  # a menu would open over the box
+    lock = paths()['state'] / ('attach-' + sid + '.lock')
+    if not lock_take(lock, time.time(), 60):
+        return 'queue'
+    try:
+        agents = get_agents()
+        if not agents_known(agents):
+            return 'queue'
+        rows = [a for a in agents if a.get('sessionId') == sid and a.get('status') != 'stopped']
+        if len(rows) != 1:
+            return 'queue'
+        a = rows[0]
+        bg = a.get('id')
+        if (a.get('kind') != 'background' or a.get('status') != 'busy' or a.get('state') == 'blocked'
+                or not isinstance(bg, str) or not TERM_RE.fullmatch('term ' + bg) or _attach_question(sid)):
+            return 'queue'
+        path, _ = find_session(sid)
+        env = attach_env(a.get('account') or bg_account(bg))
+        env['TERM'] = 'xterm-256color'
+        if attached(sid, a, claude_procs()) is not False:
+            return 'queue'
+        try:
+            run = subprocess.run([sys.executable, str(Path(__file__).resolve()), 'busy-attach'],
+                                 input=json.dumps([sid, bg, text, str(path)]).encode(), cwd=str(Path.home()), env=env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=22)
+            lines = run.stdout.splitlines()
+        except subprocess.TimeoutExpired:
+            return 'unclear'  # some platforms lose even flushed output on timeout
+        except OSError:
+            return 'queue'  # the worker could not start
+        if b'enter' in lines:
+            return 'sent' if lines[-1] == b'sent' else 'unclear'
+        return 'queue' if lines == [b'queue'] else 'unclear'
+    finally:
+        lock_drop(lock)
 
 
 TERM_LEFT = 100  # the person left the chat (exit, /exit, the left arrow): the apps close its tab
@@ -13431,12 +13742,39 @@ def _cu_keys(cwd):
     return keys
 
 
+@lru_cache(maxsize=256)
+def _git_walk(real):
+    """Keep the last walk up to the nearest repository in a resident helper.
+    Recheck the markers on each use. A new nested checkout changes which
+    project's settings apply, even when the old top still exists."""
+    previous = None
+
+    def find():
+        nonlocal previous
+        saved = previous
+        if saved is not None:
+            top, below = saved
+            if not any(os.path.lexists(p) for p in below) and (top is None or os.path.lexists(top / '.git')):
+                return top
+        below = []
+        for folder in (real, *real.parents):
+            marker = folder / '.git'
+            if os.path.lexists(marker):
+                previous = (folder, below)
+                return folder
+            below.append(marker)
+        previous = (None, below)
+        return None
+
+    return find
+
+
 def _git_top(cwd):
     """The nearest folder at or above this one that holds a .git, or None. Git isn't asked: a downloaded project's own
     settings (core.worktree) could make it name any other project. A folder opened through a link is looked up where
     it really is, as git does."""
     real = Path(os.path.realpath(cwd))
-    top = next((d for d in (real, *real.parents) if os.path.lexists(d / '.git')), None)
+    top = _git_walk(real)()
     if top is not None and _net_host(top):  # a drive letter for a share: Claude Code knows the folder by the letter
         for d in (Path(cwd), *Path(cwd).parents):
             if not _net_host(d) and os.path.lexists(d / '.git') and os.path.samefile(d, top):
@@ -13827,7 +14165,8 @@ def prompt_for_argv(prompt, now, exe=None):
     if size <= (ARG_MAX_SHIM if shim else ARG_MAX) and not (shim and CMD_UNSAFE_RE.search(prompt)):
         return prompt
     m = SEED_RE.match(prompt)
-    seed_id, body = (m.group(1), prompt[m.end():].strip()) if m else (os.urandom(6).hex(), prompt)
+    # The marker adds one space. Any further indentation belongs to the pasted text.
+    seed_id, body = (m.group(1), prompt[m.end():].removeprefix(' ')) if m else (os.urandom(6).hex(), prompt)
     _jput_text(paths_q()['seeds'] / f'{seed_id}.msg.md', body)
     return f'[switchboard:{seed_id}] {SEED_STUB}'
 
@@ -18489,7 +18828,7 @@ def agents_and_styles():
     return {'agents': agents, 'styles': styles}
 
 
-AGENT_FEATURES = ('list_changes', 'keep_awake', 'places', 'setup', 'flags', 'ping', 'cleanup', 'browse', 'rename', 'summary', 'files', 'upload', 'busy', 'relaunch', 'tail', 'compact', 'mcp', 'root_dirs',
+AGENT_FEATURES = ('busy_send', 'list_changes', 'keep_awake', 'places', 'setup', 'flags', 'ping', 'cleanup', 'browse', 'rename', 'summary', 'files', 'upload', 'busy', 'relaunch', 'tail', 'compact', 'mcp', 'root_dirs',
                   'library', 'budget_stop', 'tools_auto', 'computer_use', 'stop_if_idle', 'wake_check',
                   'account_usage', 'agy_refresh', 'compact_at', 'projects', 'spend', 'transcript', 'subagents',
                   'stop_notes', 'proc_by', 'sched_check', 'accounts', 'codex', 'settings_flags', 'fork', 'codex_fork', 'codex_restart_approval', 'endpoints',
@@ -24518,7 +24857,7 @@ def _voice_address(secret):
 def voice_plan_worker():
     # RPC processes come and go. Keep just this one isolated child for the lease.
     from multiprocessing.connection import Listener
-    import queue
+    import queue, select
     secret = json.load(sys.stdin)
     expires = time.monotonic() + 60
     requests = queue.Queue(maxsize=1)
@@ -41715,6 +42054,13 @@ def main(argv):
                 return 127
         if cmd in ('codex-run', 'acp-run'):
             chat_scope('codex' if cmd == 'codex-run' else 'keeper')
+        if cmd == 'busy-attach':
+            try:
+                outcome = _attach_worker()
+            except Exception:
+                outcome = 'queue'  # an earlier flushed Enter marker still wins
+            print(outcome, flush=True)
+            return 0
         if cmd == 'voice-plan-worker':
             voice_plan_worker()
             return 0

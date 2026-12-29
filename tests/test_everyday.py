@@ -51,6 +51,13 @@ class Everyday(unittest.TestCase):
                 patch.object(phones.nodes_mod, 'device_rename'):
             names.rename(dict(rename=device['id'], name='Study'))
             self.assertEqual(names.listed(), {'abcdefgh': 'Study'})
+            # The roster disappears, then a new pairing supplies the original
+            # device name. Only the returning identity gets its saved name.
+            with patch.object(phones.nodes_mod, 'devices', return_value=dict(devices=[])):
+                self.assertIsNone(names.listed())
+            replacement = dict(device, id='ijklmnop')
+            with patch.object(phones.nodes_mod, 'devices', return_value=dict(devices=[replacement, device])):
+                self.assertEqual(names.listed(), {'abcdefgh': 'Study', 'ijklmnop': 'Tablet'})
             with self.assertRaises(ValueError):
                 names.rename(dict(rename='ijklmnop', name='Study'))
 

@@ -119,13 +119,15 @@ impl Pane {
     fn take_base(&mut self, base: String) {
         if self.listed_base.as_deref() != Some(base.as_str()) {
             self.editing = None;
+            self.confirm = None;
+            self.removing = None;
             self.stay_confirm = None;
             self.stay_err = None;
         }
         self.listed_base = Some(base);
     }
 
-    fn rename_base(&self, current: Option<&str>) -> Option<String> {
+    fn listed_at(&self, current: Option<&str>) -> Option<String> {
         let base = self.listed_base.as_deref()?;
         (current == Some(base)).then(|| base.to_string())
     }
@@ -553,17 +555,25 @@ impl SettingsView {
     }
 
     fn devices_remove(&mut self, id: String, here: bool, cx: &mut Context<Self>) {
-        if self.dev.removing.is_some() {
+        if self.dev.removing.is_some() || self.dev.confirm.as_ref() != Some(&id) {
             return;
         }
+        let core = self.app.read(cx).core.clone();
+        let Some(base) = self.dev.listed_at(core.server().as_deref()) else {
+            self.dev.confirm = None;
+            self.devices_load(cx);
+            return;
+        };
         self.dev.removing = Some(id.clone());
         self.dev.error = None;
         cx.notify();
-        let core = self.app.read(cx).core.clone();
         cx.spawn(async move |this, cx| {
-            let id2 = id.clone();
-            let res = cx.background_executor().spawn(async move { core.keys_remove_device(&id2) }).await;
+            let (id2, target) = (id.clone(), base.clone());
+            let res = cx.background_executor().spawn(async move { core.remove_device_at(&target, &id2) }).await;
             let _ = this.update(cx, |v, cx| {
+                if v.dev.listed_base.as_ref() != Some(&base) || v.dev.removing.as_ref() != Some(&id) {
+                    return;
+                }
                 v.dev.removing = None;
                 match res {
                     Ok(()) => {
@@ -1482,6 +1492,7 @@ impl SettingsView {
             )
             .children(r.path.map(|p| div().text_size(crate::ui::font(12.)).text_color(t.faint).child(p)));
         let remove = ui::ghost(t, SharedString::from(format!("dev-rm-{i}")), Some("Remove"), None)
+            .aria_label(format!("Remove {}", r.name))
             .h(crate::ui::font(28.))
             .px(px(8.))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1575,7 +1586,7 @@ impl SettingsView {
                                     let core = v.app.read(cx).core.clone();
                                     let id = id.clone();
                                     let machine = computer.clone();
-                                    let base = v.dev.rename_base(core.server().as_deref());
+                                    let base = v.dev.listed_at(core.server().as_deref());
                                     cx.spawn(async move |this, cx| {
                                         let result = cx
                                         .background_executor()
@@ -1640,6 +1651,7 @@ impl SettingsView {
         let yes = ui::line_btn(t, SharedString::from(format!("dev-rm-yes-{i}")), 30.)
             .text_color(t.bad)
             .when(busy, |d| d.opacity(0.6))
+            .aria_label(format!("Confirm removal of {}", r.name))
             .child(if busy { "Removing".to_string() } else { format!("Remove {}", r.name) })
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.devices_remove(id.clone(), here, cx)));
         let no = ui::ghost(t, SharedString::from(format!("dev-rm-no-{i}")), Some("Cancel"), None)
@@ -2042,12 +2054,15 @@ mod tests {
     #[test]
     fn switching_home_clears_open_rename_and_rejects_stale_base() {
         let mut pane = Pane::default();
-        assert_eq!(pane.rename_base(Some("http://home-a:8130")), None);
+        assert_eq!(pane.listed_at(Some("http://home-a:8130")), None);
         pane.take_base("http://home-a:8130".into());
         pane.editing = Some("dev-1".into());
-        assert_eq!(pane.rename_base(Some("http://home-a:8130")).as_deref(), Some("http://home-a:8130"));
-        assert_eq!(pane.rename_base(Some("http://home-b:8130")), None);
+        pane.confirm = Some("dev-1".into());
+        pane.removing = pane.confirm.clone();
+        assert_eq!(pane.listed_at(Some("http://home-a:8130")).as_deref(), Some("http://home-a:8130"));
+        assert_eq!(pane.listed_at(Some("http://home-b:8130")), None);
         pane.take_base("http://home-b:8130".into());
+        assert!(pane.confirm.is_none() && pane.removing.is_none());
         assert_eq!(pane.editing, None);
     }
 

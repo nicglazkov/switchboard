@@ -232,6 +232,25 @@ class ManageTest(unittest.TestCase):
             text = serverctl.logs('hub', 10)
         self.assertEqual(text.splitlines(), [f'line {i}' for i in range(40, 50)])
 
+    def test_all_three_logs_follow_the_installation_after_rotation(self):
+        parts = ('server', 'hub', 'downloads')
+        for mode in ('launchd', 'plain', 'windows'):
+            with self.subTest(mode=mode), mock.patch.dict(os.environ, SWITCHBOARD_BASE=str(self.d / 'base')), \
+                    mock.patch.multiple(serverctl, HOME=self.d, SHARE=self.d, mode=mock.Mock(return_value=mode)):
+                folder = serverctl.log_folder()
+                folder.mkdir(parents=True, exist_ok=True)
+                for part in parts:
+                    (folder / (part + '.log.1')).write_text((part + ' old\n') * 5000)
+                    (folder / (part + '.log')).write_text(part + '\n')
+                for part in parts:
+                    self.assertEqual(serverctl.logs(part, 10).splitlines(), [part + ' old'] * 9 + [part])
+        with mock.patch.object(serverctl, 'mode', return_value='systemd'), \
+                mock.patch.object(serverctl.subprocess, 'run') as run:
+            for part, unit in zip(parts, ('switchboard', 'switchboard-hub', 'switchboard-downloads')):
+                run.return_value.stdout = part
+                self.assertEqual(serverctl.logs(part), part)
+                self.assertEqual(run.call_args.args[0][3], unit)
+
     def test_a_hub_left_out_on_purpose_is_known_without_asking_it(self):
         with mock.patch.dict(serverctl.os.environ), mock.patch.object(serverctl, '_probe', side_effect=AssertionError('asked')):
             serverctl.os.environ.pop('SWITCHBOARD_HUB_URL', None)

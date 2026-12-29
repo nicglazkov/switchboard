@@ -267,6 +267,36 @@ printf "$FAKE_APP" > "build/ddev/Build/Products/$2-iphoneos/Switchboard.app/Swit
             code, out = self.run_it('pwsh', '-NoProfile', '-File', script)
             self.assertEqual(out.strip() == 'yes', fine, f'{name}: {out}')
 
+    def test_failed_kit_keeps_last_build_and_removes_staging(self):
+        folder = self.tmp / 'artifacts'
+        kit = folder / 'kit'
+        (kit / 'scripts/install').mkdir(parents=True)
+        old = kit / 'scripts/install/install-server.sh'
+        old.write_text('previous')
+        code, out = self.run_it('bash', ROOT / 'native/scripts/server-kit.sh', ROOT, kit,
+                                SB_UPDATE_PUBKEY='invalid')
+        self.assertNotEqual(code, 0, out)
+        self.assertIn('Invalid update public key', out)
+        self.assertEqual(old.read_text(), 'previous')
+        self.assertEqual(list(folder.iterdir()), [kit])
+
+    @unittest.skipUnless((ROOT / 'scripts/agents/release/release.sh').is_file(), 'private release tooling')
+    def test_failed_release_backup_removes_only_its_partial_file(self):
+        text = (ROOT / 'scripts/agents/release/release.sh').read_text()
+        function = text.split('server_backup_step() {', 1)[1].split('\n}', 1)[0]
+        script = """V=1.2.3; SB_SERVER_HOST=standin; SSH=(ssh)
+need() { :; }
+say() { :; }
+run() { bash -c "$3"; }
+server_backup_step() {""" + function + "\n}\nserver_backup_step"
+        other = self.home / 'sb-before-1.2.3.tgz.part'
+        other.write_text('other')
+        self.tool('tar', '#!/bin/sh\necho partial > "$2"\nexit 2\n')
+        code, out = self.run_it('bash', '-c', script, HOME=str(self.home))
+        self.assertEqual(code, 2, out)
+        self.assertEqual(list(self.home.glob('sb-before-*')), [other])
+        self.assertEqual(other.read_text(), 'other')
+
     def test_a_server_kit_never_replaces_another_folder(self):
         code, out = self.run_it('bash', ROOT / 'native/scripts/server-kit.sh', ROOT, self.home / 'Documents')
         self.assertNotEqual(code, 0, out)

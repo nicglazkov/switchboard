@@ -1010,6 +1010,7 @@ class MasterAgentServerTest(unittest.TestCase):
             self.stub.reports[worker['sid']] = 'Include archived books?'
         app.fleet.poll()
         app.feat.master.after_poll()
+        app = self.make(stub=self.stub, state=self.state)
         app.fleet.state['studio']['features'].append('worker_followup')
         workers = app.post('/api/master/tool', dict(auth, do='list'))['workers']
         self.assertEqual(len(workers), 2)
@@ -2148,6 +2149,29 @@ class MasterAgentServerTest(unittest.TestCase):
         self.assertFalse(self.stub.calls_of('stop'))
         with self.assertRaisesRegex(server.HttpError, 'Token limit'):
             app.post('/api/master/tool', dict(start, task='Third'))
+
+    def test_running_worker_finishes_after_deadline_without_new_start(self):
+        app = self.make()
+        job = app.post('/api/master', dict(goal='Review', folder='repo', machine='studio',
+                                           limits=dict(time_s=60)))['job']
+        src = dict(machine='studio', sid=job['master']['sid'])
+        request = {'do': 'start', 'from': src, 'task': 'Check', 'machine': 'studio'}
+        worker = app.post('/api/master/tool', request)['worker']
+        self.assertEqual(worker['state'], 'working')
+        jobs = app.feat.master
+        j = jobs.jobs[job['id']]
+        j['created'] = app.clock() - 61
+        app.fleet.poll()
+        jobs.after_poll()
+        self.assertEqual(j['workers'][worker['id']]['state'], 'working')
+        with self.assertRaisesRegex(server.HttpError, 'Time limit'):
+            app.post('/api/master/tool', dict(request, task='Another check'))
+        self.stub.sessions['studio'][-1]['status'] = 'idle'
+        app.fleet.poll()
+        jobs.after_poll()
+        self.assertEqual(j['workers'][worker['id']]['state'], 'done')
+        self.assertEqual(len(self.stub.calls_of('start')), 2)
+        self.assertFalse(self.stub.calls_of('stop'))
 
     def test_time_includes_pause_and_blocks_new_turns_but_not_stop(self):
         app, j, w, src = self.finished()

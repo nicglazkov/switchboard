@@ -724,6 +724,10 @@ fn standby_note(there: &str) -> String {
     )
 }
 
+const TRIAL_RESTORE: &str = "If you only tried the backup out, turn Switchboard off here. \
+    Then run this on the computer that should stay home: switchboard-node home stay. \
+    If that one has already stepped back, restore a backup there.";
+
 /// `home status | stay | checked | move | backup | restore`: where the home computer is, keeping it here, moving it, a copy of
 /// it, and bringing it back from one.
 pub async fn home_cmd(args: &[String]) -> i32 {
@@ -959,9 +963,7 @@ pub async fn home_cmd(args: &[String]) -> i32 {
                     say!(
                         "If the old home computer still exists, don't start it. If it does start, it stands down on its own once it reaches this one."
                     );
-                    say!(
-                        "If you only tried the backup out, turn Switchboard off here. Then run this on the computer that should stay home: switchboard-node home stay. If that one has already stepped back, restore a backup there."
-                    );
+                    say!("{}", TRIAL_RESTORE);
                     say!("{}", standby_note("this computer"));
                     0
                 }
@@ -1120,6 +1122,13 @@ mod tests {
     use super::*;
     use sb_link::control::{HomeRow, RelayRow};
     use sb_link::paired::{Device, Kind, Via};
+
+    #[test]
+    fn trial_restore_explains_which_computer_to_keep_and_how_to_recover() {
+        assert!(TRIAL_RESTORE.contains("turn Switchboard off here"));
+        assert!(TRIAL_RESTORE.contains("computer that should stay home: switchboard-node home stay"));
+        assert!(TRIAL_RESTORE.contains("already stepped back, restore a backup there"));
+    }
 
     #[test]
     fn a_new_home_computer_is_told_to_start_after_a_restart() {

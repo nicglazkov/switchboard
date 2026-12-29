@@ -2633,6 +2633,20 @@ mod tests {
     }
 
     #[test]
+    fn failed_switch_opens_the_original_on_the_same_computer() {
+        let snap = fleet(
+            r#"{"sid":"new","status":"idle","handover_login_failed":"boss"},{"sid":"boss","status":"stopped"}"#,
+            false,
+        );
+        let original = snap.session("studio:new").unwrap().handover_login_failed.as_deref();
+        assert_eq!(original, Some("studio:boss"));
+        assert!(snap.session(original.unwrap()).unwrap().stopped());
+        assert!(!snap.session("laptop:boss").unwrap().stopped());
+        let recovered = fleet(r#"{"sid":"new","status":"idle"}"#, false);
+        assert!(recovered.session("studio:new").unwrap().handover_login_failed.is_none());
+    }
+
+    #[test]
     fn a_codex_chat_has_no_fresh_start_handoff_or_continue() {
         let snap = fleet(
             &format!(
@@ -2882,6 +2896,12 @@ mod tests {
         assert_eq!(s.wait_line(NOW, None).as_deref(), Some("Waiting 2 days: pick a name"));
         let one = waiting(PARKED + 60.0, None, None);
         assert_eq!(one.wait_line(NOW, None).as_deref(), Some("Waiting 1 day"));
+        let edge = waiting(PARKED, None, None);
+        assert!(edge.needs_you(NOW));
+        assert!(!edge.parked(NOW));
+        let after = waiting(PARKED + 1.0, None, None);
+        assert!(after.parked(NOW));
+        assert!(!after.needs_you(NOW));
         // Just under a day: not yet.
         assert!(!waiting(PARKED - 60.0, None, None).parked(NOW));
 
@@ -3075,11 +3095,12 @@ mod tests {
     #[test]
     fn status_note_is_parsed_and_trimmed() {
         let snap = fleet(
-            r#"{"sid":"x1","title":"Tests","kind":"background","status":"idle","status_note":"  This chat's status isn't followed.  "}"#,
+            r#"{"sid":"x1","agent":"codex","title":"Tests","kind":"background","status":"idle","status_note":"  This chat's status isn't followed.  "}"#,
             true,
         );
         let s = snap.session("studio:x1").unwrap();
         assert_eq!(s.status_note_line(), Some("This chat's status isn't followed."));
+        assert_eq!(s.raw_title, "Tests", "rename must not include the status explanation");
         let blank = fleet(r#"{"sid":"x2","title":"Tests","status":"idle","status_note":"  "}"#, true);
         assert_eq!(blank.session("studio:x2").unwrap().status_note_line(), None);
         let odd = fleet(r#"{"sid":"x3","title":"Tests","status":"idle","status_note":9}"#, true);
@@ -3209,6 +3230,15 @@ mod tests {
         let a: ApiSession = serde_json::from_str(r#"{"sid": "x", "status": "waiting", "needs": 5}"#).unwrap();
         assert_eq!(a.needs, None);
         assert_eq!(a.suggested_reply, None);
+    }
+
+    #[test]
+    fn a_codex_chat_without_a_cost_estimate_never_shows_a_price() {
+        let m = ApiMachine { name: "work".into(), ..Default::default() };
+        let a: ApiSession = serde_json::from_str(r#"{"sid":"x","agent":"codex","status":"idle","ctx":5000}"#).unwrap();
+        let chat = session(&a, &m, "Work", "Work", NOW);
+        assert_eq!(chat.cost_line(NOW), None);
+        assert_eq!(chat.cost_how(), None);
     }
 
     #[test]

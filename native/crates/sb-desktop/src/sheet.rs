@@ -195,6 +195,11 @@ pub enum SheetEvent {
     Failed(String),
 }
 
+// A blank editor opens an empty chat. Otherwise indentation belongs to the message.
+fn first_message(text: String) -> String {
+    if text.trim().is_empty() { String::new() } else { text }
+}
+
 pub struct NewSheet {
     app: Entity<AppState>,
     /// The open dropdown (effort or permissions), if any.
@@ -1452,7 +1457,7 @@ impl NewSheet {
             } else {
                 String::new()
             };
-        if self.is_auto() {
+        if self.is_auto() && !sb_core::board::hide_computers(&self.app.read(cx).snap) {
             let who = "Auto picks";
             return format!("{who} the computer{auto_place}{mode}{model}");
         }
@@ -1551,7 +1556,7 @@ impl NewSheet {
         let asked_folder = folder.clone();
         let asked_target = self.trust_target(cx);
         self.fit_model(cx);
-        let prompt = self.message_text(cx).trim().to_string();
+        let prompt = first_message(self.message_text(cx));
         let model = if self.locked() && self.offers("mode", cx) {
             Some(ULTRA_MODEL.to_string())
         } else {
@@ -2028,14 +2033,16 @@ impl NewSheet {
                 (None, Some(b)) => b,
                 (None, None) => "No tools".to_string(),
             };
-            let on = if self.machine == AUTO_MACHINE {
-                "the computer Auto picks".to_string()
+            let on = if sb_core::board::hide_computers(&app.snap) {
+                String::new()
+            } else if self.machine == AUTO_MACHINE {
+                " on the computer Auto picks".to_string()
             } else {
-                app.snap.label_of(&self.machine).unwrap_or_else(|| self.machine.clone())
+                format!(" on {}", app.snap.label_of(&self.machine).unwrap_or_else(|| self.machine.clone()))
             };
             let n = skills + mcps;
             row = row.child(
-                ui::line(format!("{what} {} ready on {on}", if n == 1 { "is" } else { "are" }))
+                ui::line(format!("{what} {} ready{on}", if n == 1 { "is" } else { "are" }))
                     .flex_1()
                     .text_size(ui::font(12.5))
                     .text_color(t.dim),
@@ -2340,12 +2347,14 @@ impl NewSheet {
         let count =
             if total == 0 { "No matching computers".into() } else { format!("{} to {end} of {total}", start + 1) };
         let button = |name: &'static str, dest: usize| {
-            ui::line_btn(t, SharedString::from(format!("fleet-{slot}-{name}")), 28.).px(px(7.)).child(name).on_click(
-                cx.listener(move |this, _: &ClickEvent, _, cx| {
+            ui::line_btn(t, SharedString::from(format!("fleet-{slot}-{name}")), 28.)
+                .aria_label(format!("{name} page of computers"))
+                .px(px(7.))
+                .child(name)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.fleet_pages[slot] = dest;
                     cx.notify();
-                }),
-            )
+                }))
         };
         let picker = div()
             .w_full()
@@ -4124,6 +4133,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pasted_code_keeps_its_first_indent_and_last_newline() {
+        let code = "    if ready:\r\n\tprint(\"two  spaces\")\r\n\r\n";
+        assert_eq!(first_message(code.into()), code);
+        assert!(first_message(" \t\r\n".into()).is_empty());
+    }
+
+    #[test]
     fn fleet_search_bounds_rendering_and_preserves_source_indices() {
         let ids: Vec<_> = (0..10_000).map(|i| format!("id-{i}")).collect();
         let rows = || ids.iter().enumerate().map(|(i, id)| (id.as_str(), if i == 9999 { "Work" } else { "Personal" }));
@@ -4471,17 +4487,26 @@ mod preview_tests {
 
     #[gpui::test]
     fn large_picker_filters_the_last_page_without_changing_the_choice(cx: &mut gpui::TestAppContext) {
+        exercise_picker(3000, cx);
+    }
+
+    #[gpui::test]
+    fn ten_thousand_computers_keep_keyboard_selection_after_resize(cx: &mut gpui::TestAppContext) {
+        exercise_picker(10_000, cx);
+    }
+
+    fn exercise_picker(count: usize, cx: &mut gpui::TestAppContext) {
         let app = cx.update(crate::state::init_for_test);
         let raw = include_str!("../../sb-core/tests/fixtures/api_sessions.json");
         let snap = sb_core::model::normalize(&serde_json::from_str(raw).unwrap(), 1.);
         app.update(cx, |a, _| {
-            a.snap.machines = (0..3000)
+            a.snap.machines = (0..count)
                 .map(|n| {
                     let mut m = snap.machines[0].clone();
                     m.name = format!("id-{n}");
                     m.label = format!("Computer {n}");
                     m.sessions.clear();
-                    if n >= 2998 {
+                    if n >= count - 2 {
                         m.accounts = serde_json::from_value(serde_json::json!([
                             {"id":"work","name":"Work","signed_in":true},
                             {"id":"other","name":"Work","signed_in":true}
@@ -4498,14 +4523,14 @@ mod preview_tests {
         sheet.update_in(visual, |s, _, cx| {
             assert_eq!(s.painted_machines, (0..8).collect::<Vec<_>>());
             s.account = Some("work".into());
-            s.fleet_pages[0] = 374;
+            s.fleet_pages[0] = count / FLEET_PAGE - 1;
             cx.notify();
         });
         visual.run_until_parked();
         let before = sheet.update_in(visual, |s, window, cx| {
-            assert_eq!(s.painted_machines, (2992..3000).collect::<Vec<_>>());
+            assert_eq!(s.painted_machines, (count - FLEET_PAGE..count).collect::<Vec<_>>());
             s.fleet_inputs[0].update(cx, |input, cx| {
-                input.set_value("Computer 299", window, cx);
+                input.set_value(format!("Computer {}", (count - 1) / 10), window, cx);
                 cx.emit(InputEvent::Change);
             });
             window.focus(&s.fleet_inputs[0].focus_handle(cx), cx);
@@ -4520,14 +4545,14 @@ mod preview_tests {
             sheet.update_in(visual, |s, window, cx| {
                 assert!(s.finding_computer(window, cx));
                 assert_eq!(s.fleet_pages[0], 0);
-                assert_eq!(s.painted_machines, [2999]);
+                assert_eq!(s.painted_machines, [count - 1]);
                 assert_eq!(s.machine, before);
             });
         }
         let reached = (0..12).any(|_| {
             visual.simulate_keystrokes("tab");
             visual.run_until_parked();
-            ui::probe_name(|| visual.simulate_keystrokes("f12")).starts_with("Computer 2999 ·")
+            ui::probe_name(|| visual.simulate_keystrokes("f12")).starts_with(&format!("Computer {} ·", count - 1))
         });
         assert!(reached, "the search result must be reachable from the field");
         let k = gpui::Keystroke::parse("enter").unwrap();
@@ -4539,7 +4564,7 @@ mod preview_tests {
         visual.simulate_event(gpui::KeyUpEvent { keystroke: k });
         visual.run_until_parked();
         sheet.read_with(visual, |s, cx| {
-            assert_eq!(s.machine, "id-2999");
+            assert_eq!(s.machine, format!("id-{}", count - 1));
             assert_eq!(s.account_to_send(cx).as_deref(), Some("work"));
         });
         cx.update(|_| {});

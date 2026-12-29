@@ -131,6 +131,15 @@ class ActivityTest(unittest.TestCase):
         v = self.act.post({'op': 'read', 'id': e1['id']})
         self.assertEqual(v['unread'], 1)
         self.assertGreater(self.app.bumps, before_bumps)
+        # A second device gets the read flag and both destinations, even with the same sid.
+        for source in (self.act, activity_mod.Activity(self.app, HttpError)):
+            snap = {}
+            source.decorate(snap)
+            self.assertEqual(snap['activity']['unread'], 1)
+            items = {i['id']: i for i in snap['activity']['items']}
+            for event, read in ((e1, True), (e2, False)):
+                row = items[event['id']]
+                self.assertEqual((row['read'], row['url']), (read, f"/s/{event['machine']}/{sid}"))
 
         v = self.act.post({'op': 'unread', 'id': e1['id']})
         self.assertEqual(v['unread'], 2)

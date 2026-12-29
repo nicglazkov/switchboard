@@ -101,7 +101,7 @@ def _move_choices(summary_tokens, whole_tokens, ctx_limit, delivery='full_text',
     if whole_reason is None and whole_tokens > int(ctx_limit * WHOLE_FIT_MAX):
         wk = max(1, int(round(whole_tokens / 1000)))
         lk = max(1, int(round(ctx_limit / 1000)))
-        whole_reason = f'This chat is too long for {model_label} (about {wk}k tokens, over its {lk}k context). Send a summary instead.'
+        whole_reason = f'This chat is too long for {model_label} (about {wk}k tokens, with {lk}k of context). Leave room for replies. Send a summary instead.'
     whole_ok = whole_reason is None
     summary_ok = summary_reason is None
     if whole_ok and whole_pct <= WHOLE_RECOMMEND_PCT:
@@ -2090,6 +2090,10 @@ class App:
         # Codex reports a prompt but has no hook for answering its exact ID.
         # Never turn a stale reply into a resume job or a new prompt.
         wait_awake = when == 'idle' and body.get('wake') is False and not body.get('voice')
+        if (personal and when == 'now' and (s.get('agent') or 'claude') == 'claude'
+                and s.get('kind') == 'background' and s.get('status') == 'busy'):
+            # An immediate app message must never mean stopping the active turn.
+            when = 'idle'
         if wait_awake and 'wait_awake' not in (self.fleet.state.get(name, {}).get('features') or []):
             raise HttpError(409, 'Update this computer before queuing a message without waking the chat.')
         # A transcript card (ask) can outlive the prompt. Only live waiting signals
@@ -2122,6 +2126,8 @@ class App:
         said = {'text': text, 'id': mid, 'by': self._who(body, origin, peer)}
         if personal:
             said['personal'] = True
+            if not waiting and not wait_awake and (s.get('agent') or 'claude') == 'claude' and when == 'idle':
+                said['busy_send'] = True
         if durable and body.get('wake') is True and when == 'idle':
             said['owned_send'] = True
         if durable and waiting and can_answer:
@@ -2815,6 +2821,48 @@ class App:
             return 'Waiting for the chat to be awake and idle.'
         return None
 
+    def _send_during_turn(self, jid, name, sid):
+        machine = self.fleet.state.get(name) or {}
+        row = next((r for r in machine.get('sessions') or [] if r.get('sid') == sid), {})
+        if ('busy_send' not in (machine.get('features') or []) or not machine.get('online')
+                or row.get('kind') != 'background' or (row.get('agent') or 'claude') != 'claude'
+                or row.get('asks') or row.get('waiting') or row.get('status') == 'waiting'):
+            return False
+        with self.overlay_lock:
+            latest = self.overlay.get((name, sid)) or {}
+            if (latest.get('status') == 'waiting' and self.clock() - latest['at'] <= OVERLAY_FOR
+                    and latest['at'] >= (machine.get('asked') or 0)):
+                return False
+        with self.jobs_lock:
+            job = self.jobs[jid]
+            plan = job['plan']
+            turns = plan.get('said') or []
+            if (job['kind'] != 'message' or job.get('cancel') or job.get('started') or job.get('go')
+                    or plan.get('changes') or plan.get('tried_attach') or len(turns) != 1
+                    or not turns[0].get('busy_send') or turns[0].get('answer_first')):
+                return False
+            # Own the attempt before leaving the lock. Restart must not resume an uncertain paste.
+            job.update(started=True, out=self.clock())
+            plan['tried_attach'] = True
+            if not self._jobs_save():
+                job.update(started=False, out=None)
+                return False
+            req = dict(verb='busy_send', sid=sid, text=turns[0]['text'])
+        try:
+            result = self._call(name, req)
+            outcome = result.get('delivery')
+        except HttpError as e:
+            outcome = 'unclear' if e.maybe_delivered else 'queue'
+        if outcome == 'sent':
+            return True
+        if outcome != 'queue':
+            error = HttpError(502, 'Delivery is unconfirmed. Check the chat before sending it again.')
+            error.maybe_delivered = True
+            raise error
+        # The helper never pressed Enter. Keep the same job, position and message id.
+        self._set(jid, started=False, out=None)
+        return False
+
     def _wait_idle(self, jid, name, sid, lasting_ok=False):
         """Waits until nothing in the chat would be cut off: no reply, subagent, background command or undelivered
         result. A reply alone is waited on for 15 minutes; subagents and commands for 4 hours. While the machine
@@ -2861,6 +2909,12 @@ class App:
             job = self.jobs.get(jid, {})
             if not hold and (job.get('go') or (prior and not job['plan'].get('wait_idle'))):
                 return self._go(jid)
+            try_attach = (not hold and not guarded and not prior and job.get('kind') == 'message'
+                          and not job['plan'].get('tried_attach')
+                          and any(t.get('busy_send') for t in job['plan'].get('said') or []))
+            if (try_attach and was == 'busy' and not self.feat.wakes.starting(name, sid, jid)
+                    and self._send_during_turn(jid, name, sid)):
+                return True
             if hold:
                 b = dict(live=True, replying=True, summary=hold, subagents=[], commands=[], pending=[])
             else:
@@ -2882,6 +2936,9 @@ class App:
                 b = dict({'subagents': [], 'commands': [], 'pending': []}, **b)
                 cmds = None
                 b = dict(b, live=True, lasting=[], replying=True, summary='This chat is asking something. Answer it first.')
+            # A busy report can be newer than the board snapshot.
+            if try_attach and was != 'busy' and b.get('status') == 'busy' and self._send_during_turn(jid, name, sid):
+                return True
             if not b['live'] or (lasting_ok and self._stays_up(b)):
                 return self._go(jid)
             if b.get('unknown'):
@@ -4766,7 +4823,9 @@ class App:
                     if not self._jobs_save():
                         raise HttpError(507, 'Could not save the message.')
             if j['plan'].get('wait_idle') or j['plan'].get('after_approval'):
-                self._wait_idle(jid, *self._chat_of(j['kind'], j['machine'], j['plan']), lasting_ok=j['kind'] in ('fresh', 'handover'))
+                chat = self._chat_of(j['kind'], j['machine'], j['plan'])
+                if self._wait_idle(jid, *chat, lasting_ok=j['kind'] in ('fresh', 'handover')):
+                    return self._finish(jid, {'state': 'done', 'sid': chat[1]})
                 with self.jobs_lock:
                     j = json.loads(json.dumps(self.jobs[jid]))  # a newer request may have taken its place (_one_job)
             plan, name = j['plan'], j['machine']

@@ -1126,6 +1126,26 @@ class ChatsTest(CodexBase):
         self.assertEqual(argv[:2], [str(folder / 'node.exe'), str(js)])
         self.assertEqual(argv.count(rec['prompt']), 1)
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows argument passing')
+    def test_windows_wrapper_only_real_process_receives_one_literal_prompt(self):
+        import shutil
+        node = shutil.which('node.exe')
+        if not node:
+            self.skipTest('Node is required for the npm wrapper')
+        folder = self.tmp / 'npm path'
+        js = folder / 'node_modules' / '@openai' / 'codex' / 'bin' / 'codex.js'
+        js.parent.mkdir(parents=True)
+        js.write_text('process.stdout.write(JSON.stringify(process.argv.slice(2)))')
+        wrapper = folder / 'codex.cmd'
+        wrapper.write_text('@exit /b 99')
+        prompt = 'first\r\n\r\n    a = "two  spaces"\n\tend  '
+        with mock.patch.object(self.sb, '_which', return_value=node):
+            for extra in ({}, {'fork': SID_X}, {'resume': SID_X}):
+                argv = self.sb.codex_argv(dict(cwd=str(folder), prompt=prompt, **extra), str(wrapper))
+                args = json.loads(subprocess.check_output(argv, cwd=folder, timeout=10))
+                self.assertEqual(args, argv[2:])
+                self.assertEqual(args.count(prompt), 1)
+
     def test_start_keeps_the_first_message_as_one_verbatim_argument(self):
         self.add()
         text = 'Check this:\n\ndef example():\n    return "two  spaces"'

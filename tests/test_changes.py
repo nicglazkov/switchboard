@@ -424,6 +424,23 @@ class ChangeDiffTest(ChangesBase):
         self.assertTrue(r['more'])
         self.assertLess(len(json.dumps(r)), 3_000_000)
 
+    @unittest.skipUnless(os.name == 'posix', 'raw filename bytes')
+    def test_an_unreadable_name_still_leaves_the_other_changes_openable(self):
+        bad = os.fsdecode(b'bad\xffname.txt')
+        try:
+            (self.top / bad).write_bytes(b'one\n')
+        except OSError as e:
+            import errno
+            if e.errno in (errno.EILSEQ, errno.EINVAL):
+                self.skipTest('This filesystem requires UTF-8 names')
+            raise
+        self.put('good.txt', 'two\n')
+        files = self.ask()['files']
+        json.dumps(files, ensure_ascii=False).encode('utf-8')
+        name, = [f['path'] for f in files if f['path'].startswith('bad')]
+        self.assertIn('UTF-8', self.ask('change_diff', path=name, ok=False)['error'])
+        self.assertEqual(self.ask('change_diff', path='good.txt')['patch'], [['a', 0, 1, 'two']])
+
     def test_nested_git_project_is_listed_once_and_answers_project(self):
         # An untracked nested git repo at "sub" that collides with a deleted tracked file "sub"
         self.put('sub', 'old file\n')

@@ -587,7 +587,9 @@ impl BoardView {
                                 .child("Open original chat")
                                 .on_click(c.cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     cx.stop_propagation();
-                                    this.open_terminal(target.clone(), false, cx);
+                                    this.app.update(cx, |app, cx| {
+                                        cx.emit(crate::chatpage::open_original(&app.snap, &target));
+                                    });
                                 })),
                         ),
                     )

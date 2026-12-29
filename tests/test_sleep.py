@@ -92,6 +92,15 @@ class SleepTest(unittest.TestCase):
             fetch.return_value.__enter__.return_value.read.return_value = b'[]'
             self.assertEqual(features.hub_open_known(), set())
 
+    def test_twenty_idle_chats_sleep_in_batches_without_repeated_stops(self):
+        app = self.start()
+        rows = [cold(i, 24) for i in range(1, 21)]
+        self.m.sessions['desk'] = rows
+        for _ in range(12):
+            self.look(app)
+        self.assertCountEqual([r['sid'] for r in self.calls('stop')], [sid(i) for i in range(1, 21)])
+        self.assertTrue(all(row['status'] == 'stopped' for row in rows))
+
     def test_unreadable_stars_prevent_automatic_sleep(self):
         app = self.start()
         self.m.sessions['desk'] = [cold(1, 99)]

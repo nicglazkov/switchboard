@@ -617,6 +617,29 @@ class AgyServerTest(unittest.TestCase):
             x = fleet.setup_view(fleet.clean_setup({'codex': {'here': True, 'version': '0.179.0', 'update': None, **({} if yes is None else {'signed_in': yes})}}), 'macos')
             self.assertIs(x['codex'].get('signed_in'), yes)
 
+    def test_windows_codex_install_update_and_check_again(self):
+        app = self.app(on=False)
+        call = app.fleet.transport
+        def windows(target, req, timeout):
+            reply = call(target, req, timeout)
+            return dict(reply, os='windows', sessions=[]) if req['verb'] == 'list' else reply
+        app.fleet.transport = windows
+        app.terms.login_ticket = lambda name, token, host: {'ok': True, 'ws': 'ws://x', 'bg': token}
+        body = {'machine': 'desk', 'agent': 'codex'}
+        for action, version in [('install', '0.180.0'), ('update', '0.181.0')]:
+            row = self.desk(app)['agent_setup']['codex']
+            self.assertEqual(row['action'], action)
+            if action == 'install':
+                self.assertIn('install.ps1', row['command'])
+            self.assertEqual(app.post('/api/accounts', dict(body, op=action))['ws'], 'ws://x')
+            self.assertEqual(len(self.m.got('agent_' + action)), 1)
+            self.m.setup['codex'] = {'here': True, 'version': version, 'update': 'codex update'}
+            self.m.said['accounts'] = {'agent_setup': {'codex': dict(self.m.setup['codex'])}}
+            checked = app.post('/api/accounts', dict(body, op='status', refresh=True))
+            for view in (checked, self.desk(app)):
+                row = view['agent_setup']['codex']
+                self.assertEqual((row['version'], row['action']), (version, 'update'))
+
     def test_codex_installs_on_windows(self):
         said = lambda **x: fleet.setup_view(fleet.clean_setup({'codex': dict({'here': False, 'version': None, 'update': None}, **x)}), 'windows')['codex']
         self.assertEqual((said()['action'], said()['command'], 'state' in said()), ('install', 'irm https://chatgpt.com/codex/install.ps1 | iex', False))

@@ -377,10 +377,17 @@ class Conversation(unittest.TestCase):
         self.assertFalse(self.sent)
 
     def test_board_hands_over_to_a_new_chat_while_it_works(self):
-        self.post = lambda *args, **kw: dict(ok=True, job='test')
+        launches = []
+        def start(*args, **kw):
+            launches.append(args)
+            return dict(ok=True, job='test')
+        self.post = start
         self.job = lambda *args: dict(machine='desk', state='done', sid='new')
         w = self.board('sure', self.board('Go check on the CI for Atlas')['ticket'])['ticket']
-        self.assertTrue(self.board('', w)['watch'])
+        for delay in (1, 3, 21):
+            self.now += delay
+            self.assertTrue(self.board('', w)['watch'])
+        self.assertEqual(len(launches), 1)
         self.rows.append(dict(title='Build', sid='new', last_ts=100, status='busy'))
         self.assertTrue(self.say('', op='board', ticket=w, live=True)['watch'])
         self.now += 3

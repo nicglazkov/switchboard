@@ -502,6 +502,21 @@ class Choosing(unittest.TestCase):
         self.assertIn('--set $SetText', ps)
         self.assertEqual(setup.parse_set(['a=on, b=off']), {'a': True, 'b': False})
 
+    def test_update_keeps_each_single_choice_and_announces_a_new_one_once(self):
+        for key in options.SETUP_KEYS:
+            with self.subTest(key=key):
+                api = FakeApi()
+                self.assertEqual(self.main(api, '--set', key + '=on')[0], 0)
+                self.assertEqual(api.on(), [key])
+                new = 'ai_chat_names' if key != 'ai_chat_names' else 'ai_ask_cards'
+                api.raw['options_seen'] = [k for k in options.SETUP_KEYS if k != new]
+                updated = FakeApi(dict(api.raw))
+                code, said = self.main(updated, '--new-options')
+                self.assertEqual(code, 0, said)
+                self.assertIn('Name new chats' if new == 'ai_chat_names' else 'Summarize waiting chats', said)
+                self.assertEqual(self.main(FakeApi(dict(updated.raw)), '--new-options'), (0, ''))
+                self.assertEqual(updated.on(), [key])
+
     def test_the_installer_mentions_a_new_one_once(self):
         api = FakeApi(dict(options.fresh(), options_seen=[k for k in options.SETUP_KEYS if k != 'ai_chat_names']))
         self.assertIn('Name new chats', self.main(api, '--new-options')[1])

@@ -274,12 +274,22 @@ folder_back() {  # $1 = the folder
   fi
   [ -e "$1.old" ] || [ ! -e "$1" ] || rm -rf "$1.bad"
 }
+# The user manager may be offline, or an interrupted uninstall may have removed the unit.
+remove_start_link() {
+  local file="$HOME/.config/systemd/user/$1.service" link
+  link="${file%/*}/default.target.wants/$1.service"
+  [ -L "$link" ] || return 0
+  case "$(readlink "$link")" in
+    "$file"|"../$1.service") rm -f "$link" ;;
+  esac
+}
+
 # Stops a service whose file was taken away before, and it no longer starts with the computer. (The link by hand too:
 # systemctl may not turn off what has no file any more.)
 unit_off() {
   systemctl --user stop "$1" >/dev/null 2>&1 || true
   systemctl --user disable --now "$1" >/dev/null 2>&1 || true
-  rm -f "$HOME/.config/systemd/user/default.target.wants/${1:?}.service"
+  remove_start_link "$1"
 }
 
 # An install that moves the ports writes them in ports.json, in env and in the service files. All of those are kept until
@@ -917,6 +927,7 @@ drop_services() {
   done
   for u in switchboard switchboard-hub switchboard-downloads; do
     rm -f "$HOME/.config/systemd/user/$u.service".{old,new}
+    remove_start_link "$u"
     [ -f "$HOME/.config/systemd/user/$u.service" ] || continue
     systemctl --user disable --now "$u" >/dev/null 2>&1 || true
     rm -f "$HOME/.config/systemd/user/$u.service"
@@ -1505,7 +1516,10 @@ hub_listen() {
 services_off() {  # $1 = where the hub listened
   local f
   for f in $SVC_FILES; do
-    [ -f "$SVC_DIR/$f" ] || continue
+    if [ ! -f "$SVC_DIR/$f" ]; then
+      [ "$OSN" = mac ] || remove_start_link "${f%.service}"
+      continue
+    fi
     [ "$OSN" != mac ] || launchctl bootout "gui/$(id -u)/${f%.plist}" 2>/dev/null || true
     WENT_OFF="$WENT_OFF $f"  # (first, so that put_back turns it on again wherever this stops)
     mkdir -p "$SVC_OFF" && mv -f "$SVC_DIR/$f" "$SVC_OFF/$f" || die "could not turn off $SVC_DIR/$f, which starts Switchboard with this computer."

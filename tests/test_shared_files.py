@@ -465,6 +465,13 @@ class ServerSharedFilesTest(unittest.TestCase):
         self.assertIn('work', diff)
         self.assertNotIn('Private label', diff)
         self.assertNotIn('unknown', diff)
+        target = self.homes['laptop'] / '.claude' / 'CLAUDE.md'
+        self.assertFalse(target.exists())
+        self.assertEqual(self._apply_preview()['written'], ['laptop'])
+        self.assertEqual(target.read_text().strip(), 'Rules')
+        self.assertIs(machine['accounts'][0]['has_key'], False)
+        self.app.post('/api/shared_files/undo', {'id': 'claude:CLAUDE.md'}, ua='SwitchboardDesktop/1.0')
+        self.assertFalse(target.exists())
 
     def test_end_to_end_diff_apply_and_undo_and_person_only_guard(self):
         (self.homes['studio'] / '.claude').mkdir(parents=True)

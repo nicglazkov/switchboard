@@ -245,7 +245,12 @@ impl Line {
             Ok(p) if p.error.is_none() && p.gh.as_deref().is_none_or(|gh| gh == "ok") => 0,
             _ => v.failures.saturating_add(1),
         };
-        if let Ok(p) = res {
+        if let Ok(mut p) = res {
+            // A repeated page must not add another button or revive a finished fix.
+            let mut seen = std::collections::HashSet::new();
+            let closed: std::collections::HashSet<_> =
+                p.watch_events.iter().filter(|e| e.preview.is_empty()).map(|e| e.id.clone()).collect();
+            p.watch_events.retain(|e| (e.preview.is_empty() || !closed.contains(&e.id)) && seen.insert(e.id.clone()));
             if p.branch == v.list.as_ref().and_then(|c| c.branch.clone()) {
                 v.pull = Some(p);
             } else {
@@ -340,6 +345,21 @@ impl Line {
     }
 
     /// Asks GitHub again for the current branch's pull request without replacing the full file list.
+    pub fn watch_changed(&mut self, event: Option<&str>, cx: &mut Context<Self>) {
+        // An older read could still contain the fix button. Only a fresh
+        // server result can tell whether the request reached this chat.
+        self.seen.pull_no += 1;
+        self.seen.pulling = false;
+        if let (Some(p), Some(id)) = (&mut self.seen.pull, event)
+            && let Some(row) = p.watch_events.iter_mut().find(|e| e.id == id)
+        {
+            row.preview.clear();
+            row.result = "Delivery unconfirmed. Refresh to check.".into();
+        }
+        self.refresh_pull(cx);
+        cx.notify();
+    }
+
     pub fn refresh_pull(&mut self, cx: &mut Context<Self>) {
         let of = self.seen.pull_of.clone().or_else(|| {
             self.seen
@@ -381,7 +401,7 @@ impl Line {
         let row = self.git(cx).filter(|g| g.branch == self.branch(cx)).and_then(|g| g.pr.clone());
         let own = self.seen.pull.as_ref().and_then(|p| p.pr.as_ref()).map(RowPr::from);
         match (own, row) {
-            (Some(o), Some(r)) if o.number == r.number => Some(r),
+            (Some(o), Some(r)) if o.number == r.number && o.url == r.url => Some(r),
             (o, r) => o.or(r),
         }
     }
@@ -609,6 +629,20 @@ mod tests {
     }
 
     #[gpui::test]
+    fn pull_numbers_belong_to_one_repository(cx: &mut TestAppContext) {
+        let mut row = pr(4, "running");
+        row["url"] = json!("https://github.com/example/other/pull/4");
+        row["checks"] = json!("running");
+        let (l, _, cx) = line(json!({"branch":"main", "pr":row}), cx);
+        l.update(cx, |l, cx| {
+            l.loaded(l.epoch, list(json!({"repo":true, "branch":"main", "files":[]})), cx);
+            let own = pr(4, "passed");
+            l.pulled(l.epoch, pull(json!({"repo":true, "branch":"main", "pr":own})), cx);
+            assert_eq!(l.pr(cx).unwrap().url, own["url"].as_str().unwrap());
+        });
+    }
+
+    #[gpui::test]
     fn a_chat_outside_a_project_has_no_line(cx: &mut TestAppContext) {
         let (l, _, cx) = line(json!(null), cx);
         assert!(cx.debug_bounds("changes-line").is_none(), "nothing is known yet");
@@ -619,6 +653,31 @@ mod tests {
         l.update(cx, |l, cx| l.loaded(l.epoch, list(say("no_git")), cx));
         cx.run_until_parked();
         assert!(cx.debug_bounds("changes-line").is_some(), "git is missing there: worth knowing");
+    }
+
+    #[gpui::test]
+    fn watch_replay_keeps_one_outcome_and_lost_delivery_refreshes(cx: &mut TestAppContext) {
+        let (l, _, cx) = line(json!({"branch":"fix"}), cx);
+        l.update(cx, |l, cx| {
+            l.loaded(l.epoch, list(json!({"repo":true,"branch":"fix","head":"a","count":0,"files":[]})), cx);
+            let event = |id, preview, result| json!({"id":id,"label":"Check","preview":preview,"result":result});
+            let ready = event("a", "Review", "Ready");
+            let failed = event("a", "", "Fix failed");
+            for events in [json!([ready, failed, ready]), json!([failed, ready])] {
+                l.pulled(l.epoch, pull(json!({"branch":"fix","watch_events":events})), cx);
+                let rows = &l.seen.pull.as_ref().unwrap().watch_events;
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].result, "Fix failed");
+                assert!(rows[0].preview.is_empty());
+            }
+            l.pulled(l.epoch, pull(json!({"branch":"fix","watch_events":[ready,ready]})), cx);
+            let before = l.seen.pull_no;
+            l.watch_changed(Some("a"), cx);
+            assert_ne!(before, l.seen.pull_no);
+            let rows = &l.seen.pull.as_ref().unwrap().watch_events;
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].preview.is_empty());
+        });
     }
 
     #[gpui::test]

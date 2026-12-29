@@ -675,6 +675,11 @@ fn palette_room(height: f32, scale: f32) -> f32 {
 #[test]
 fn enlarged_palette_keeps_the_footer_inside_a_short_window() {
     for scale in [1., 1.15, 1.3, 1.5] {
+        for height in [440., 600., 900., 1200.] {
+            let available = palette_room(height, scale);
+            assert!(available + 106. + 78. * scale <= height + 0.01);
+            assert!(available <= 374. * scale);
+        }
         let room = palette_room(440., scale);
         assert!(room >= 4. * PAL_ROW * scale);
         assert!(90. + 78. * scale + room <= 424.01);

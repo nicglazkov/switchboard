@@ -65,6 +65,36 @@ fn original_chat(current: &str, failed: Option<&str>) -> Option<String> {
     failed.filter(|key| *key != current && !key.trim().is_empty()).map(str::to_owned)
 }
 
+pub(crate) fn open_original(snap: &sb_core::model::Snapshot, key: &str) -> AppEvent {
+    // The old chat can already have left the board by the time sign-in fails.
+    if snap.session(key).is_none()
+        && let Some((machine, sid)) = key.split_once(':')
+    {
+        return AppEvent::OpenAsleep(crate::state::Asleep {
+            machine: machine.into(),
+            sid: sid.into(),
+            label: snap.machine(machine).map_or_else(|| machine.into(), |m| m.label.clone()),
+            title: "Original chat".into(),
+            agent: None,
+        });
+    }
+    AppEvent::OpenTerm { key: key.into(), resume: false }
+}
+
+#[test]
+fn original_outside_the_board_opens_from_history() {
+    let raw = serde_json::from_value(serde_json::json!({"machines":[
+        {"name":"work","label":"Work","online":true,"sessions":[{"sid":"new","status":"idle"}]}
+    ]}))
+    .unwrap();
+    let snap = sb_core::model::normalize(&raw, 1.);
+    let AppEvent::OpenAsleep(old) = open_original(&snap, "work:old") else { panic!("expected History") };
+    assert_eq!((old.machine.as_str(), old.sid.as_str(), old.label.as_str()), ("work", "old", "Work"));
+    let AppEvent::OpenAsleep(other) = open_original(&snap, "personal:new") else { panic!("expected History") };
+    assert_eq!((other.machine.as_str(), other.sid.as_str()), ("personal", "new"));
+    assert!(matches!(open_original(&snap, "work:new"), AppEvent::OpenTerm { resume: false, .. }));
+}
+
 fn image_fits(size: usize) -> bool {
     size > 0 && size as u64 <= crate::term::upload::MAX
 }
@@ -443,11 +473,28 @@ impl ChatPage {
         self.page.working || self.lamp(cx) == Some(Lamp::Run)
     }
 
-    /// It asks something that has to be answered here first. (What's on its list doesn't stop a message.)
+    /// The chat itself is asking, apart from checklist items and start requests.
     fn asking(&self, cx: &App) -> bool {
         let listed = |s: &sb_core::Session| s.ask.as_ref().is_some_and(|a| a.todo.is_some());
         // (the server's question about a sub-chat is no question of its own: it has its own card above the page)
         self.lamp(cx) == Some(Lamp::Wait) && !self.session(cx).is_some_and(|s| s.starts_only || listed(s))
+    }
+
+    // A terminal prompt must receive a structured answer, never pasted keys.
+    // For ordinary chats /message resolves the current question on the helper.
+    fn typed_reply(q: &ApiRequest, text: &str) -> Option<sb_core::request::Reply> {
+        if q.by.as_deref() == Some("switchboard") || q.id.is_empty() {
+            return None;
+        }
+        if !q.questions.is_empty() {
+            return q.answered(&[], &vec![text.to_string(); q.questions.len()]);
+        }
+        let choice = if q.kind.as_deref() == Some("plan") && q.offers().contains(&Choice::Keep) {
+            Choice::Keep
+        } else {
+            Choice::Deny
+        };
+        q.with_note(choice, text)
     }
 
     /// Why nothing can be written now, when nothing can.
@@ -480,12 +527,6 @@ impl ChatPage {
         }
         if self.terminal.is_some() && self.session(cx).is_none() {
             return Some("Can't check this chat. Open Terminal to see its status.".into());
-        }
-        if !self.asks.is_empty() || self.asking(cx) {
-            if self.terminal.is_some() && self.asks.is_empty() {
-                return Some("Check Terminal for the question before sending a message.".into());
-            }
-            return Some("Answer the chat's question before sending another message.".into());
         }
         None
     }
@@ -1147,7 +1188,7 @@ impl ChatPage {
             return;
         }
         if self.terminal.is_some() {
-            if needs_terminal(&self.typed) {
+            if self.asks.is_empty() && needs_terminal(&self.typed) {
                 self.error = Some("Use Terminal for this command. Your text is still here.".into());
                 return cx.notify();
             }
@@ -1222,7 +1263,9 @@ impl ChatPage {
             a.unsent_put(chat.clone(), &s)
         });
         self.mine.insert(s.id.clone());
-        if let Some(tab) = self.terminal.clone() {
+        let terminal_answer =
+            self.terminal.is_some() && s.id.starts_with("tty-") && (!self.asks.is_empty() || self.asking(cx));
+        if let Some(tab) = self.terminal.clone().filter(|_| s.id.starts_with("tty-") && !terminal_answer) {
             // Bind the send to the displayed prompt before waiting for the draft to reach disk.
             let owner = (cx.entity().entity_id(), self.terminal_epoch, self.agent);
             cx.spawn(async move |this, cx| {
@@ -1261,6 +1304,11 @@ impl ChatPage {
         }
         let core = self.core.clone();
         let home = self.home.clone();
+        let reply = self
+            .asks
+            .first()
+            .filter(|_| terminal_answer)
+            .and_then(|q| Self::typed_reply(q, &s.text).map(|r| (q.id.clone(), r)));
         let (m, sid, id) = (self.machine.clone(), self.sid.clone(), s.id.clone());
         cx.spawn(async move |this, cx| {
             let c = core.clone();
@@ -1269,7 +1317,16 @@ impl ChatPage {
                 Err(e) => Err(e),
                 // A changed home must not inherit a retry, even if it uses the same local tunnel address.
                 Ok(()) if !app.update(cx, |a, _| a.chat_home() == home) => Err(CoreError::Unreachable),
-                Ok(()) => cx.background_executor().spawn(async move { c.message(&m, &sid, &s.text, &s.id) }).await,
+                Ok(()) => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            match reply {
+                                Some((qid, answer)) => c.answer_request(&m, &sid, &qid, &answer).map(|_| None),
+                                None => c.message(&m, &sid, &s.text, &s.id),
+                            }
+                        })
+                        .await
+                }
             };
             let how = match res {
                 Ok(Some(job)) => Self::follow(core, job, &app, &home, id.starts_with("wait-"), cx).await,
@@ -2329,12 +2386,11 @@ impl ChatPage {
             (_, Some(e), _) => Some((e.clone(), t.bad)),
             (Some(b), _, _) => Some((b.clone(), t.dim)),
             (_, _, Some(e)) if self.page.loaded => Some((e.clone(), t.bad)),
-            _ if self.terminal.is_some() && self.working(cx) => {
-                Some(("Your message goes to the running chat.".into(), t.dim))
+            _ if self.asks.first().is_some_and(|q| q.kind.as_deref() == Some("permission")) => {
+                Some(("Sending declines the request and gives your instructions instead.".into(), t.dim))
             }
-            _ if self.working(cx) => {
-                Some(("Your message waits for this reply to finish. Choose Stop to interrupt it.".to_string(), t.dim))
-            }
+            _ if !self.asks.is_empty() => Some(("Your message answers the question.".into(), t.dim)),
+            _ if self.working(cx) => Some(("Your message goes to the running chat.".to_string(), t.dim)),
             _ => None,
         };
         // A sleeping chat: what stands in a message's way is said once there is one, and with none the button starts it.
@@ -2426,9 +2482,7 @@ impl ChatPage {
                                                 && p.session(cx).and_then(|s| s.handover_login_failed.as_ref())
                                                     == Some(&key)
                                             {
-                                                p.app.update(cx, |_, cx| {
-                                                    cx.emit(AppEvent::OpenTerm { key: key.clone(), resume: false })
-                                                });
+                                                p.app.update(cx, |app, cx| cx.emit(open_original(&app.snap, &key)));
                                             }
                                         })),
                                 )
@@ -3179,20 +3233,42 @@ mod tests {
     }
 
     #[gpui::test]
-    fn nothing_goes_to_a_computer_that_is_away_or_past_a_question(cx: &mut TestAppContext) {
-        for (online, status, why) in [
-            (false, "idle", talk::computer_away("Studio")),
-            (true, "waiting", "Answer the chat's question before sending another message.".into()),
-        ] {
-            let p = page(online, status, cx);
-            p.update(cx, |p, cx| {
-                assert_eq!(p.blocked(cx), Some(why));
-                p.typed = "hello".into();
-                p.send(cx);
-                assert!(p.page.out().is_empty());
-                assert_eq!(p.typed, "hello", "it stays in the box");
-            });
-        }
+    fn typed_answers_go_out_once_and_refusal_restores_the_draft(cx: &mut TestAppContext) {
+        let p = page(true, "waiting", cx);
+        p.update(cx, |p, cx| {
+            p.asks = vec![ask(&["allow", "deny"])];
+            p.typed = "Use another folder".into();
+            assert_eq!(p.blocked(cx), None);
+            p.send(cx);
+            p.send(cx);
+            assert_eq!(p.page.out().len(), 1);
+            let id = p.page.out()[0].id.clone();
+            assert!(!id.starts_with("wait-"));
+            p.was_sent(&id, Outcome::Refused("Question changed".into()), cx);
+            assert_eq!(p.typed, "Use another folder");
+            assert!(p.error.as_deref().unwrap().contains("Question changed"));
+        });
+        let offline = page(false, "idle", cx);
+        offline.update(cx, |p, cx| {
+            p.typed = "hello".into();
+            p.send(cx);
+            assert_eq!(p.blocked(cx), Some(talk::computer_away("Studio")));
+            assert!(p.page.out().is_empty());
+            assert_eq!(p.typed, "hello");
+        });
+    }
+
+    #[test]
+    fn typed_terminal_answers_never_allow_commands() {
+        let mut q = ask(&["allow", "deny"]);
+        let r = ChatPage::typed_reply(&q, "yes").unwrap();
+        assert_eq!(r.choice, Choice::Deny);
+        assert_eq!(r.message.as_deref(), Some("yes"));
+        q.choices = vec!["answer".into()];
+        q.questions = vec![Default::default()];
+        let r = ChatPage::typed_reply(&q, "blue").unwrap();
+        assert_eq!(r.choice, Choice::Answer);
+        assert_eq!(r.answers.unwrap()[0].text, "blue");
     }
 
     #[gpui::test]

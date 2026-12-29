@@ -64,6 +64,13 @@ impl Audio {
         }
     }
 
+    pub fn learn_echo(&mut self) {
+        unsafe {
+            let class = SBVoiceClass();
+            let _: () = msg_send![class, learnEcho];
+        }
+    }
+
     pub fn duck(&mut self, on: bool) {
         unsafe {
             let class = SBVoiceClass();

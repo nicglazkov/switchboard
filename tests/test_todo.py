@@ -160,7 +160,13 @@ class Lists(Base):
         self.app.fleet.poll()
         self.app.feat.threads.record(f'desk/{NEW}', f'desk/{FROM}', 'fresh')
         self.app.feat.after_poll()
-        self.assertEqual(self.items(NEW)[0]['source'], dict(machine='desk', sid=FROM, at=42, digest='a' * 64))
+        for _ in range(2):
+            self.app.feat.todo.mem.loaded = False
+            self.app.feat.todo.lists = {}
+            item, = self.items(NEW)
+            self.assertEqual(item['source'], dict(machine='desk', sid=FROM, at=42, digest='a' * 64))
+            self.assertEqual(self.listed(NEW)['todo']['open'], 1)
+            self.assertEqual(self.sent(), [])
 
     def test_it_moves_when_a_sleeping_chat_starts_from_a_summary(self):
         opened, done = self.add(), self.add('Plug in the phone')

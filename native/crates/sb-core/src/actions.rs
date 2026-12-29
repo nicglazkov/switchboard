@@ -789,6 +789,23 @@ mod live_models {
     }
 
     #[test]
+    fn away_actions_keep_a_working_primary_and_drop_unavailable_shortcuts() {
+        let mut items = [
+            a(ActionId::Handoff, "Move", "", "move"),
+            a(ActionId::Terminal, "Terminal", "", "terminal"),
+            a(ActionId::Rename, "Rename", "", "edit"),
+        ];
+        items[0].primary = true;
+        items[2].key = Some("R".into());
+        away(&mut items);
+        assert!(items[1].primary && !items[1].disabled);
+        for i in [0, 2] {
+            assert!(!items[i].primary && items[i].disabled && items[i].key.is_none());
+            assert_eq!(items[i].note, crate::api::AWAY_REASON);
+        }
+    }
+
+    #[test]
     fn actions_follow_per_agent_features_instead_of_hardcoded_codex_rules() {
         let raw: crate::api::ApiSessions = serde_json::from_value(serde_json::json!({
             "now": 1000.0,

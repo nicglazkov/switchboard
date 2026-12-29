@@ -2235,7 +2235,10 @@ class Voice:
         data['fresh'] = bool(owner[3] and result.get('job') and not sid)
         if data['fresh']:
             self.memory(owner, started=None)
-        return self.keep(owner, data, 'On it.' if owner[3] else 'I’ll check for a reply.', 3600 if owner[3] else 900, watch=True)
+        # On a watch this marks an accepted start job. The chat ID follows on focus.
+        extra = {'started': True} if data['fresh'] else {}
+        return self.keep(owner, data, 'On it.' if owner[3] else 'I’ll check for a reply.',
+                         3600 if owner[3] else 900, watch=True, **extra)
 
     def watch(self, owner, token, data, live=False, counts=False):
         if data['job']:
@@ -2303,6 +2306,10 @@ class Voice:
                                           (ended and rows[-1].get('k') == 'tool')):
                     return reply(data['label'] + ' finished. Check the chat.')
             break
+        # A finished start can beat the next board snapshot. The live call
+        # can follow that exact ID and recover the draft if it never appears.
+        if counts and live and data.get('fresh') and data.get('sid'):
+            return reply('Opening the chat.', focus=dict(machine=data['machine'], sid=data['sid']), started=True)
         return reply('', watch=True, ticket=token)
 
 

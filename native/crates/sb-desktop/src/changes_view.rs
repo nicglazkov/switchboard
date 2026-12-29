@@ -154,7 +154,14 @@ impl View {
     }
 
     fn watch_action(&mut self, body: serde_json::Value, cx: &mut Context<Self>) {
-        if self.watch_busy {
+        if self.watch_busy || self.key.split_once(':') != body["machine"].as_str().zip(body["sid"].as_str()) {
+            return;
+        }
+        let event = body["event"].as_str().map(str::to_owned);
+        if !self.line.read(cx).pull().is_some_and(|p| {
+            p.pr.as_ref().is_some_and(|pr| Some(pr.url.as_str()) == body["url"].as_str())
+                && event.as_deref().is_none_or(|id| p.watch_events.iter().any(|e| e.id == id && !e.preview.is_empty()))
+        }) {
             return;
         }
         self.watch_busy = true;
@@ -166,12 +173,10 @@ impl View {
             let _ = this.update(cx, |v, cx| {
                 if v.key == key {
                     v.watch_busy = false;
+                    v.line.update(cx, |l, cx| l.watch_changed(event.as_deref(), cx));
                     match result {
                         Ok(()) => {
                             v.error = None;
-                            if v.uncommitted {
-                                v.line.update(cx, |l, cx| l.refresh_pull(cx));
-                            }
                             v.refresh(cx);
                         }
                         Err(e) => {
@@ -469,6 +474,7 @@ impl View {
                 let req = body.clone();
                 d = d.child(
                     ui::line_btn(t, "pr-watch", 32.)
+                        .aria_label(if p.watching { "Stop watching pull request" } else { "Watch pull request" })
                         .child(if p.watching { "Stop watching" } else { "Watch" })
                         .when(self.watch_busy, |b| b.opacity(ui::OFF))
                         .when(!self.watch_busy, |b| {
@@ -926,6 +932,27 @@ mod tests {
         assert_eq!(cur(&v, cx).as_deref(), Some("b.py"));
         v.update(cx, |v, cx| v.loaded(v.epoch, files(&["z.py"]), cx));
         assert_eq!(cur(&v, cx).as_deref(), Some("z.py"));
+    }
+
+    #[gpui::test]
+    fn a_watch_click_cannot_follow_a_replaced_chat(cx: &mut TestAppContext) {
+        let (v, cx) = view(cx);
+        v.update(cx, |v, cx| {
+            let (machine, sid) = v.key.split_once(':').unwrap();
+            let old = json!({
+                "machine":machine, "sid":sid, "watch_action":"watch", "url":"https://github.com/example/repo/pull/2"
+            });
+            let pull = json!({"repo":true, "pr":{"number":2,"url":old["url"]}});
+            v.line.update(cx, |line, cx| line.know(serde_json::from_value(pull).unwrap(), cx));
+            assert!(v.line.read(cx).pull().unwrap().pr.is_some());
+            let mut stale = old.clone();
+            stale["url"] = json!("https://github.com/example/other/pull/2");
+            v.watch_action(stale, cx);
+            assert!(!v.watch_busy);
+            v.follow("other:replacement", cx);
+            v.watch_action(old, cx);
+            assert!(!v.watch_busy);
+        });
     }
 
     #[gpui::test]

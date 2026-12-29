@@ -353,6 +353,21 @@ pub fn shown_os() -> Os {
 }
 
 impl Setup {
+    fn clear_choices(&mut self) {
+        self.restore = None;
+        self.reset_ask = false;
+        self.choices = None;
+        self.fields.clear();
+        self.wrong.clear();
+        self.relay_field = None;
+        self.connection = None;
+        self.laptop_yes = false;
+        self.start_at_login = false;
+        self.other_ports = false;
+        self.opt = 0;
+        self.pass += 1;
+    }
+
     /// The page whose picture shows. The page over another one leaves its picture.
     fn behind(&self) -> Page {
         if self.page == Page::SoFar { self.from } else { self.page }
@@ -1419,18 +1434,7 @@ impl BoardView {
                     cx.notify();
                     return;
                 }
-                old.restore = None;
-                old.reset_ask = false;
-                old.choices = None;
-                old.fields.clear();
-                old.wrong.clear();
-                old.relay_field = None;
-                old.connection = None;
-                old.laptop_yes = false;
-                old.start_at_login = false;
-                old.other_ports = false;
-                old.opt = 0;
-                old.pass += 1;
+                old.clear_choices();
                 let page = if old.again {
                     Page::Again
                 } else if hostsetup::server_installed(old.os)
@@ -2391,6 +2395,25 @@ mod tests {
 
     fn page(v: &Entity<BoardView>, cx: &mut VisualTestContext) -> Option<Page> {
         v.read_with(cx, |v, _| v.setup.as_ref().map(|s| s.page))
+    }
+
+    #[gpui::test]
+    fn start_over_clears_unfinished_choices_and_keeps_undo(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        picked(&v, cx);
+        v.update(cx, |v, _| {
+            let s = v.setup.as_mut().unwrap();
+            undo::record_switch(&mut s.undo, "ai_chat_names", "Chat names", true);
+            let receipts = s.undo.len();
+            assert!(receipts > 0);
+            s.start_at_login = true;
+            s.other_ports = true;
+            s.laptop_yes = true;
+            s.clear_choices();
+            assert!(s.choices.is_none() && s.restore.is_none());
+            assert!(!s.start_at_login && !s.other_ports && !s.laptop_yes);
+            assert_eq!(s.undo.len(), receipts);
+        });
     }
 
     #[gpui::test]

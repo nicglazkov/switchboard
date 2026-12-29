@@ -511,6 +511,11 @@ mod tests {
         assert!(back.trouble().unwrap().contains("last good copy"));
         assert!(back.trouble().is_none(), "said once");
         assert!(!fs::read_to_string(&path).unwrap().contains(&a.id.to_string()));
+        // A normal restart after recovery keeps the same membership.
+        drop(back);
+        let restarted = Paired::load(&path);
+        assert!(!restarted.allows(&a.id.0));
+        assert!(restarted.allows(&b.id.0));
         let _ = fs::remove_dir_all(&d);
     }
 

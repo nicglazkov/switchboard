@@ -52,6 +52,44 @@ class Rehearsal(unittest.TestCase):
             self.assertEqual((home / 'data').read_bytes(), b'old')
             self.assertEqual((home.parent / 'after-update/data').read_bytes(), b'new')
 
+    def test_live_writer_reopens_the_restored_path_for_each_previous_version(self):
+        import subprocess
+        import sys
+        writer = """
+import os, sys
+from pathlib import Path
+for line in sys.stdin:
+    with (Path(sys.argv[1]) / 'history').open('a') as f:
+        f.write(line)
+    print(os.getpid(), flush=True)
+"""
+        for version in ('1.0.9', '1.0.10'):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as root:
+                saved, home = Path(root) / 'saved', Path(root) / 'home'
+                home.mkdir()
+                (saved / 'home').mkdir(parents=True)
+                (saved / 'home/history').write_text(version + '\n')
+                (saved / 'ready').touch()
+                with subprocess.Popen([sys.executable, '-I', '-B', '-c', writer, str(home)],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+                    try:
+                        pid = None
+                        for action in ('updated', 'restored'):
+                            if action == 'restored':
+                                lab.restore(home, saved)
+                            child.stdin.write(action + '\n')
+                            child.stdin.flush()
+                            current = int(child.stdout.readline())
+                            if pid is None:
+                                pid = current
+                            self.assertEqual(current, pid)
+                    finally:
+                        child.stdin.close()
+                        child.wait(timeout=10)
+                self.assertEqual(child.returncode, 0)
+                self.assertEqual((home / 'history').read_text(), version + '\nrestored\n')
+                self.assertEqual((home.parent / 'after-update/history').read_text(), 'updated\n')
+
     def test_by_hand_uses_two_newest_versions_and_refuses_changed_bytes(self):
         import hashlib
         import io

@@ -463,6 +463,7 @@ impl BoardView {
         }
         let id = item.id.clone();
         let id_open = item.id.clone();
+        let visit = c.app.prefs_epoch;
         let read = item.read;
         let open_item = item.clone();
         let has_chat = item.chat_key().is_some();
@@ -511,9 +512,12 @@ impl BoardView {
                                     ui::line_btn(&t, SharedString::from(format!("act-open-{}", item.id)), 26.)
                                         .px(px(10.))
                                         .text_size(crate::ui::font(12.5))
-                                        .aria_label("Open chat")
+                                        .aria_label(activity_label("Open chat", item))
                                         .child("Open chat")
                                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            if this.app.read(cx).prefs_epoch != visit {
+                                                return;
+                                            }
                                             if !read {
                                                 this.app.update(cx, |s, cx| {
                                                     s.activity_op(serde_json::json!({"op": "read", "id": id_open}), cx)
@@ -531,8 +535,12 @@ impl BoardView {
                                     .px(px(10.))
                                     .text_size(crate::ui::font(12.5))
                                     .text_color(t.dim)
+                                    .aria_label(activity_label(if read { "Mark unread" } else { "Mark read" }, item))
                                     .child(if read { "Mark unread" } else { "Mark read" })
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        if this.app.read(cx).prefs_epoch != visit {
+                                            return;
+                                        }
                                         let op = if read { "unread" } else { "read" };
                                         this.app.update(cx, |s, cx| {
                                             s.activity_op(serde_json::json!({"op": op, "id": id}), cx)
@@ -542,6 +550,15 @@ impl BoardView {
                     ),
             )
             .into_any_element()
+    }
+}
+
+fn activity_label(action: &str, item: &sb_core::activity::ActivityItem) -> String {
+    let title = item.title.trim();
+    let title = if title.is_empty() { item.kind_label() } else { title };
+    match item.label.as_deref().or(item.machine.as_deref()) {
+        Some(place) => format!("{action}, {title} on {place}"),
+        None => format!("{action}, {title}"),
     }
 }
 
@@ -620,6 +637,8 @@ mod tests {
             at: Some(1789900000.0),
             read: false,
         };
+        assert_eq!(super::activity_label("Open chat", &item), "Open chat, Nightly check on Studio");
+        assert_eq!(super::activity_label("Mark read", &item), "Mark read, Nightly check on Studio");
         // Chat is not in snap.sessions (it is asleep / aged off the live board).
         v.update(cx, |v, cx| v.open_activity_chat(&item, cx));
         cx.run_until_parked();
@@ -631,6 +650,20 @@ mod tests {
             assert_eq!(tab.sid.as_deref(), Some("cccccccc-cccc-cccc-cccc-cccccccccccc"));
             assert_eq!(tab.title, "Nightly check");
             assert!(tab.asleep.shown_page().is_some(), "sleeping activity item opens as an asleep page");
+        });
+        let mut other = item;
+        other.machine = Some("work".into());
+        other.label = Some("Work".into());
+        other.url = None;
+        for _ in 0..2 {
+            v.update(cx, |v, cx| v.open_activity_chat(&other, cx));
+            cx.run_until_parked();
+        }
+        v.read_with(cx, |v, cx| {
+            assert_eq!(v.tabs.len(), 2);
+            for machine in ["studio", "work"] {
+                assert!(v.tabs.iter().any(|tab| tab.read(cx).machine == machine));
+            }
         });
     }
 }

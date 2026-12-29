@@ -180,6 +180,140 @@ class TermModeTest(unittest.TestCase):
             self.assertEqual(self.sb.run_term('term c03ef0d9', isatty=lambda: True, execve=gone), 127)
         self.assertIn("couldn't start Claude Code", err.getvalue())
 
+    def test_busy_attach_in_a_private_terminal(self):
+        import threading
+        sid = 'aaaaaaaa-1111-2222-3333-444444444444'
+        bg = 'c03ef0d9'
+        path = Path(self.tmp) / 'messages.jsonl'
+        for text in ('review /this', 'one\ntwo\tthree', 'look @/work/screen.png', 'long ' * 3500):
+            with self.subTest(text=text[:12]):
+                path.write_bytes(b'')
+                read, output = os.pipe()
+                keys, write = os.pipe()
+                seen = []
+                paste = b'\x1b[200~' + text.replace('\n', '\r').encode() + b'\x1b[201~'
+
+                def draw(value):
+                    frame = '\x1b[?2004h\x1b[2J\x1b[HWorking\r\n────────\r\n❯ ' + value + '\x1b(B\r\n────────\r\n  ? for shortcuts'
+                    self.sb._win_codex_input(output, frame.encode())
+
+                def terminal():
+                    try:
+                        draw('')
+                        data = b''
+                        while len(data) < len(paste):
+                            piece = os.read(keys, 4096)
+                            if not piece:
+                                return
+                            data += piece
+                        seen.append(data)
+                        draw('[Pasted text #1 +2 lines]' if len(text) > 100 else text.replace('\n', '\r\n  '))
+                        seen.append(os.read(keys, 1))
+                        path.write_text(json.dumps({'type': 'user', 'sessionId': sid, 'message': {'content': text}}) + '\n')
+                        draw('')
+                        seen.append(os.read(keys, 1))  # detach, no extra key
+                    finally:
+                        os.close(output)
+                        os.close(keys)
+
+                t = threading.Thread(target=terminal, daemon=True)
+                t.start()
+                out = io.StringIO()
+                with mock.patch.object(self.sb, 'IS_WIN', True), mock.patch.object(self.sb, '_claude_exe', return_value='claude'), \
+                        mock.patch.object(self.sb, '_win_codex_console', return_value=(read, write, None, None)) as console, \
+                        mock.patch.object(sys, 'stdin', io.StringIO(json.dumps([sid, bg, text, str(path)]))), \
+                        mock.patch.object(sys, 'stdout', out):
+                    result = self.sb._attach_worker()
+                t.join(5)
+                os.close(read)
+                self.assertEqual(result, 'sent')
+                console.assert_called_once_with(['claude', 'attach', bg])
+                self.assertEqual(seen, [paste, b'\r', b''])
+                self.assertEqual(out.getvalue(), 'enter\n')
+
+    @unittest.skipIf(os.name == 'nt', 'Unix PTY')
+    def test_busy_attach_with_a_real_pty_and_a_stand_in_cli(self):
+        path = Path(self.tmp) / 'chat.jsonl'
+        path.write_bytes(b'')
+        text = 'first\nsecond'
+        script = r"""
+import json, os, sys, tty
+tty.setraw(0)
+frame = '\x1b[?2004h\x1b[2J\x1b[H────────\r\n❯ {}\r\n────────\r\n  ? for shortcuts'
+def paint(words):
+    os.write(1, frame.format(words).encode())
+def take(want):
+    got = b''
+    while len(got) < len(want):
+        piece = os.read(0, len(want) - len(got))
+        if not piece:
+            sys.exit(2)
+        got += piece
+    if got != want:
+        sys.exit(3)
+paint('')
+take(b'\x1b[200~first\rsecond\x1b[201~')
+paint('first\r\n  second')
+take(b'\r')
+with open(sys.argv[1], 'a') as f:
+    f.write(json.dumps(dict(type='queue-operation', operation='enqueue', content='first\nsecond')) + '\n')
+paint('')
+os.read(0, 1)
+"""
+        argv = [sys.executable, '-c', script, str(path)]
+        data = json.dumps(['sid', 'c03ef0d9', text, str(path)])
+        with mock.patch.object(self.sb, 'attach_argv', return_value=argv), \
+                mock.patch.object(sys, 'stdin', io.StringIO(data)), mock.patch.object(sys, 'stdout', io.StringIO()):
+            self.assertEqual(self.sb._attach_worker(), 'sent')
+
+    def test_busy_box_rejects_a_menu_draft_and_incomplete_redraw(self):
+        view = self.sb._AttachScreen()
+        frame = '──────\r\n❯ {}\r\n──────\r\n  ? for shortcuts'
+        for text, expected in (('draft', 'draft'), ('1. Yes', None), ('', '')):
+            raw = ('\x1b[?2004h\x1b[H\x1b[2J' + frame.format(text)).encode()
+            for byte in raw:
+                view.feed(bytes([byte]))
+            self.assertEqual(view.box(), expected)
+        view.feed(b'\x1b[?2026h')
+        self.assertIsNone(view.box())
+        view.feed(b'\x1b[?2026l\r\n  Enter to confirm')
+        self.assertIsNone(view.box())
+
+    def test_busy_attach_never_answers_a_question_or_retypes_after_enter(self):
+        for frames, questions, expected, writes in (
+                (['draft'], [], 'queue', 0), ([None], [], 'queue', 0),
+                ([''], [True], 'queue', 0), (['', 'hello'], [False, True], 'queue', 1),
+                (['', None], [False], 'queue', 1), (['', 'hello', None], [False, False], 'unclear', 2),
+                (['', 'hello', ''], [False, False], 'unclear', 2)):
+            with self.subTest(frames=frames, questions=questions):
+                out = []
+                old = io.BytesIO(b'{"type":"user","message":{"content":"hello"}}\n')
+                with mock.patch.object(self.sb, '_attach_question', side_effect=questions):
+                    result = self.sb._attach_submit('sid', 'hello', old, mock.Mock(side_effect=frames),
+                                                    out.append, lambda: None, clock=mock.Mock(side_effect=[0, 8]))
+                self.assertEqual((result, len(out)), (expected, writes))
+                self.assertEqual(out.count(b'\r'), int(writes == 2))
+
+    def test_busy_rpc_only_attaches_to_an_unwatched_background_chat(self):
+        sid = 'aaaaaaaa-1111-2222-3333-444444444444'
+        row = dict(sessionId=sid, kind='background', status='busy', id='c03ef0d9', account='work')
+        req = dict(verb='busy_send', sid=sid, text='Hello')
+        with mock.patch.object(self.sb, 'claude_procs', return_value={}), \
+                mock.patch.object(self.sb, 'find_session', return_value=('chat.jsonl', {})), \
+                mock.patch.object(self.sb, 'attach_env', return_value={}) as env, \
+                mock.patch.object(self.sb, 'attached', return_value=True) as attached, \
+                mock.patch.object(self.sb.subprocess, 'run') as run:
+            for change in ({}, {'status': 'waiting'}, {'kind': 'interactive'}):
+                self.assertEqual(self.sb.rpc(req, 100, agents=[dict(row, **change)])['delivery'], 'queue')
+            run.assert_not_called()
+            attached.return_value = False
+            for reply, expected in ((b'queue\n', 'queue'), (b'enter\nqueue\n', 'unclear'), (b'enter\nsent\n', 'sent')):
+                run.return_value.stdout = reply
+                self.assertEqual(self.sb.rpc(req, 100, agents=[row])['delivery'], expected)
+                self.assertNotIn('Hello', run.call_args.args[0])
+                self.assertEqual(json.loads(run.call_args.kwargs['input'])[2], 'Hello')
+            env.assert_called_with('work')
+
     def test_main_routes_on_ssh_original_command(self):
         with mock.patch.dict(os.environ, {'SSH_ORIGINAL_COMMAND': 'term c03ef0d9'}), \
                 mock.patch.object(self.sb, 'run_term', return_value=7) as rt:

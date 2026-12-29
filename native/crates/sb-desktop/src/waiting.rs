@@ -377,9 +377,7 @@ impl Waiting {
     }
 
     fn stop_sent(&mut self, id: String, cx: &mut Context<Self>) {
-        if !self.sent_work.iter().any(|r| r.id == id && !r.stopping && r.can.iter().any(|c| c == "stop"))
-            || !self.stopping.insert(id.clone())
-        {
+        if !self.sent_work.iter().any(|r| r.id == id && r.can_stop()) || !self.stopping.insert(id.clone()) {
             return;
         }
         self.sent_epoch += 1;
@@ -2071,7 +2069,7 @@ impl Waiting {
                             .gap(px(6.))
                             .child(ui::machine_icon(task.machine.as_deref().unwrap_or("auto"), 14., t.dim))
                             .child(small(&t, format!("{status} · {place}")).flex_1())
-                            .when(!busy && !task.stopping && task.can.iter().any(|op| op == "stop"), |d| {
+                            .when(!busy && task.can_stop(), |d| {
                                 d.child(
                                     ui::line_btn(&t, SharedString::from(format!("stop-{id}")), 28.)
                                         .aria_label(format!("Stop {title}"))

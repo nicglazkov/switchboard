@@ -110,6 +110,45 @@ fn delay(s: &str, duration: f64) -> f64 {
         ]
         .iter()
         .any(|phrase| tail == *phrase || tail.ends_with(&format!(" {phrase}")))
+        || ["check on", "work on", "based on"].iter().any(|end| tail.ends_with(end))
+        || matches!(
+            last,
+            "of" | "from"
+                | "at"
+                | "in"
+                | "into"
+                | "between"
+                | "through"
+                | "without"
+                | "whether"
+                | "while"
+                | "until"
+                | "unless"
+                | "than"
+                | "also"
+                | "is"
+                | "are"
+                | "was"
+                | "were"
+                | "could"
+                | "would"
+                | "should"
+                | "i"
+                | "we"
+                | "they"
+                | "he"
+                | "she"
+                | "by"
+                | "er"
+                | "erm"
+                | "its"
+                | "our"
+                | "their"
+                | "these"
+                | "those"
+                | "some"
+                | "every"
+        )
         || trailing_off
         || (!complete && matches!(last, "like" | "that") && tail != "cancel that")
         || matches!(
@@ -180,11 +219,25 @@ fn delay(s: &str, duration: f64) -> f64 {
                     | "also"
             ))
     {
-        if duration >= 12. { 2.5 } else { 1.8 }
+        if duration >= 12. { 2.5 } else { 2.0 }
     } else if duration >= 12. {
         1.2
-    } else if complete
-        || stops_work(&tail)
+    } else if s.ends_with(['?', '？'])
+        || matches!(
+            tail.as_str(),
+            "what's running"
+                | "what is running"
+                | "who needs me"
+                | "what needs me"
+                | "which computers are online"
+                | "what finished"
+                | "what's finished"
+        )
+    {
+        if duration < 4. { 0.45 } else { 0.65 }
+    } else if complete && !stops_work(&tail) {
+        if duration < 4. { 0.45 } else { 0.75 }
+    } else if stops_work(&tail)
         || matches!(
             tail.as_str(),
             "yes"
@@ -214,6 +267,39 @@ fn delay(s: &str, duration: f64) -> f64 {
     }
 }
 
+// Bound the search as well as the cut. A later matching word cannot absorb a correction.
+pub(super) fn echo_prefix(text: &str, sample: &str, limit: usize) -> usize {
+    let spoken: Vec<_> = sample.split_whitespace().collect();
+    let keys: Vec<_> = text.split_whitespace().take(limit + 1).map(normalized).collect();
+    let mut best = 0;
+    for (start, word) in spoken.iter().enumerate() {
+        if keys.first().is_none_or(|key| key.as_str() != *word) {
+            continue;
+        }
+        let (mut at, mut hits, mut missed, mut end) = (start, 0, 0, 0);
+        for (n, key) in keys.iter().take(limit).enumerate() {
+            let near = &spoken[at..spoken.len().min(at + 5)];
+            if let Some(i) = near.iter().position(|word| {
+                *word == key.as_str() || (n + 1 == keys.len() && key.len() > 1 && word.starts_with(key))
+            }) {
+                at += i + 1;
+                hits += 1;
+                missed = 0;
+                end = n + 1;
+            } else {
+                missed += 1;
+                if missed > 2 || matches!(key.as_str(), "no" | "not" | "never" | "don't") {
+                    break;
+                }
+            }
+        }
+        if hits * 3 >= end * 2 && (hits > 1 || end == keys.len()) {
+            best = best.max(end);
+        }
+    }
+    best
+}
+
 #[derive(Default)]
 pub struct Mind {
     pub words: String,
@@ -226,11 +312,14 @@ pub struct Mind {
     pub suppressed: bool,
     pub echo: String,
     pub until: f64,
+    raw_words: usize,
+    echo_limit: Option<usize>,
     ignored: String,
     ignored_noise: bool,
     committed: String,
     began: f64,
     changed: f64,
+    revised: f64,
     sound: Option<f64>,
     release: bool,
     manual_end: Option<f64>,
@@ -247,6 +336,10 @@ impl Mind {
         } else if !self.heard.is_empty() {
             self.cut = Some(tail(&self.heard, 2000));
         }
+    }
+
+    pub fn begin_overlap(&mut self) {
+        self.echo_limit = Some(self.raw_words + 3);
     }
 
     pub fn activity(&mut self, now: f64) {
@@ -285,7 +378,7 @@ impl Mind {
         // but only the completed prefix belongs in the interruption record.
         let Some(prefix) = played else { return self.recognize(input, now, Some("")) };
         let current = speaking.strip_prefix(prefix).unwrap_or_default().trim_start();
-        let word: String = current.chars().take(48).take_while(|c| !c.is_whitespace()).collect();
+        let word = current.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
         self.recognize(input, now, Some(&format!("{} {word}", tail(prefix, 120))))
     }
 
@@ -298,6 +391,7 @@ impl Mind {
             return false;
         }
         let mut text = input.trim().to_owned();
+        self.raw_words = text.split_whitespace().count();
         let phrase = normalized(&text);
         if phrase.is_empty() {
             return false;
@@ -368,10 +462,15 @@ impl Mind {
             let sample = normalized(&format!("{} {}", recent, tail(playback.unwrap_or_default(), 120)));
             // A quick answer after the reader finishes is speech unless the reader actually said it.
             let assent = matches!(phrase.as_str(), "mm hm" | "mm hmm" | "mhm" | "yeah" | "right" | "okay");
-            if (playback.is_some() && assent) || format!(" {sample} ").contains(&format!(" {phrase} ")) {
+            let skip = echo_prefix(&text, &sample, self.echo_limit.unwrap_or(3));
+            if (playback.is_some() && assent) || skip == text.split_whitespace().count() {
                 self.ignored = phrase;
                 self.ignored_noise = assent;
                 return false;
+            }
+            if skip > 0 {
+                self.ignored = normalized(&text.split_whitespace().take(skip).collect::<Vec<_>>().join(" "));
+                self.ignored_noise = false;
             }
         }
         if !answer && !command && !self.ignored.is_empty() {
@@ -415,7 +514,8 @@ impl Mind {
         }
         let words = format!("{} {}", self.committed, text).trim().to_owned();
         if words != self.words {
-            self.changed = self.sound.map_or(now, |sound| now.min(sound + 0.15));
+            self.revised = now;
+            self.changed = self.sound.unwrap_or(now);
             self.words = words;
         }
         let key = normalized(&self.words.chars().take(96).collect::<String>());
@@ -430,6 +530,8 @@ impl Mind {
 
     pub fn seal(&mut self) {
         self.committed.clone_from(&self.words);
+        self.raw_words = 0;
+        self.echo_limit = None;
         self.ignored.clear();
     }
 
@@ -444,12 +546,13 @@ impl Mind {
     }
 
     pub fn settled(&self, now: f64) -> bool {
-        now - self.changed >= delay(&self.words, self.changed - self.began)
+        now - self.revised >= 0.25 && now - self.changed >= delay(&self.words, self.changed - self.began)
     }
 
     pub fn due(&self, now: f64) -> bool {
         !self.muted
             && !self.words.is_empty()
+            && now - self.revised >= 0.25
             && if self.locked {
                 self.release && now - self.changed >= 0.8
             } else if let Some(at) = self.manual_end {
@@ -477,6 +580,8 @@ impl Mind {
         self.sound = None;
         self.words.clear();
         self.committed.clear();
+        self.raw_words = 0;
+        self.echo_limit = None;
         self.ignored.clear();
         self.release = false;
         self.locked = false;
@@ -501,7 +606,7 @@ impl Draft {
         let (machine, sid) = key.split_once(':').unwrap_or_default();
         let prep = json!({"machine":machine,"sid":sid,"id":lease,"op":"next","message_id":new_id(),
             "text":mind.words,"cut":mind.cut.is_some(),"heard":mind.cut.as_deref().unwrap_or(""),"more":mind.more});
-        Self { prep, prep_id: new_id(), send_id: new_id(), wire: None, job: None, at, uncertain: false, wake: false }
+        Self { prep, prep_id: new_id(), send_id: new_id(), wire: None, job: None, at, uncertain: false, wake: true }
     }
 
     pub fn body(&self) -> (Value, String) {
@@ -529,6 +634,7 @@ impl Draft {
 pub struct Feed {
     pub after: Option<u64>,
     pub expect: Option<String>,
+    pub expect_id: Option<String>,
     pub working: bool,
     pub idle: bool,
     seen: HashMap<(u64, String), String>,
@@ -538,7 +644,9 @@ pub struct Feed {
 
 impl Feed {
     pub fn read(&mut self, page: ApiTranscript, discard: bool) -> Vec<String> {
-        let baseline = self.after.is_none() || page.reset;
+        let initial = self.after.is_none();
+        let mut baseline = initial || page.reset;
+        let last_user = page.items.iter().rposition(|item| item.k == "user");
         if baseline {
             self.seen.clear();
             self.pending = None;
@@ -560,8 +668,14 @@ impl Feed {
                 out.clear();
                 self.pending = None;
                 self.mentioned = false;
-                if !baseline && self.expect.as_ref().is_some_and(|w| w == &raw || Some(w) == item.paste.as_ref()) {
+                let current = self.expect_id.is_some() && self.expect_id == item.request_id;
+                let matches = self.expect.as_ref().is_some_and(|w| w == &raw || Some(w) == item.paste.as_ref());
+                // A fast answer can arrive with the first page. Later resets need a receipt.
+                if self.expect.is_some() && (current || (matches && (!baseline || (initial && last_user == Some(idx)))))
+                {
+                    baseline = false;
                     self.expect = None;
+                    self.expect_id = None;
                 }
                 continue;
             }
@@ -726,12 +840,16 @@ mod tests {
     fn pauses_follow_the_words_and_long_turns() {
         for (text, seconds, expected) in [
             ("Check this", 1., 0.9),
-            ("Can we move it to another chat instead?", 1., 1.8),
-            ("Who is working on?", 1., 1.8),
+            ("Can we move it to another chat instead?", 1., 2.0),
+            ("Who is working on?", 1., 2.0),
             ("Thanks", 1., 0.3),
             ("Go back", 1., 0.3),
             ("Never mind", 1., 0.3),
-            ("Ready?", 0., 0.3),
+            ("Ready?", 0., 0.45),
+            ("Ready?", 5., 0.65),
+            ("Done.", 1., 0.45),
+            ("Done.", 5., 0.75),
+            ("and also check on", 2., 2.),
             ("Go for it", 0., 0.3),
             ("Absolutely", 0., 0.3),
             ("What was that", 1., 0.3),
@@ -740,23 +858,23 @@ mod tests {
             ("Um, what’s going on?", 1., 0.3),
             ("What are we working on", 1., 0.3),
             ("What did I ask for?", 1., 0.3),
-            ("What’s going on with", 1., 1.8),
-            ("What did I ask for…", 1., 1.8),
-            ("Can you hear me,", 1., 1.8),
-            ("What’s going on...", 1., 1.8),
+            ("What’s going on with", 1., 2.0),
+            ("What did I ask for…", 1., 2.0),
+            ("Can you hear me,", 1., 2.0),
+            ("What’s going on...", 1., 2.0),
             ("The second one", 1., 0.3),
-            ("Maybe", 8., 1.8),
-            ("Make that", 1., 1.8),
-            ("I meant", 1., 1.8),
-            ("Wait while I think", 1., 1.8),
-            ("First fix the tests and", 4., 1.8),
-            ("Use red, no, I mean", 2., 1.8),
+            ("Maybe", 8., 2.0),
+            ("Make that", 1., 2.0),
+            ("I meant", 1., 2.0),
+            ("Wait while I think", 1., 2.0),
+            ("First fix the tests and", 4., 2.0),
+            ("Use red, no, I mean", 2., 2.0),
             ("Hold on", 1., 0.3),
             ("Cancel that", 1., 0.3),
-            ("I want", 1., 1.8),
-            ("so", 0., 1.8),
-            ("First", 0., 1.8),
-            ("Item 3", 0., 1.8),
+            ("I want", 1., 2.0),
+            ("so", 0., 2.0),
+            ("First", 0., 2.0),
+            ("Item 3", 0., 2.0),
             ("Ready?", 65., 1.2),
             ("and", 75., 2.5),
         ] {
@@ -807,7 +925,8 @@ mod tests {
         m.released(2.);
         m.recognize("Draft this", 2.3, None);
         assert!(!m.due(2.41));
-        assert!(m.due(2.43));
+        assert!(!m.due(2.43));
+        assert!(m.due(2.56));
         m.hold();
         assert!(!m.due(20.));
     }
@@ -819,7 +938,8 @@ mod tests {
         m.activity(1.7);
         assert!(!m.due(1.95));
         m.recognize("First thought!", 2., None);
-        assert!(m.due(2.16));
+        assert!(!m.due(2.16));
+        assert!(m.due(2.26));
         assert!(m.due(2.6));
         m.clear();
         m.echo = "cancel that".into();
@@ -863,6 +983,20 @@ mod tests {
     }
 
     #[test]
+    fn echo_search_stops_before_the_correction() {
+        let mut m = Mind::default();
+        m.begin_overlap();
+        assert!(m.recognize("It passed no, the other one", 1., Some("It passed the checks")));
+        assert_eq!(m.words, "no, the other one");
+        assert_eq!(echo_prefix("It missed the checks", "it passed the checks", 4), 4);
+        m.clear();
+        assert!(!m.recognize("One two", 2., Some("One two three four five six")));
+        m.begin_overlap();
+        assert!(m.recognize("One two three four five six", 2.2, Some("One two three four five six")));
+        assert_eq!(m.words, "six");
+    }
+
+    #[test]
     fn negation_survives_an_echo_match() {
         let mut m = Mind::default();
         assert!(!m.recognize("Don't", 1., Some("Don't")));
@@ -892,7 +1026,9 @@ mod tests {
         let line = "Working on it.";
         assert!(!m.recognize_in_reply("Working", 1., line, Some(""), true));
         assert!(!m.recognize_in_reply("Working on", 1.1, line, Some("Working "), true));
-        assert!(m.recognize_in_reply("it", 1.2, line, Some("Working "), true));
+        assert!(!m.recognize_in_reply("it", 1.2, line, Some("Working "), true));
+        assert!(m.recognize_in_reply("Working on it again", 1.3, line, Some("Working "), true));
+        assert_eq!(m.words, "again");
         m.interrupted("Working ", false);
         assert_eq!(m.cut.as_deref(), Some("Working "));
         m.clear();
@@ -1064,13 +1200,26 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(send["id"], prepare["message_id"]);
         assert_eq!(send["voice"], true);
-        assert_eq!(send["wake"], false);
+        assert_eq!(send["wake"], true);
+        assert_eq!(send["text"], "Read the full message in /up/spoken-message.txt");
+        assert!(send.get("heard").is_none());
         assert_eq!((send, second), d.body());
         assert!(saved.belongs_to("work:chat"));
         assert!(!saved.belongs_to("work:other"));
         assert!(saved.fresh(849));
         assert!(!saved.fresh(850));
         assert!(!saved.fresh(10 + 23 * 3600));
+    }
+
+    #[test]
+    fn first_page_can_include_the_turn_sent_before_it_loaded() {
+        let mut f = Feed { expect: Some("continue".into()), ..Feed::default() };
+        let first = page(
+            json!([{"k":"text","text":"Old."},{"k":"user","text":"continue"},
+            {"k":"text","text":"Done."}]),
+            false,
+        );
+        assert_eq!(f.read(first, false), ["Done."]);
     }
 
     #[test]

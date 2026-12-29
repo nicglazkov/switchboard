@@ -4,6 +4,13 @@ This choice applies to connections with device keys. It leaves existing server a
 firewall settings and the device key mode alone. Tailscale must already be running on each
 device. Direct means Switchboard is using an IP path. Tailscale may still relay that traffic.
 
+## When a helper accepts server addresses
+
+With device keys off, a new server or one that lost its settings marks its addresses as provisional.
+A helper with no saved addresses takes them on its first poll. A helper with addresses keeps them
+until the server finishes setup or someone sets automatic sleep. Changing an unrelated preference
+does not finish setup. With device keys on, the helper tries the local connection first. In mixed mode it can then try the network addresses.
+
 ## When the home computer changes ports
 
 If you connect with a device key, keep the pairing. If you connect by address, update each address you use, including any Tailscale address.

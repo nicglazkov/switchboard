@@ -890,9 +890,9 @@ class ServerAccountsTest(unittest.TestCase):
         for name in ('desk', 'tower'):
             self.f.machines[name]['label'] = 'Studio'
             self.f.state[name]['accounts'] = [dict(id='research', name='Lab', agent='claude')]
-        def choices(machine):
+        def choices(machine, client='phone'):
             return [(r['machine'], r['account']) for r in
-                    self.app.destinations({'machine': [machine], 'q': ['Studio Lab']}, 'phone')['rows']]
+                    self.app.destinations({'machine': [machine], 'q': ['Studio Lab']}, client)['rows']]
         self.assertEqual(choices('desk'), [('desk', 'research')])
         self.assertEqual(choices('tower'), [('tower', 'research')])
         self.f.state['tower']['accounts'] *= 2
@@ -900,6 +900,12 @@ class ServerAccountsTest(unittest.TestCase):
         self.assertEqual(choices('desk'), [('desk', 'research')])
         self.f.unlinked.add('desk')
         self.assertEqual(choices('desk'), [])
+        self.f.state['tower']['accounts'] = self.f.state['tower']['accounts'][:1]
+        self.assertEqual(choices('tower', 'desktop'), [('tower', 'research')])
+        self.f.unlinked.remove('desk')
+        self.f.state['desk']['accounts'][0]['id'] = 'replacement'
+        self.assertEqual(choices('desk'), [('desk', 'replacement')])
+        self.assertEqual(choices('tower', 'desktop'), [('tower', 'research')])
 
     def test_page_pressure_is_per_client_and_recovers_next_minute(self):
         for _ in range(120):

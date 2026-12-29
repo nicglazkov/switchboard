@@ -60,7 +60,28 @@ fn name_of(pid: u32) -> Option<String> {
     Some(s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(target_os = "macos")]
+fn name_of(pid: u32) -> Option<String> {
+    // Closing a window checks every local tab on the UI thread.
+    #[link(name = "proc")]
+    unsafe extern "C" {
+        fn proc_name(pid: i32, buffer: *mut std::ffi::c_void, size: u32) -> i32;
+    }
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is writable for the supplied byte count.
+    let n = unsafe { proc_name(pid.try_into().ok()?, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    let name = std::str::from_utf8(buf.get(..usize::try_from(n).ok()?)?).ok()?.trim_end_matches('\0');
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn local_close_can_read_the_foreground_process_without_ps() {
+    assert!(name_of(std::process::id()).is_some());
+    assert_eq!(name_of(u32::MAX), None);
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn name_of(pid: u32) -> Option<String> {
     let out = sb_core::quiet::command("ps").args(["-o", "comm=", "-p", &pid.to_string()]).output().ok()?;
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -513,9 +534,9 @@ mod tests {
         until("the program is in front", || pty.busy().as_deref() == Some(name));
         let front = pty.master.lock().unwrap().process_group_leader().unwrap();
         let line = format!("touch {}\n", ran.display());
-        conn.tx.try_send(ToHub::Input(line.repeat(256 * 1024 / line.len() + 1).into_bytes())).unwrap();
-        // the write is stuck by now
-        std::thread::sleep(Duration::from_millis(300));
+        assert!(pty.paste(&conn.tx, line.repeat(256 * 1024 / line.len() + 1).into_bytes()));
+        until("the paste reached the writer", || pty.keys.lock().writing);
+        assert!(!pty.keys.sent(Duration::from_millis(300)), "the paste should still be blocked");
         // more keys than the queue used to hold
         for _ in 0..400 {
             conn.tx.try_send(ToHub::Input(b"x".to_vec())).expect("no key is dropped");
@@ -535,6 +556,7 @@ mod tests {
         conn.tx.try_send(ToHub::Input(b"echo so-$((40+2))\n".to_vec())).unwrap();
         until("the shell answers", || String::from_utf8_lossy(&shown.lock().unwrap()).contains("so-42"));
         assert!(!ran.exists(), "the paste ran after Ctrl+C");
+        assert_eq!(pty.keys.lock().pastes, 0, "the interrupted paste released its slot");
         let text = || String::from_utf8_lossy(&shown.lock().unwrap()).into_owned();
         until("the tab hears that the paste was cut off", || text().contains("<cut off>"));
         // With nothing waiting, Ctrl+C throws nothing away and says nothing.
@@ -835,6 +857,26 @@ fn a_cancelled_windows_piece_is_not_retried_after_interrupted() {
     }
     let keys = Keys::default();
     assert!(!keys.write_piece(&mut Blocked(&keys), b"paste", 0));
+}
+
+#[test]
+fn cancelling_a_large_paste_drops_queued_keys_and_preserves_new_input() {
+    let keys = Keys::default();
+    let before = keys.lock().called_off;
+    keys.enqueue(vec![1; 256 * 1024], true);
+    for _ in 0..400 {
+        keys.push(vec![2]);
+    }
+    keys.call_off();
+    assert!(keys.lock().waiting.is_empty());
+    let mut output = Vec::new();
+    assert!(!keys.write_piece(&mut output, b"old", before));
+    let after = keys.lock().called_off;
+    assert!(keys.write_piece(&mut output, b"next", after));
+    assert_eq!(output, b"next");
+    keys.over();
+    let (tx, _rx) = smol::channel::unbounded();
+    assert!(!keys.paste(&tx, vec![3]));
 }
 
 #[test]

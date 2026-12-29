@@ -46,6 +46,30 @@ pub type Release = (&'static str, &'static [Group]);
 /// "Android:", "Server:"). scripts/changelog.py writes CHANGELOG.md from this list.
 pub const RELEASES: &[Release] = &[
     (
+        "0.9.53",
+        &[
+            Changed(&[
+                "A message to a busy Claude chat reaches it during its turn. It no longer waits for the turn to end.",
+                "iPhone: A second message leaves right after the first, even while the first is still on its way.",
+                "iPhone: In a voice call you can ask the next question before the first one is answered.",
+                "Voice calls on the desktop follow the same rules as on iPhone. Your sentences stay whole and an answer is spoken as soon as it’s there.",
+                "Android: Messages go out at once in every chat, also while a question is open or a long job runs.",
+                "Android: Files has places and recent folders, History can search inside messages, and New chat lets you pick the Claude account.",
+                "Android: Settings has sub-chat notifications and permissions, and you can pick a chat’s tools from the library.",
+                "Android: Switching models can stop the current reply, and shows what the switch may cost.",
+            ]),
+            Fixed(&[
+                "Pasted code keeps its indentation and line breaks when it starts a new chat.",
+                "Two pull requests with the same number in different repositories no longer mix.",
+                "The terminal menu opens at once when a folder on the computer’s path can’t be reached.",
+                "iPhone: Two quick taps on the list open only the first chat.",
+                "iPhone: After a break in the connection, open pages load again by themselves.",
+                "iPhone: A short noise no longer swallows your spoken answer.",
+                "Uninstalling also removes the link that opens the app at sign-in.",
+            ]),
+        ],
+    ),
+    (
         "0.9.52",
         &[
             Changed(&[

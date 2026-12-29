@@ -397,7 +397,10 @@ pub fn app(cx: &App) -> Entity<AppState> {
 
 /// The shells on this computer, for local terminal tabs, as far as they are found (`find_shells`).
 pub fn profiles() -> Arc<[sb_core::term::shells::Profile]> {
-    sb_core::term::shells::profiles()
+    if cfg!(test) {
+        return sb_core::term::shells::profiles();
+    }
+    sb_core::term::shells::cached_profiles().unwrap_or_default()
 }
 
 /// Looks for the shells on a thread of its own, and draws the windows again when the list changed. At launch, and
@@ -2450,6 +2453,13 @@ impl AppState {
     }
 
     /// Updates synced read/unread state on the server (#171). Quiet: never fires notifications.
+    fn activity_reply(&mut self, edits: u64, feed: sb_core::activity::ActivityFeed) {
+        if self.edits == edits {
+            self.snap.activity = feed;
+            self.edits += 1;
+        }
+    }
+
     pub fn activity_op(&mut self, body: serde_json::Value, cx: &mut Context<Self>) {
         #[cfg(test)]
         self.activity_sent.push(body.clone());
@@ -2477,15 +2487,13 @@ impl AppState {
         }
         self.edits += 1;
         cx.notify();
-        self.call(
+        let edits = self.edits;
+        self.call_prefs(
             cx,
             move |core| core.activity_op(&body),
             move |st, res, cx| {
                 match res {
-                    Ok(feed) => {
-                        st.snap.activity = feed;
-                        st.edits += 1;
-                    }
+                    Ok(feed) => st.activity_reply(edits, feed),
                     Err(e) => st.toast("Couldn't update activity", Some(e.to_string()), true, cx),
                 }
                 st.refresh(cx);
@@ -7235,6 +7243,49 @@ mod list_tests {
             assert_eq!(look(s, serde_json::Value::Null, Some(true)), (false, 1), "the home computer is away");
             assert_eq!(look(s, serde_json::json!([]), Some(true)), (true, 0), "back, and not listed yet");
             assert!(s.alerts.heard().contains("studio:a"));
+        });
+    }
+
+    #[gpui::test]
+    fn late_activity_reply_cannot_undo_a_newer_read(cx: &mut TestAppContext) {
+        let app = cx.update(init_for_test);
+        app.update(cx, |s, cx| {
+            let feed = |read| {
+                serde_json::from_value(serde_json::json!({
+                    "unread": if read { 0 } else { 1 },
+                    "items":[{"id":"a","kind":"ask","title":"Test","text":"Run?","tone":"info",
+                        "machine":"m","sid":"s","read":read}]
+                }))
+                .unwrap()
+            };
+            s.snap.activity = feed(true);
+            s.activity_op(serde_json::json!({"op":"unread","id":"a"}), cx);
+            let earlier = s.edits;
+            s.activity_op(serde_json::json!({"op":"read","id":"a"}), cx);
+            s.activity_reply(earlier, feed(false));
+            assert_eq!(s.snap.activity.unread, 0);
+            assert_eq!(s.snap.activity.items[0].chat_key().as_deref(), Some("m:s"));
+            s.activity_reply(s.edits, feed(false));
+            assert_eq!(s.snap.activity.unread, 1);
+        });
+    }
+
+    #[gpui::test]
+    fn losing_and_recovering_home_updates_the_last_seen_notice(cx: &mut TestAppContext) {
+        let app = cx.update(init_for_test);
+        app.update(cx, |s, _| {
+            for last in [Some(990.), Some(500.), None, Some(1200.)] {
+                s.snap.away = Some(sb_core::api::ApiAway {
+                    home: Some(sb_core::api::ApiAwayHome { last_seen: last, ..Default::default() }),
+                    ..Default::default()
+                });
+                let words = s.away().unwrap().home_status(1000.);
+                assert!(words.contains("asleep"));
+                assert_eq!(words.contains("Last seen"), last.is_some_and(|n| n <= 1000.));
+                assert!(s.away_reason().is_some());
+                s.snap.away = None;
+                assert!(s.away_reason().is_none());
+            }
         });
     }
 

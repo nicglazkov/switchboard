@@ -50,6 +50,9 @@ static BOOL revision(NSString *event) {
 
 @interface SBVoiceInput : NSObject
 @property(atomic) BOOL received;
+@property(atomic) double echoFloor;
+@property(atomic) double onset;
+@property(atomic) BOOL playing;
 @property(atomic) BOOL changed;
 @property(atomic, strong) SFSpeechAudioBufferRecognitionRequest *sink;
 @end
@@ -117,6 +120,7 @@ static SBLocalVoice *delegate;
     [task cancel];
     task = nil;
     recognizer = nil;
+    source.playing = NO;
     ducked = NO;
     speaker.delegate = nil;
     [speaker stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
@@ -202,6 +206,7 @@ static SBLocalVoice *delegate;
 }
 
 + (void)hush {
+    source.playing = NO;
     ducked = NO;
     speaker.delegate = nil;
     [speaker stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
@@ -215,6 +220,10 @@ static SBLocalVoice *delegate;
 
 // AVSpeechSynthesizer cannot change volume on an utterance in flight.
 // Briefly pause at voice onset. Resume on noise, cancel on real words.
++ (void)learnEcho {
+    source.echoFloor = fmin(0.03, fmax(source.echoFloor, source.onset));
+}
+
 + (void)duck {
     if (speaker.isSpeaking && !ducked)
         ducked = [speaker pauseSpeakingAtBoundary:AVSpeechBoundaryImmediate];
@@ -355,7 +364,10 @@ static SBLocalVoice *delegate;
                 double seconds = buffer.frameLength / buffer.format.sampleRate;
                 elapsed += seconds;
                 floorLevel += (level - floorLevel) * fmin(1, seconds * (level < floorLevel ? 6 : 0.45));
-                if (level > fmax(0.003, floorLevel * 1.5) && elapsed > 0.08) {
+                double threshold = fmax(0.003, floorLevel * 1.5);
+                if (capture.playing) threshold = fmax(threshold, capture.echoFloor * 1.2);
+                if (level > threshold && elapsed > 0.08) {
+                    capture.onset = level;
                     elapsed = 0;
                     dispatch_async(dispatch_get_main_queue(), ^{
                         if (turn == current && source == capture) [self emit:@"V"];
@@ -425,6 +437,7 @@ static SBLocalVoice *delegate;
     delegate = [SBLocalVoice new];
     speaker = [AVSpeechSynthesizer new];
     speaker.delegate = delegate;
+    source.playing = YES;
     [speaker speakUtterance:line];
 }
 
@@ -444,7 +457,10 @@ static SBLocalVoice *delegate;
 
 - (void)speechSynthesizer:(AVSpeechSynthesizer *)s didFinishSpeechUtterance:(AVSpeechUtterance *)u {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (s == speaker) [SBLocalVoice emit:@"D"];
+        if (s == speaker) {
+            source.playing = NO;
+            [SBLocalVoice emit:@"D"];
+        }
     });
 }
 @end

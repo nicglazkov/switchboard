@@ -262,6 +262,13 @@ class AutoServer(unittest.TestCase):
                 app.feat.auto.route('notes', 'garden-app', **args)
         with self.assertRaises(server.HttpError):
             app.feat.auto.route('requires CUDA', 'garden-app')
+        self.f.ask_ok = False
+        preview = app.post('/api/route', dict(prompt='notes', folder='garden-app', rules=True))
+        job = app.post('/api/new', dict(machine='auto', folder='garden-app', prompt='notes'))
+        done = self.wait(job['job'])
+        self.assertEqual((done['state'], done['machine']), ('done', preview['machine']))
+        (where, start), = self.f.verbs('start')
+        self.assertEqual((where, start['folder']), ('desk', 'switchboard'))
         app.post('/api/projects', rule, 'SwitchboardDesktop/1')
         self.assertIsNone(p.auto_copy('garden-app'))
 
@@ -521,6 +528,20 @@ class CapsProbe(unittest.TestCase):
             self.assertIsNone(sb._git_exe())
             self.assertTrue(sb._git_top(self.tmp))
             self.assertEqual(set(ran), {'/usr/bin/xcode-select'})
+            # Exercise the first list, a manual refresh and the first list after cache expiry.
+            with mock.patch.object(sb, 'machine_root', return_value=Path(self.tmp)), \
+                    mock.patch.object(sb, 'live_caps', side_effect=lambda caps: caps), \
+                    mock.patch.object(sb, '_computer_use', return_value=None), \
+                    mock.patch.object(sb, '_chrome', return_value=None), \
+                    mock.patch.object(sb, '_iphone', return_value='none'), \
+                    mock.patch.object(sb, '_ios_sim', return_value=False):
+                for now, force in ((1, False), (2, True), (3 + sb.CAPS_TTL, False)):
+                    ran.clear()
+                    caps = sb.machine_caps(now, force=force)
+                    self.assertEqual(caps['measured'], now)
+                    self.assertIsNone(caps['tools']['python'])
+                    self.assertIn('/usr/bin/xcode-select', ran)
+                    self.assertTrue(set(ran).isdisjoint(set(found) | set(found.values())), ran)
             tools.mkdir()  # installed since: it is real now
             self.assertEqual(sb._python(), '3.9')
             self.assertEqual(sb._git_exe(), '/usr/bin/git')

@@ -37,7 +37,7 @@ def _title(s):
     return t if len(letters) <= 48 else ''.join(letters[:47]).rstrip() + '…'
 
 
-def _waiting(s):
+def _waiting(s, now=None):
     """Claude waits on the person in this chat. It does until they answer or dismiss it, or until it has waited a day
     (derive() calls it parked then). A cache gone cold changes what an answer costs, not whether one is wanted."""
     if s.get('sent') and s.get('status') != 'waiting' and not s.get('at_prompt'):
@@ -46,6 +46,11 @@ def _waiting(s):
         return False
     if 'activity' in s:  # the server's derive() (fleet.py) already decided
         return s['activity'] == 'needs'
+    # Older snapshots have no derived activity. Use the same strict day
+    # boundary, leaving the separate held-message rule to pick().
+    active = s.get('active')
+    if now is not None and type(active) in (int, float) and now - active > 86400:
+        return False
     return not s.get('stalled') and (s.get('status') == 'waiting' or (s.get('state') == 'blocked' and s.get('status') not in (None, 'busy', 'stopped')))
 
 
@@ -75,14 +80,14 @@ def pick(machines, sm, now=None, held=lambda m, sid: False, sub_notify=False, co
     # sub_notify ("Notify me about sub-chats too") is on. One on an offline computer leads the line only when
     # nothing that can be answered now waits, and then only before the plain pace.
     quiet_sub = lambda s: bool(s.get('started_by') == 'chat' or (s.get('parent') and s.get('started_by') != 'you'))
-    need, off = [(m, s) for m, s in every if (sub_notify or not quiet_sub(s)) and (_waiting(s) or held(m['name'], s.get('sid')))], None
+    need, off = [(m, s) for m, s in every if (sub_notify or not quiet_sub(s)) and (_waiting(s, now) or held(m['name'], s.get('sid')))], None
     if counts is not None:
         counts['needs_you'] = len(need)
     if need:
         # the person's own chats first: a sent task leads the line only when nothing of theirs waits
         m, s = max(need, key=lambda x: (x[0].get('online') is not False, not x[1].get('sent'), x[1].get('active') or 0))
         more = len(need) - 1
-        if held(m['name'], s.get('sid')) and not _waiting(s):
+        if held(m['name'], s.get('sid')) and not _waiting(s, now):
             text = f'Review the held message in {_title(s)}.'
         elif s.get('sent'):
             text = f'A sub-chat needs you. {_title(s)} on {m.get("label") or m["name"]}.'

@@ -19,10 +19,18 @@ for f in server/server.py agent/sb.py native/crates/sb-core/src/term/schemes.jso
 done
 case "$(uname -s)" in Darwin) OSN=mac ;; *) OSN=linux ;; esac
 # Only a kit from an earlier run is removed, never another folder that was named by mistake.
-if [ -L "$KIT" ] || { [ -e "$KIT" ] && [ ! -f "$KIT/scripts/install/install-server.sh" ] && [ -n "$(ls -A "$KIT")" ]; } || [ -e "$KIT/.git" ]; then
-  echo "server-kit: $KIT has something else in it, so it was left alone" >&2; exit 1
-fi
-rm -rf "${KIT:?}"
+check_destination() {
+  if [ -L "$KIT" ] || { [ -e "$KIT" ] && [ ! -f "$KIT/scripts/install/install-server.sh" ] && [ -n "$(ls -A "$KIT")" ]; } || [ -e "$KIT/.git" ]; then
+    echo "server-kit: $KIT has something else in it, so it was left alone" >&2; exit 1
+  fi
+}
+check_destination
+# A partial copy has no installer marker yet and would block the next build.
+DEST=$KIT
+mkdir -p "$(dirname "$DEST")"
+stage=$(mktemp -d "$(dirname "$DEST")/.sb-kit.XXXXXXXX")
+trap 'rm -rf -- "${stage:?}"' EXIT
+KIT=$stage/kit
 mkdir -p "$KIT/agent" "$KIT/scripts/install" "$KIT/native/dist"
 # The server without caches, everything else as it is in the repository.
 ( cd "$SRC" && tar -cf - --exclude '__pycache__' --exclude '*.pyc' server ) | ( cd "$KIT" && tar -xf - )
@@ -80,4 +88,8 @@ for f in fetch-python.sh python-pins.txt; do
 done
 if [ -n "$HUB" ] && [ -s "$HUB" ]; then install -m 755 "$HUB" "$KIT/native/dist/switchboard-hub-$OSN"; fi
 if [ -n "$NODE" ] && [ -s "$NODE" ]; then install -m 755 "$NODE" "$KIT/native/dist/switchboard-node-$OSN"; fi
+KIT=$DEST
+check_destination
+rm -rf -- "${KIT:?}"
+mv -- "$stage/kit" "$KIT"
 echo "server kit: $KIT ($(du -sk "$KIT" | cut -f1) KB, hub: $([ -s "$KIT/native/dist/switchboard-hub-$OSN" ] && echo yes || echo no), Python: ${PYS:-none})"

@@ -418,6 +418,18 @@ mod tests {
     }
 
     #[test]
+    fn remote_dismissal_clears_both_desktops_without_replaying_on_reconnect() {
+        let mut clients = [Alerts::default(), Alerts::default()];
+        for client in &mut clients {
+            step(client, &[], None, &[]);
+            assert_eq!(step(client, &[a("1", "x")], None, &["x"]), is(&["1"], &[]));
+            assert_eq!(step(client, &[], None, &["x"]), is(&[], &["x"]));
+            assert_eq!(step(client, &[a("1", "x")], None, &["x"]), is(&[], &[]));
+            assert_eq!(step(client, &[a("2", "x")], None, &["x"]), is(&["2"], &[]));
+        }
+    }
+
+    #[test]
     fn each_alert_is_told_once_and_taken_back_when_it_leaves() {
         let mut al = Alerts::default();
         assert_eq!(step(&mut al, &[a("1", "x")], None, &["x"]), is(&[], &[]), "it was open before the app");

@@ -209,6 +209,20 @@ class QuietPollTest(RpcBase):
         link.symlink_to(self.sub, target_is_directory=True)
         self.assertTrue(self.sb.computer_use_on(str(link)))
 
+    def test_cached_top_tracks_nested_repositories_between_polls(self):
+        top = self.sb._git_top
+        walk = self.sb._git_walk
+        walk.cache_clear()
+        self.assertEqual(top(str(self.sub)), os.path.realpath(self.sub.parent))
+        self.assertEqual(top(str(self.sub)), os.path.realpath(self.sub.parent))
+        self.assertEqual(walk.cache_info().hits, 1)
+        marker = self.sub / '.git'
+        marker.mkdir()
+        self.assertEqual(top(str(self.sub)), os.path.realpath(self.sub))
+        marker.rmdir()
+        self.assertEqual(top(str(self.sub)), os.path.realpath(self.sub.parent))
+        self.assertEqual(self.git, [])
+
     def test_ten_polls_with_nothing_new_start_and_write_nothing(self):
         self.transcript(SID_A, str(self.sub), NOW - 60)
         self.on(self.root / 'proj')

@@ -287,6 +287,26 @@ class NotesTest(unittest.TestCase):
     def s(self, **kw):
         return dict({'sid': 'a', 'title': 'Fix the lights', 'status': 'idle', 'ctx': 20_000, 'cache_left': 0, 'stale': False}, **kw)
 
+    def test_cold_question_counts_through_exactly_one_day(self):
+        row = self.s(status='waiting', active=NOW, ctx=200_000, cache_expires_at=NOW + 1)
+        for age, expected in ((86399, 1), (86400, 1), (86401, 0)):
+            now = NOW + age
+            derived = fleet.derive(row, now)
+            self.assertEqual(derived['cache'], 'cold')
+            counts = {}
+            note = notes.pick([self.m(dict(row, **derived), updated=now)], {}, now, counts=counts)
+            self.assertEqual(counts['needs_you'], expected)
+            self.assertEqual((note or {}).get('kind') == 'need', bool(expected))
+
+    def test_older_rows_without_activity_follow_the_same_day_boundary(self):
+        row = self.s(status='waiting', active=NOW, cache_left=0)
+        for age, count in ((86400, 1), (86401, 0)):
+            counts = {}
+            notes.pick([self.m(row)], {}, NOW + age, counts=counts)
+            self.assertEqual(counts['needs_you'], count)
+        held = notes.pick([self.m(row)], {}, NOW + 86401, held=lambda *_: True)
+        self.assertIn('held message', held['text'])
+
     def test_widgets_count_the_same_cold_questions_as_the_status_line(self):
         sm = {}
         rows = [self.m(self.s(status='waiting', activity='needs'),

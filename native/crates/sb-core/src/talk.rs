@@ -1090,6 +1090,35 @@ impl Subagents {
 }
 
 #[test]
+fn a_hundred_subagents_keep_their_parent_state_and_report() {
+    let agents: Vec<_> = (0..100)
+        .rev()
+        .map(|n| {
+            serde_json::json!({
+                "id": n.to_string(), "name": format!("Worker {n}"),
+                "parent": (n != 0).then(|| ((n-1)/4).to_string()),
+                "state": (["running", "finished", "failed", "stopped"][n % 4]),
+                "asked": "Inspect changes", "elapsed": 62, "tokens": n,
+                "result": (n % 4 == 1).then(|| format!("Report {n}"))
+            })
+        })
+        .collect();
+    let list: Subagents = serde_json::from_value(serde_json::json!({"agents":agents,"more":0})).unwrap();
+    let tree = list.tree();
+    assert_eq!(tree.len(), 100);
+    let mut seen = HashMap::new();
+    for (depth, a) in tree {
+        if let Some(parent) = &a.parent {
+            assert_eq!(seen.get(parent), Some(&(depth - 1)));
+        }
+        assert!(seen.insert(a.id.clone(), depth).is_none());
+        assert_eq!(a.asked.as_deref(), Some("Inspect changes"));
+        assert!(a.details().starts_with("1m 2s"));
+        assert_eq!(a.result.is_some(), a.state == "finished");
+    }
+}
+
+#[test]
 fn subagents_include_orphans_and_cycles_once() {
     let list: Subagents = serde_json::from_str(
         r#"{"more":0,"agents":[
@@ -1561,6 +1590,26 @@ mod tests {
         );
         assert_eq!(a(serde_json::json!({"state": "unknown", "why": "Run agy once."})).unwrap(), "Run agy once.");
         assert!(a(serde_json::json!({"state": "later"})).is_some() && a(serde_json::json!({})).is_some());
+    }
+
+    #[test]
+    fn model_change_stays_between_replies_after_paging() {
+        let mut p = Page::default();
+        p.take(
+            None,
+            slice(serde_json::json!({"start":20,"end":40,"more":true,"items":[
+                {"k":"note","what":"model","text":"Changed model and effort","o":20},
+                {"k":"text","text":"Second","o":30}
+            ]})),
+        );
+        p.take_older(
+            20,
+            slice(serde_json::json!({"start":0,"end":20,"items":[
+                {"k":"text","text":"First","o":10}
+            ]})),
+        );
+        assert_eq!(p.row_count(), 3);
+        assert!(matches!(p.row(1), Some(Row::Note { model_change: true, .. })));
     }
 
     #[test]

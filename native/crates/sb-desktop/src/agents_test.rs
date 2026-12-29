@@ -41,6 +41,8 @@ fn far_of(agent: Agent) -> &'static Far {
 
 #[gpui::test]
 fn accounts_and_add_agree_on_install_and_sign_in(cx: &mut TestAppContext) {
+    assert_eq!(TITLE, "Install & sign in");
+    assert!(ABOUT.contains("Claude Code, Codex and other agents") && ABOUT.contains("sign in"));
     let app = cx.update(crate::state::init_for_test);
     app.update(cx, |a, _| {
         a.snap.machines = machines(json!([

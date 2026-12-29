@@ -88,8 +88,11 @@ class Signing(GatewayCase):
     def test_every_request_has_its_own_nonce(self):
         self.g.push_widgets(TOKEN)
         self.g.push_widgets(TOKEN)
-        a, b = (s['headers']['X-SB-Nonce'] for s in FakeGateway.seen)
-        self.assertNotEqual(a, b)
+        self.g.push(TOKEN, 'Update', 'Ready', '/')
+        self.g.push_activity(TOKEN, {'done': True, 'failed': False}, end=True)
+        self.assertEqual(len(FakeGateway.seen), 4)
+        self.assertTrue(all(s['signed'] for s in FakeGateway.seen))
+        self.assertEqual(len({s['headers']['X-SB-Nonce'] for s in FakeGateway.seen}), 4)
 
     def test_the_signature_covers_the_exact_bytes(self):
         headers, raw = self.g.signed({'v': 1, 'kind': 'widgets'})

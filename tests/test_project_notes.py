@@ -411,12 +411,17 @@ class ProjectNotesTest(unittest.TestCase):
             machine='studio', sid=self.studio_sid, **kw), ua='SwitchboardDesktop/1')
         for row in read()['notes']:
             post(action='project', revision=read()['revision'], note_id=row['note_id'])
+        self.down.add('tower')
+        self.app.fleet.poll()
         current = read()
         saved, = [n for n in current['notes'] if n.get('conflicts')]
         other, = saved['conflicts']
         self.assertEqual((saved['text'], other['text']), ('Old', 'New'))
         post(action='choose', revision=current['revision'], note_id=other['note_id'], other_id=saved['note_id'])
         self.app.feat.syncfiles.mem.loaded = False
+        self.assertEqual([n['text'] for n in read()['notes']], ['New'])
+        self.down.clear()
+        self.app.fleet.poll()
         self.assertEqual([n['text'] for n in read()['notes']], ['New'])
 
     def test_bad_note_identity_cannot_create_a_choice(self):

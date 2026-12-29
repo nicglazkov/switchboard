@@ -455,12 +455,18 @@ impl Render for LimitSwitch {
                 if !p.choices.is_empty() {
                     let chosen_mode = self.mode.as_deref().unwrap_or("summary");
                     details = details.child(div().flex().flex_col().gap(px(4.)).children(p.choices.iter().map(|ch| {
-                        let picked = chosen_mode == ch.mode;
+                        let picked = ch.available && chosen_mode == ch.mode;
                         let mode_id = ch.mode.clone();
-                        let title =
-                            if ch.recommended { format!("{} (Recommended)", ch.label) } else { ch.label.clone() };
+                        let title = if p.recommended_mode() == Some(ch.mode.as_str()) {
+                            format!("{} (Recommended)", ch.label)
+                        } else {
+                            ch.label.clone()
+                        };
                         let mut box_el = div()
                             .id(SharedString::from(format!("ls-mode-{}", ch.mode)))
+                            .role(gpui::Role::RadioButton)
+                            .aria_selected(picked)
+                            .aria_label(title.clone())
                             .p(px(7.))
                             .rounded(px(ui::R_CTRL))
                             .border_1()

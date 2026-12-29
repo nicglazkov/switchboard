@@ -402,12 +402,23 @@ fn only_selected_questions_get_one_answer() {
         .collect();
     let mut picked: HashSet<_> = rows.iter().take(3).map(review_key).collect();
     picked.remove(&review_key(&rows[1]));
+    let mut replacement = rows[0].clone();
+    replacement.command.push_str(" --all");
+    let mut elsewhere = rows[2].clone();
+    elsewhere.folder.push_str("/other");
+    let mut new = rows[0].clone();
+    new.id = "incoming".into();
+    assert!(selected_rows(&[replacement, elsewhere, new], picked.clone()).is_empty());
     rows.push(rows[0].clone());
     assert_eq!(selected_rows(&rows, picked), vec![rows[0].clone(), rows[2].clone()]);
 }
 
-fn review_key(row: &sb_core::api::PermissionReview) -> String {
+fn review_control(row: &sb_core::api::PermissionReview) -> String {
     format!("{:?}", (&row.machine, &row.sid, &row.id, &row.review))
+}
+
+fn review_key(row: &sb_core::api::PermissionReview) -> String {
+    format!("{:?}", (&row.machine, &row.sid, &row.id, &row.review, &row.command, &row.folder))
 }
 
 impl ForYou {
@@ -1149,7 +1160,7 @@ impl ForYou {
                 let Some(first) = group.first() else { continue };
                 let rows = group.clone();
                 list = list.child(ui::wrap(first.command.clone())).child(
-                    ui::line_btn(t, SharedString::from(format!("review-{}", review_key(first))), 36.)
+                    ui::line_btn(t, SharedString::from(format!("review-{}", review_control(first))), 36.)
                         .aria_label(format!("Review group {}, {} requests, {}", index + 1, rows.len(), first.command))
                         .child(format!("Review together ({})", rows.len()))
                         .on_click(self.press(false, cx, move |v, _, cx| {
@@ -1177,7 +1188,7 @@ impl ForYou {
             } else if !waiting {
                 let shown = row.clone();
                 list = list.child(
-                    ui::line_btn(t, SharedString::from(format!("select-{id}")), 36.)
+                    ui::line_btn(t, SharedString::from(format!("select-{}", review_control(row))), 36.)
                         .aria_label(format!(
                             "{} {} on {} in {}: {}",
                             if self.selected.contains(&id) { "Deselect" } else { "Select" },
@@ -1249,9 +1260,17 @@ impl ForYou {
                 continue;
             }
             let key = format!("{}:{}", row.machine, row.sid);
-            let still_same = self.app.read(cx).snap.session(&key).is_some_and(|s| {
-                s.requests.iter().any(|q| q.id == row.id && q.review.as_deref() == Some(row.review.as_str()))
-            });
+            let snap = &self.app.read(cx).snap;
+            let unchanged = snap
+                .matching
+                .iter()
+                .flatten()
+                .filter(|r| r.machine == row.machine && r.sid == row.sid && r.id == row.id)
+                .all(|r| review_key(r) == id);
+            let still_same = unchanged
+                && snap.session(&key).is_some_and(|s| {
+                    s.requests.iter().any(|q| q.id == row.id && q.review.as_deref() == Some(row.review.as_str()))
+                });
             if !still_same {
                 self.receipts.insert(id, "Question changed. Review it again.".into());
                 continue;

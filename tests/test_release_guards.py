@@ -11,6 +11,18 @@ def source(path):
 
 
 class ReleaseInputs(unittest.TestCase):
+    def test_three_main_pushes_have_distinct_workflow_groups(self):
+        workflow = ROOT / '.github/workflows/ci.yml'
+        if not workflow.is_file():
+            self.skipTest('the workflow is absent from this copy')
+        block = workflow.read_text(encoding='utf-8').split('\nconcurrency:\n', 1)[1].split('\njobs:', 1)[0]
+        group = next(line.strip() for line in block.splitlines() if line.strip().startswith('group:'))
+        branch = 'refs/heads/main'
+        per_run = "${{ github.ref == 'refs/heads/main' && github.run_id || 'latest' }}"
+        groups = {group.replace('${{ github.ref }}', branch).replace(per_run, str(i)) for i in range(3)}
+        self.assertEqual(len(groups), 3)
+        self.assertIn("cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}", block)
+
     def test_python_staging_is_cleaned_even_when_download_or_copy_fails(self):
         for system in ('linux', 'mac'):
             script = (ROOT / f'native/scripts/build-{system}.sh').read_text(encoding='utf-8')

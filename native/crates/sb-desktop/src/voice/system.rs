@@ -30,6 +30,8 @@ struct Playback {
     pipe: std::process::ChildStdin,
     #[cfg(windows)]
     ready: std::process::ChildStdout,
+    #[cfg(windows)]
+    controls: Receiver<bool>,
     bytes: Vec<u8>,
     result: mpsc::Sender<String>,
 }
@@ -81,6 +83,8 @@ impl Monitor {
                     result,
                     #[cfg(windows)]
                     ready,
+                    #[cfg(windows)]
+                    controls,
                 } = next;
                 // Wait for synthesis setup before checking the route and releasing text.
                 #[cfg(windows)]
@@ -118,12 +122,24 @@ impl Monitor {
                 }
                 active = Some(speaker);
                 std::thread::spawn(move || {
-                    let ok = pipe.write_all(&bytes).is_ok();
+                    #[cfg(windows)]
+                    let bytes = format!("{}\n", String::from_utf8_lossy(&bytes).replace(['\r', '\n'], " "));
+                    #[cfg(windows)]
+                    let bytes = bytes.as_bytes();
+                    #[cfg(not(windows))]
+                    let bytes = bytes.as_slice();
+                    let ok = pipe.write_all(bytes).is_ok();
                     let _ = result.send(if ok {
                         String::new()
                     } else {
                         "EPlayback failed. Check the speakers and try again.".into()
                     });
+                    #[cfg(windows)]
+                    for pause in controls {
+                        if pipe.write_all(if pause { b"P\n" } else { b"R\n" }).is_err() {
+                            break;
+                        }
+                    }
                 });
             }
         });
@@ -135,6 +151,8 @@ impl Monitor {
 pub(super) struct Audio {
     child: Option<OwnedChild>,
     speaker: Option<Speaker>,
+    #[cfg(windows)]
+    controls: Option<mpsc::Sender<bool>>,
     monitor: Option<Monitor>,
     #[cfg(not(windows))]
     recorder: Option<Arc<Mutex<Recorder>>>,
@@ -230,7 +248,16 @@ fn command(speak: bool) -> Result<Command, &'static str> {
         $voice = New-Object System.Speech.Synthesis.SpeechSynthesizer
         [Console]::WriteLine('ready')
         if ($env:SB_SLOW_SPEECH -eq '1') { $voice.Rate = -2 }
-        $voice.Speak([Console]::In.ReadToEnd())
+        $reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Console]::InputEncoding)
+        $prompt = $voice.SpeakAsync($reader.ReadLine())
+        $next = $reader.ReadLineAsync()
+        while (!$prompt.IsCompleted) {
+            if ($next.Wait(30)) {
+                if ($null -eq $next.Result) { break }
+                if ($next.Result -eq 'P') { $voice.Pause() } else { $voice.Resume() }
+                $next = $reader.ReadLineAsync()
+            }
+        }
         $voice.Dispose()
         "#
     } else {
@@ -382,7 +409,7 @@ fn windows_waits_for_the_route_check_before_reading_the_reply() {
     let script = cmd.get_args().last().unwrap().to_string_lossy();
     let ready = script.find("WriteLine('ready')").unwrap();
     assert!(script.find("SpeechSynthesizer").unwrap() < ready);
-    assert!(ready < script.find("ReadToEnd()").unwrap());
+    assert!(ready < script.find("SpeakAsync($reader.ReadLine())").unwrap());
 }
 
 #[cfg(all(test, windows))]
@@ -627,7 +654,15 @@ impl Audio {
             self.speaker = Some(speaker.clone());
             let (result, rx) = mpsc::channel();
             self.result = Some(rx);
+            #[cfg(windows)]
+            let controls = {
+                let (tx, rx) = mpsc::channel();
+                self.controls = Some(tx);
+                rx
+            };
             let playback = Playback {
+                #[cfg(windows)]
+                controls,
                 speaker,
                 expected: self.expected.clone(),
                 pipe,
@@ -759,7 +794,27 @@ impl Audio {
         Self::retire(self.child.take());
     }
 
+    pub fn duck(&mut self, pause: bool) {
+        #[cfg(windows)]
+        if let Some(tx) = &self.controls {
+            let _ = tx.send(pause);
+        }
+        #[cfg(not(windows))]
+        if let Some(slot) = &self.speaker
+            && let Some(child) = slot.lock().unwrap().as_mut()
+            && matches!(child.process.try_wait(), Ok(None))
+        {
+            // The lock keeps the owned child from being reaped and its pid reused.
+            let signal = if pause { libc::SIGSTOP } else { libc::SIGCONT };
+            unsafe { libc::kill(child.process.id() as libc::pid_t, signal) };
+        }
+    }
+
     pub fn hush(&mut self) {
+        #[cfg(windows)]
+        {
+            self.controls = None;
+        }
         self.result = None;
         Self::retire(self.speaker.take().and_then(|slot| slot.lock().unwrap().take()));
     }

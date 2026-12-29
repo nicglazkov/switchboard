@@ -20,6 +20,7 @@ impl EventEmitter<Event> for Page {}
 pub struct Page {
     app: Entity<AppState>,
     home: Option<String>,
+    scope: String,
     id: String,
     job: std::sync::Arc<Value>,
     comparison: Option<String>,
@@ -80,10 +81,12 @@ impl Page {
             cx.notify();
         });
         let home = app.read(cx).core.server();
+        let scope = app.read(cx).chat_home();
         let number = cx.new(|cx| InputState::new(window, cx).placeholder("Number"));
         let mut page = Self {
             app,
             home,
+            scope,
             id,
             job: std::sync::Arc::new(Value::Null),
             comparison: None,
@@ -131,18 +134,24 @@ impl Page {
         page
     }
 
+    fn current(&self, cx: &gpui::App) -> bool {
+        let app = self.app.read(cx);
+        same_home(&self.scope, self.home.as_deref(), &app.settings.chat_scope, app.core.server().as_deref())
+    }
+
     fn request(&mut self, op: &'static str, body: Value, cx: &mut Context<Self>) {
         let Some(home) = self.home.clone() else { return };
         if (self.id.is_empty() && !matches!(op, "estimate" | "create")) || request_blocked(self.pending, op) {
             return;
         }
         let core = self.app.read(cx).core.clone();
-        if core.server().as_ref() != Some(&home) {
+        if !self.current(cx) {
             return;
         }
         let id = self.id.clone();
         // Compare on the worker without copying all the encoded pictures on each board refresh.
         let previous = self.job.clone();
+        let compare = body["merge"].as_str().filter(|_| body["action"] == "inspect_conflict").map(str::to_owned);
         // A click can overtake a refresh. Never let its older reply undo the change.
         self.seq += 1;
         let seq = self.seq;
@@ -203,8 +212,8 @@ impl Page {
                                 &mut page.estimate,
                             );
                         }
-                        if let Some(copies) = rows(&job, "merge_queue").iter().find_map(|m| m["copies"].as_str()) {
-                            page.comparison = Some(copies.to_owned());
+                        if let Some(id) = compare {
+                            page.comparison = comparison(&job, &id);
                         }
                         page.job = std::sync::Arc::new(job);
                         if let Some((current, history)) = images {
@@ -251,7 +260,7 @@ impl Page {
             .tooltip(ui::tip_text(label.to_string()))
             .child(ui::line(label))
             .on_click(cx.listener(move |page, _: &ClickEvent, window, cx| {
-                if page.home.is_some() && page.app.read(cx).core.server() == page.home {
+                if page.current(cx) {
                     click(page, window, cx);
                     cx.notify();
                 }
@@ -995,6 +1004,14 @@ impl Page {
     }
 }
 
+fn same_home(scope: &str, base: Option<&str>, current: &str, server: Option<&str>) -> bool {
+    base.is_some() && scope == current && base == server
+}
+
+fn comparison(job: &Value, id: &str) -> Option<String> {
+    rows(job, "merge_queue").iter().find(|m| m["id"] == id)?["copies"].as_str().map(str::to_owned)
+}
+
 fn request_blocked(pending: Option<&str>, op: &str) -> bool {
     if op == "stop" {
         return pending == Some("stop");
@@ -1088,7 +1105,7 @@ impl Render for Page {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);
         let h = (f32::from(window.viewport_size().height) - ui::header() - 30.).max(160.);
-        let same = self.home.is_some() && self.app.read(cx).core.server() == self.home;
+        let same = self.current(cx);
         if let Some((view, _)) = &self.changes
             && same
         {
@@ -1316,6 +1333,20 @@ impl Render for Page {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jobs_require_the_original_home_even_at_the_same_address() {
+        assert!(same_home("a", Some("local"), "a", Some("local")));
+        assert!(!same_home("a", Some("local"), "b", Some("local")));
+        assert!(!same_home("a", None, "a", None));
+    }
+
+    #[test]
+    fn compare_only_shows_the_requested_merge() {
+        let job = json!({"merge_queue":[{"id":"1","copies":"first"},{"id":"2","copies":"second"}]});
+        assert_eq!(comparison(&job, "2").as_deref(), Some("second"));
+        assert_eq!(comparison(&job, "gone"), None);
+    }
 
     #[test]
     fn stop_can_overtake_comparison_without_sending_twice() {

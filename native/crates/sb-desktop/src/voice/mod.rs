@@ -165,9 +165,41 @@ impl Recovery {
         saved
     }
 
+    fn write_after(
+        self,
+        store: Store,
+        previous: Option<std::thread::JoinHandle<bool>>,
+    ) -> std::thread::JoinHandle<bool> {
+        std::thread::spawn(move || {
+            // A newer snapshot supersedes even a failed partial write.
+            if let Some(write) = previous {
+                let _ = write.join();
+            }
+            self.commit(&store)
+        })
+    }
+
     fn in_memory(store: &Store) -> bool {
         UNSAVED.lock().unwrap_or_else(|e| e.into_inner()).contains_key(store.path())
     }
+}
+
+#[test]
+fn a_reply_is_saved_after_the_last_partial_without_blocking_playback() {
+    let dir = crate::testdir::path("voice-write-order");
+    let store = Store::new(dir.join("voice.json")).private();
+    let partial = Recovery { words: "partial".into(), ..Default::default() };
+    let first = store.clone();
+    let (release, wait) = std::sync::mpsc::channel();
+    let write = std::thread::spawn(move || {
+        wait.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        partial.commit(&first)
+    });
+    let final_write = Recovery::default().write_after(store.clone(), Some(write));
+    release.send(()).unwrap();
+    assert!(final_write.join().unwrap());
+    assert!(Recovery::load(&store).words.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -207,7 +239,7 @@ pub struct Voice {
     audio: Audio,
     key_down: VoiceKey,
     board_retry: bool,
-    paused_target: Option<(String, String)>,
+    paused_target: Option<(String, String, String)>,
     pub open: bool,
     panel_focus: Option<gpui::FocusHandle>,
     return_focus: Option<gpui::FocusHandle>,
@@ -341,6 +373,59 @@ fn countdown_starts_after_playback_and_resets_on_sound() {
     assert!(countdown_elapsed(&mut deadline, 16.));
 }
 
+// Progress is disposable even before the synthesizer reports its first word.
+// A real sentence already playing must finish before the next one.
+fn retire_notice(
+    pending: &mut Option<(f64, String)>,
+    progress: bool,
+    speaking: &mut String,
+    output_started: &mut bool,
+    hush: impl FnOnce(),
+) -> bool {
+    *pending = None;
+    if !progress || speaking.is_empty() {
+        return false;
+    }
+    hush();
+    speaking.clear();
+    *output_started = false;
+    true
+}
+
+#[cfg(test)]
+fn check_notice_cut(mut audible: bool) {
+    let mut pending = Some((0., "Question".to_owned()));
+    let mut playing = "One moment.".to_owned();
+    let mut stops = 0;
+    assert!(retire_notice(&mut pending, true, &mut playing, &mut audible, || stops += 1));
+    assert!(pending.is_none() && playing.is_empty() && !audible);
+    playing.push_str("Answer.");
+    assert!(!retire_notice(&mut pending, false, &mut playing, &mut audible, || stops += 1));
+    assert_eq!(playing, "Answer.");
+    assert_eq!(stops, 1);
+}
+
+#[test]
+fn answer_preempts_the_first_sound_of_a_notice() {
+    check_notice_cut(true);
+}
+
+#[test]
+fn answer_cancels_a_notice_still_being_synthesized() {
+    check_notice_cut(false);
+}
+
+fn can_poll_during_speech(speaking: &str, progress: bool) -> bool {
+    speaking.is_empty() || progress
+}
+
+#[test]
+fn the_board_keeps_looking_during_a_notice_only() {
+    assert!(can_poll_during_speech("", false));
+    assert!(can_poll_during_speech("Still working.", true));
+    assert!(!can_poll_during_speech("Here is the first answer.", false));
+}
+
 // Give a quick board answer first choice. Chat delivery can take several round trips.
 fn acknowledgement_due(board: bool, elapsed: f64) -> bool {
     !board || elapsed >= 0.6
@@ -374,6 +459,8 @@ fn slow_turns_vary_the_acknowledgement_and_skip_stop() {
 struct Call {
     _turn: Turn,
     core: Arc<Core>,
+    home: String,
+    visit: u64,
     base: String,
     key: String,
     lease: String,
@@ -402,6 +489,7 @@ struct Call {
     ready: bool,
     started: bool,
     active_until: f64,
+    overlap: Option<Overlap>,
     rotating: bool,
     spoken_at: f64,
     sealing: Option<f64>,
@@ -411,7 +499,6 @@ struct Call {
     pending: Option<Draft>,
     sending: bool,
     failed: bool,
-    wake: bool,
     polling: bool,
     receipt_at: Option<f64>,
     disconnected: bool,
@@ -478,16 +565,17 @@ fn only_an_unconfirmed_send_without_a_receipt_can_be_cleared() {
     assert_eq!(unresolved_send(Some(&draft), true, false), None);
 }
 
-fn resume_target(base: &str, key: &str, current: Option<&str>, listed: bool) -> bool {
-    current == Some(base) && (key.is_empty() || listed)
+fn resume_target(home: &str, base: &str, key: &str, scope: &str, current: Option<&str>, listed: bool) -> bool {
+    home == scope && current == Some(base) && (key.is_empty() || listed)
 }
 
 #[test]
 fn resuming_a_board_handover_requires_its_original_chat() {
-    assert!(resume_target("one", "a:1", Some("one"), true));
-    assert!(!resume_target("one", "a:1", Some("one"), false));
-    assert!(!resume_target("one", "a:1", Some("two"), true));
-    assert!(resume_target("one", "", Some("one"), false));
+    assert!(!resume_target("home", "one", "a:1", "other", Some("one"), true));
+    assert!(resume_target("home", "one", "a:1", "home", Some("one"), true));
+    assert!(!resume_target("home", "one", "a:1", "home", Some("one"), false));
+    assert!(!resume_target("home", "one", "a:1", "home", Some("two"), true));
+    assert!(resume_target("home", "one", "", "home", Some("one"), false));
 }
 
 fn start_armed(manual: bool, held: bool, still_down: bool) -> bool {
@@ -500,6 +588,30 @@ fn a_shortcut_released_while_loading_respects_press_each_turn() {
     assert!(start_armed(true, true, true));
     assert!(start_armed(true, false, false));
     assert_eq!(start_armed(true, true, false), !cfg!(target_os = "macos"));
+}
+
+struct Overlap {
+    start: f64,
+    last: f64,
+    echo: bool,
+}
+
+impl Overlap {
+    fn resume(&self, now: f64) -> bool {
+        now - self.last >= if self.echo || self.last - self.start < 0.35 { 0.35 } else { 1.2 }
+    }
+}
+
+#[test]
+fn playback_waits_across_a_breath_but_resumes_after_echo() {
+    let mut sound = Overlap { start: 0., last: 0.1, echo: false };
+    assert!(!sound.resume(0.4));
+    assert!(sound.resume(0.46));
+    sound.last = 0.6;
+    assert!(!sound.resume(1.7));
+    assert!(sound.resume(1.81));
+    sound.echo = true;
+    assert!(sound.resume(0.96));
 }
 
 // A process final is one phrase. More finals can already be in the pipe.
@@ -522,7 +634,8 @@ fn manual_phrases_stay_together_until_input_drains() {
     }
     assert_eq!(mind.words, "please check both folders");
     assert!(!mind.due(1.21));
-    assert!(mind.due(1.23));
+    assert!(!mind.due(1.23));
+    assert!(mind.due(1.36));
     mind.hold();
     assert!(!mind.due(10.));
 }
@@ -775,7 +888,7 @@ fn a_question_or_disconnect_keeps_the_mic_setting_and_holds_revisions() {
 }
 
 #[test]
-fn only_stop_can_pass_a_missing_feed_or_outstanding_chat_receipt() {
+fn only_stop_can_pass_a_disconnect_or_outstanding_chat_receipt() {
     let mut mind = Mind::default();
     mind.recognize("Stop", 1., None);
     assert!(can_finish(&mind, true, false));
@@ -1488,13 +1601,15 @@ impl Call {
             return false;
         }
         if self.dirty && time - self.saved_at >= 0.5 {
-            let store = self.store.clone();
-            let data = self.snapshot();
-            self.checkpoint = Some(std::thread::spawn(move || data.commit(&store)));
-            self.saved_at = time;
-            self.dirty = false;
+            self.save_in_background(time);
         }
         true
+    }
+
+    fn save_in_background(&mut self, time: f64) {
+        self.checkpoint = Some(self.snapshot().write_after(self.store.clone(), self.checkpoint.take()));
+        self.saved_at = time;
+        self.dirty = false;
     }
 
     fn save(&mut self) -> bool {
@@ -1564,6 +1679,27 @@ impl Call {
         }
     }
 
+    fn answer_ready(&mut self, audio: &mut Audio) {
+        #[cfg(not(target_os = "macos"))]
+        if self.progress && !self.speaking.is_empty() {
+            self.end_playback(audio);
+        }
+        if !retire_notice(
+            &mut self.acknowledgement,
+            self.progress,
+            &mut self.speaking,
+            &mut self.output_started,
+            || audio.hush(),
+        ) {
+            return;
+        }
+        self.mind.echo = tail(&self.played, 120);
+        self.mind.until = self.clock.elapsed().as_secs_f64() + 0.65;
+        self.played.clear();
+        self.overlap = None;
+        self.progress = false;
+    }
+
     fn cut(&mut self, audio: &mut Audio) {
         if self.speaking.is_empty() && !self.queue.is_empty() {
             self.mind.cut_between_sentences();
@@ -1581,6 +1717,7 @@ impl Call {
         self.mind.interrupted(&self.played, self.progress);
         self.mind.echo = tail(&self.played, 120);
         self.mind.until = self.clock.elapsed().as_secs_f64() + 0.65;
+        self.overlap = None;
         self.speaking.clear();
         self.played.clear();
         self.mind.suppressed = true;
@@ -1640,6 +1777,11 @@ impl Call {
         {
             return self.mind.recognize_turn(text, time, None, true);
         }
+        #[cfg(not(target_os = "macos"))]
+        if !self.speaking.is_empty() {
+            // Local process readers return complete phrases without playback markers.
+            return self.mind.recognize(text, time, Some(&self.speaking));
+        }
         self.mind.recognize_in_reply(
             text,
             time,
@@ -1666,6 +1808,7 @@ impl Call {
         if self.key.is_empty() && !self.speaking.is_empty() {
             self.heard_prompt = self.ticket.is_some() && self.prompt_ticket.take() == self.ticket;
         }
+        self.overlap = None;
         self.previous = std::mem::take(&mut self.speaking);
         self.played.clear();
     }
@@ -1835,7 +1978,7 @@ impl Voice {
         self.note = why.into();
         if let Some(mut call) = self.call.take() {
             if self.board_retry {
-                self.paused_target = Some((call.base.clone(), call.key.clone()));
+                self.paused_target = Some((call.home.clone(), call.base.clone(), call.key.clone()));
             }
             call.end_audio(&mut self.audio);
             self.audio.cue(PROBLEM);
@@ -1917,9 +2060,16 @@ impl Voice {
         self.note.clear();
         cx.notify();
         if self.board_retry {
-            if let Some((base, key)) = &self.paused_target {
+            if let Some((home, base, key)) = &self.paused_target {
                 let app = self.app.read(cx);
-                if !resume_target(base, key, app.core.server().as_deref(), app.snap.session(key).is_some()) {
+                if !resume_target(
+                    home,
+                    base,
+                    key,
+                    &app.settings.chat_scope,
+                    app.core.server().as_deref(),
+                    app.snap.session(key).is_some(),
+                ) {
                     self.note = "Reconnect to the same home and chat, then press Resume.".into();
                     return;
                 }
@@ -1945,6 +2095,7 @@ impl Voice {
         self.board_retry = board || self.paused_target.is_some();
         let app = self.app.read(cx);
         let core = app.core.clone();
+        let visit = app.prefs_epoch;
         let Some(base) = core.server() else {
             self.note = "Reconnect to home, then press Resume.".into();
             return;
@@ -1980,6 +2131,7 @@ impl Voice {
                     return;
                 }
                 if (!v.board_retry && v.target.borrow().as_ref() != Some(&key))
+                    || visit != v.app.read(cx).prefs_epoch
                     || !Arc::ptr_eq(&v.app.read(cx).core, &core)
                     || core.server().as_ref() != Some(&base)
                 {
@@ -2031,6 +2183,8 @@ impl Voice {
         }
         self.call = Some(Call {
             _turn: turn,
+            home: app.chat_home(),
+            visit: app.prefs_epoch,
             core,
             base,
             key,
@@ -2060,6 +2214,7 @@ impl Voice {
             ready: false,
             started: false,
             active_until: 0.,
+            overlap: None,
             rotating: false,
             spoken_at: 0.,
             sealing: None,
@@ -2069,7 +2224,6 @@ impl Voice {
             failed: saved.pending.is_some(),
             pending: saved.pending,
             sending: false,
-            wake: false,
             polling: false,
             receipt_at: Some(0.),
             disconnected: false,
@@ -2183,6 +2337,7 @@ impl Voice {
     fn valid(&self, cx: &gpui::App) -> bool {
         self.call.as_ref().is_some_and(|c| {
             (self.board_retry || self.target.borrow().as_ref() == Some(&c.key))
+                && c.visit == self.app.read(cx).prefs_epoch
                 && Arc::ptr_eq(&self.app.read(cx).core, &c.core)
                 && c.core.server().as_ref() == Some(&c.base)
                 && (c.key.is_empty() || self.app.read(cx).snap.session(&c.key).is_some())
@@ -2286,6 +2441,17 @@ impl Voice {
                 fault = true;
                 break;
             }
+            if matches!(event.as_str(), "V" | "Y") && !c.speaking.is_empty() {
+                if c.overlap.is_none() {
+                    c.mind.begin_overlap();
+                }
+                let overlap = c.overlap.get_or_insert_with(|| {
+                    self.audio.duck(true);
+                    Overlap { start: time, last: time, echo: false }
+                });
+                overlap.last = time;
+                overlap.echo = false;
+            }
             #[cfg(not(target_os = "macos"))]
             if c.playback_event(&event, time) {
                 continue;
@@ -2349,10 +2515,6 @@ impl Voice {
                 if c.looking {
                     c.cancel_lookup(cx);
                 }
-                #[cfg(target_os = "macos")]
-                if !c.speaking.is_empty() && c.active_until <= time {
-                    self.audio.duck(true);
-                }
                 if let Some(count) = &mut c.count {
                     count.deadline = None;
                 }
@@ -2374,7 +2536,12 @@ impl Voice {
             } else if let Some(text) = event.strip_prefix('R') {
                 #[cfg(not(target_os = "macos"))]
                 match c.gate.decide(text, &c.speaking, time) {
-                    barge::Decision::Ignore => continue,
+                    barge::Decision::Ignore => {
+                        if let Some(sound) = &mut c.overlap {
+                            sound.echo = true;
+                        }
+                        continue;
+                    }
                     barge::Decision::Interrupt => {
                         if c.count.take().is_some() {
                             c.heard_prompt = true;
@@ -2386,6 +2553,9 @@ impl Voice {
                     barge::Decision::Listen => {}
                 }
                 let accepted = c.recognize(text, time);
+                if !accepted && let Some(sound) = &mut c.overlap {
+                    sound.echo = true;
+                }
                 if accepted {
                     if c.count.take().is_some() {
                         c.heard_prompt = true;
@@ -2455,17 +2625,19 @@ impl Voice {
         {
             c.stop_mic(&mut self.audio);
         }
-        #[cfg(target_os = "macos")]
-        if !c.speaking.is_empty() && time >= c.active_until {
+        if c.overlap.as_ref().is_some_and(|sound| sound.resume(time)) {
+            #[cfg(target_os = "macos")]
+            if c.overlap.as_ref().is_some_and(|sound| !sound.echo && sound.last - sound.start < 0.35) {
+                self.audio.learn_echo();
+            }
+            c.overlap = None;
             self.audio.duck(false);
         }
-        let feed_blocked = c.disconnected || c.feed.after.is_none();
-        let wait_for_feed = !can_finish(&c.mind, feed_blocked, board);
+        let connection_blocked = !can_finish(&c.mind, c.disconnected, board);
         if !board && !c.sending && c.failed && c.pending.as_ref().is_some_and(|d| !d.uncertain && d.job.is_none()) {
             let draft = c.pending.take().unwrap();
             Self::save_to_chat(&self.app, c, draft.prep["text"].as_str().unwrap_or_default(), cx);
             c.failed = false;
-            c.wake = false;
             c.mind.waiting = false;
             c.save();
             self.note = "I saved that in the chat.".into();
@@ -2546,7 +2718,7 @@ impl Voice {
             self.note = "I saved that in the chat.".into();
             cx.notify();
         }
-        if question || (c.disconnected && wait_for_feed) {
+        if question || connection_blocked {
             hold_for_review(&mut c.mind, &mut c.finish_requested);
         }
         if !c.checkpoint(time) {
@@ -2614,20 +2786,16 @@ impl Voice {
                 && let Some(line) = acknowledgement(&words, &c.last_ack)
             {
                 c.last_ack = line.into();
-                if c.sending || !board {
-                    c.progress = true;
-                    c.spoken_at = time;
-                    c.output_started = false;
-                    #[cfg(not(target_os = "macos"))]
-                    c.begin_playback(&mut self.audio);
-                    if self.audio.start_at_rate(Some(line), false).is_ok() {
-                        c.speaking = line.into();
-                    } else {
-                        // System audio stops capture too when playback fails.
-                        c.stop_mic(&mut self.audio);
-                    }
+                c.progress = true;
+                c.spoken_at = time;
+                c.output_started = false;
+                #[cfg(not(target_os = "macos"))]
+                c.begin_playback(&mut self.audio);
+                if self.audio.start_at_rate(Some(line), false).is_ok() {
+                    c.speaking = line.into();
                 } else {
-                    c.queue.push_back((line.into(), false, false));
+                    // System audio stops capture too when playback fails.
+                    c.stop_mic(&mut self.audio);
                 }
             }
         }
@@ -2654,7 +2822,7 @@ impl Voice {
             && c.mind.words.is_empty()
             && time >= c.active_until
             && (c.opening.is_some()
-                || ((question || wait_for_feed)
+                || ((question || connection_blocked)
                     && c.queue.front().is_some_and(|(line, _, _)| line == "I saved that in the chat.")))
         {
             c.speaking = c.opening.take().unwrap_or_else(|| c.queue.pop_front().unwrap().0);
@@ -2668,7 +2836,7 @@ impl Voice {
                 return;
             }
         }
-        if question || wait_for_feed {
+        if question || connection_blocked {
             if !c.mic && c.sealing.is_none() {
                 if let Err(why) = c.listen(&mut self.audio) {
                     self.pause(why, cx);
@@ -2749,7 +2917,9 @@ impl Voice {
                     if board && !c.watching {
                         c.prompt_ticket = c.ticket.clone().filter(|_| line == c.prompt_line);
                     }
-                    c.progress = false;
+                    // The board can supply its own interim line while a lookup or start runs.
+                    c.progress =
+                        board && c.watching && (c.looking || c.starting_chat) && !reply && line == c.prompt_line;
                     #[cfg(target_os = "macos")]
                     if !announcement_input(c.count.is_some(), true, c.echo_cancelled) {
                         c.stop_mic(&mut self.audio);
@@ -2795,7 +2965,7 @@ impl Voice {
                 && c.watching
                 && time >= c.poll_at
                 && c.mind.words.is_empty()
-                && c.speaking.is_empty()
+                && can_poll_during_speech(&c.speaking, c.progress)
                 && c.queue.is_empty()
                 && time >= c.active_until
                 && !c.mind.muted
@@ -2871,7 +3041,7 @@ impl Voice {
                             }
                             c.pending.as_mut().unwrap().job = None;
                         }
-                        c.save();
+                        c.save_in_background(now);
                     }
                     cx.notify();
                 });
@@ -2931,6 +3101,7 @@ impl Voice {
                 c.poll_at =
                     now + transcript_delay(newer, c.fast_until - now, c.mind.waiting || c.feed.working || working);
                 if !lines.is_empty() {
+                    c.answer_ready(&mut v.audio);
                     c.queue.extend(lines.into_iter().map(|line| (line, true, false)));
                 }
                 cx.notify();
@@ -3056,7 +3227,7 @@ impl Voice {
                     c.count = None;
                 }
                 if r["watch"] != true || r["say"].as_str().is_some_and(|line| !line.is_empty()) {
-                    c.acknowledgement = None;
+                    c.answer_ready(&mut v.audio);
                 }
                 if r["end"] == true {
                     c.proposal = None;
@@ -3069,7 +3240,7 @@ impl Voice {
                     c.proposal = None;
                     c.ask.clear();
                     c.choices.clear();
-                    c.save();
+                    c.save_in_background(c.clock.elapsed().as_secs_f64());
                     if c.mind.words.is_empty() {
                         c.queue.push_back((r["say"].as_str().unwrap_or_default().into(), false, false));
                     }
@@ -3131,7 +3302,7 @@ impl Voice {
                 }
                 if poll && !retain_board_request(&r) {
                     c.proposal = None;
-                    c.save();
+                    c.save_in_background(now);
                 }
                 if !poll {
                     if !same_watch {
@@ -3139,7 +3310,7 @@ impl Voice {
                             if retain_board_request(&r) && c.ticket.is_some() { Some(submitted.clone()) } else { None };
                     }
                     c.mind.finish_board_words(&submitted);
-                    c.save();
+                    c.save_in_background(now);
                 }
                 if let (Some(machine), Some(sid)) = (r["focus"]["machine"].as_str(), r["focus"]["sid"].as_str()) {
                     let key = format!("{machine}:{sid}");
@@ -3177,7 +3348,7 @@ impl Voice {
             return;
         }
         let c = self.call.as_mut().unwrap();
-        let blocked = c.pending.is_some() || c.disconnected || c.feed.after.is_none();
+        let blocked = c.pending.is_some() || c.disconnected;
         if c.question
             || c.mind.words.is_empty()
             || (c.key.is_empty() && (c.sending || c.polling))
@@ -3293,17 +3464,14 @@ impl Voice {
         c.mind.clear();
         c.mind.cut = None;
         c.mind.more = false;
-        self.deliver(false, cx);
+        self.deliver(cx);
     }
 
-    fn deliver(&mut self, confirmed: bool, cx: &mut Context<Self>) {
+    fn deliver(&mut self, cx: &mut Context<Self>) {
         if !self.valid(cx) {
             return;
         }
         let c = self.call.as_mut().unwrap();
-        if c.wake && !confirmed {
-            return;
-        }
         let Some(d) = c.pending.as_mut() else { return };
         if c.sending || d.job.is_some() {
             return;
@@ -3317,27 +3485,19 @@ impl Voice {
             || s.ask.is_some()
             || !s.starts.is_empty()
             || !s.requests.is_empty()
-            || s.status.as_deref() == Some("waiting")
-            || s.held;
-        let asleep = !self.app.read(cx).live || s.stale || !matches!(s.status.as_deref(), Some("idle" | "busy"));
-        c.wake = !blocked && asleep && !confirmed && !d.uncertain;
-        if !d.uncertain && (blocked || c.wake || !d.fresh(now()) || c.feed.after.is_none()) {
+            || s.status.as_deref() == Some("waiting");
+        if !d.uncertain && (blocked || !d.fresh(now())) {
             let words = d.prep["text"].as_str().unwrap_or_default().to_owned();
             Self::save_to_chat(&self.app, c, &words, cx);
             c.pending = None;
-            c.wake = false;
             c.save();
             self.note = "I saved that in the chat.".into();
             cx.notify();
             return;
         }
-        if blocked || c.wake || !d.fresh(now()) || c.feed.after.is_none() {
+        if blocked || !d.fresh(now()) {
             self.note = if blocked {
-                "Check the chat for a lost connection, an open question or a hold."
-            } else if c.wake {
-                "Wake this chat and send the saved words?"
-            } else if c.feed.after.is_none() {
-                "Wait for the chat to load, then retry."
+                "Check the chat for a lost connection or an open question."
             } else {
                 "This retry expired. Check the chat before sending another message."
             }
@@ -3355,14 +3515,14 @@ impl Voice {
             return;
         }
         if !d.uncertain {
-            d.wake = confirmed;
+            d.wake = true;
         }
-        c.wake = false;
         let sending = d.wire.is_some();
         let (body, rid) = d.body();
         if sending {
             d.uncertain = true;
             c.feed.expect.clone_from(&d.wire);
+            c.feed.expect_id = d.prep["message_id"].as_str().map(str::to_owned);
             c.saw_work = false;
             c.idle_since = None;
             c.work_since = None;
@@ -3411,13 +3571,13 @@ impl Voice {
                                 cx.notify();
                                 return;
                             }
-                            v.deliver(confirmed, cx);
+                            v.deliver(cx);
                             return;
                         }
                     } else if let Some(job) = delivery_job(answer) {
                         c.pending.as_mut().unwrap().job = Some(job.into());
                         c.poll_at = 0.;
-                        c.save();
+                        c.save_in_background(c.clock.elapsed().as_secs_f64());
                         v.audio.cue(HEARD);
                         cx.notify();
                         return;
@@ -3570,10 +3730,11 @@ impl Render for Voice {
                         .child(ui::wrap(line.clone()).text_color(t.ink));
                 }
                 if let Some(pending) = &c.pending {
-                    text = text.child(ui::wrap(tail(pending.prep["text"].as_str().unwrap_or(""), 450)));
+                    let body = pending.wire.as_deref().or_else(|| pending.prep["text"].as_str()).unwrap_or_default();
+                    text = text.child(ui::wrap(body.to_owned()));
                 }
                 if !c.mind.words.is_empty() {
-                    text = text.child(ui::wrap(tail(&c.mind.words, 450)).text_color(t.ink));
+                    text = text.child(ui::wrap(c.mind.words.clone()).text_color(t.ink));
                 }
                 panel = panel.child(text);
             }

@@ -375,14 +375,25 @@ REMOVED="" LEFT=""
 removed() { REMOVED="$REMOVED  $*"$'\n'; }
 left() { LEFT="$LEFT  $*"$'\n'; }
 
+# The user manager may be offline, or an interrupted uninstall may have removed the unit.
+remove_start_link() {
+  local file="$HOME/.config/systemd/user/$1.service" link
+  link="${file%/*}/default.target.wants/$1.service"
+  [ -L "$link" ] || return 0
+  case "$(readlink "$link")" in
+    "$file"|"../$1.service") rm -f "$link" ;;
+  esac
+}
+
 # Takes one part out of what starts it, and stops it (kept in step with install-server.sh --uninstall).
 part_gone() {
   if [ "$OSN" = mac ]; then
     launchctl bootout "gui/$(id -u)/$(label "$1")" 2>/dev/null
     rm -f "$HOME/Library/LaunchAgents/$(label "$1").plist"{,.old,.new}  # (.old, .new: left by an install that was killed)
-  elif command -v systemctl >/dev/null; then
+  else
     # (its file goes before it is stopped: stopping it may be the end of this command too)
     systemctl --user disable "$(unit "$1")" >/dev/null 2>&1
+    remove_start_link "$(unit "$1")"
     rm -f "$HOME/.config/systemd/user/$(unit "$1").service"{,.old,.new}
     systemctl --user daemon-reload >/dev/null 2>&1
     systemctl --user stop "$(unit "$1")" >/dev/null 2>&1
