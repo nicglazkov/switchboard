@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-26T12:41:04Z",
+ "updated": "2026-12-29T12:42:02Z",
  "models": {
   "claude-opus-5-6": {
    "summary": "Top Claude overall, level with Fable, at a middle price.",
@@ -1149,23 +1149,38 @@
    ]
   },
   "gemini-pro-orchestrator-neon": {
-   "summary": "Too new to say",
-   "strengths": [],
-   "weaknesses": [],
-   "checked": "2026-12-26",
-   "since": "2026-12-26",
+   "summary": "A choice for small coding projects when some extra waiting is acceptable.",
+   "strengths": [
+    "Handles small coding projects well",
+    "Quality holds up against Neon alone"
+   ],
+   "weaknesses": [
+    "Can be slower than Neon alone"
+   ],
+   "checked": "2026-12-29",
    "sources": [
     {
-     "url": "https://antigravity.google/docs/models/",
-     "for": []
+     "url": "https://dev-repository.com/en/antigravity-orchestrator-vs-neon-english-benchmark/",
+     "for": [
+      "s1",
+      "s2",
+      "w1"
+     ]
     },
     {
      "url": "https://ai-muninn.com/en/blog/antigravity-orchestrator-swarm-real-work",
-     "for": []
+     "for": [
+      "s1",
+      "s2",
+      "w1"
+     ]
     },
     {
-     "url": "https://discuss.ai.google.dev/t/bug-severe-5h-and-weekly-quota-drain-on-gemini-4-neon-hydrogen-google-ai-pro/210748",
-     "for": []
+     "url": "https://note.com/takibisan/n/nedd702445496",
+     "for": [
+      "s1",
+      "w1"
+     ]
     }
    ]
   }
