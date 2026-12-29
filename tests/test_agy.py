@@ -978,6 +978,15 @@ class SayTest(ChatBase):
         self.quiet(sid)
         self.assertEqual(self.lines(sid)[2:], ['user: more', 'text: You wrote: more'])
 
+    def test_a_personal_message_uses_the_mailbox_even_when_the_queue_is_full(self):
+        sid = self.start('hello')
+        self.quiet(sid)
+        with mock.patch.object(self.sb, 'ACP_WAITING', 0):
+            for _ in range(2):
+                self.ok('say', sid=sid, text='more', job='0123456789ab', personal_message=True)
+        self.quiet(sid)
+        self.assertEqual(self.lines(sid)[2:], ['user: more', 'text: You wrote: more'])
+
     def test_one_that_was_refused_may_come_again_with_its_id(self):
         sid = self.start('hello')
         self.quiet(sid)

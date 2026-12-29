@@ -1701,6 +1701,24 @@
       },
       "observed": true
     },
+    "POST /api/message_receipt": {
+      "version": 1,
+      "body": {
+        "machine": "str",
+        "sid": "str",
+        "id": "str"
+      },
+      "response": {
+        "job": "str",
+        "machine": "str",
+        "ok": "bool"
+      },
+      "observed": true,
+      "optional_response_fields": {
+        "machine": "str",
+        "job": "str"
+      }
+    },
     "POST /api/model_switch": {
       "version": 1,
       "body": {
@@ -2742,6 +2760,9 @@
     "/api/message": [
       "server.py"
     ],
+    "/api/message_receipt": [
+      "server.py"
+    ],
     "/api/model_switch": [
       "features.py"
     ],
@@ -3760,6 +3781,11 @@
       "shares_folder": "bool"
     },
     "POST /api/message": {
+      "job": "str",
+      "machine": "str",
+      "ok": "bool"
+    },
+    "POST /api/message_receipt": {
       "job": "str",
       "machine": "str",
       "ok": "bool"

@@ -471,6 +471,7 @@ pub enum Opened {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct WatchEvent {
+    pub destination: Option<String>,
     pub source: Option<String>,
     pub id: String,
     pub label: String,
@@ -611,11 +612,12 @@ mod tests {
         assert_eq!(summary.forecasts[0].group, "Models");
         assert_eq!(summary.matching[0][0].review, "scope");
         let pull: Pull = serde_json::from_value(serde_json::json!({
-            "watching":true,"watch_events":[{"id":"e","source":"https://github.com/example/shop/runs/2","label":"Failed","preview":"Review","result":"Ready"}]
+            "watching":true,"watch_events":[{"id":"e","destination":"new","source":"https://github.com/example/shop/runs/2","label":"Failed","preview":"Review","result":"Ready"}]
         }))
         .unwrap();
         assert!(pull.watching);
         assert_eq!(pull.watch_events[0].id, "e");
+        assert_eq!(pull.watch_events[0].destination.as_deref(), Some("new"));
         assert_eq!(pull.watch_events[0].source.as_deref(), Some("https://github.com/example/shop/runs/2"));
     }
 

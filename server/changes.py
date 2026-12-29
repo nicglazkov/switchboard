@@ -299,7 +299,9 @@ class Changes:
                 return dict(r, watch_status='Watching in another chat.')
             self._delivery(w)
             return dict(r, watching=True, watch_status=w['status'], watch_events=[
-                dict(id=k, label=v['label'], source=v.get('source'), preview=v['preview'] if k in w['active'] and not v.get('result') else '',
+                dict(id=k, label=v['label'], source=v.get('source'),
+                     destination=(v.get('destination') or sid) if v.get('result') else None,
+                     preview=v['preview'] if k in w['active'] and not v.get('result') else '',
                      result=(v.get('outcome') or v.get('result') or ('Ready' if k in w['active'] else 'Earlier revision or resolved'))
                      + (v.get('checks', '') if v.get('result') else ''))
                 for k, v in reversed(list(w['events'].items()))])
@@ -389,11 +391,25 @@ class Changes:
                         for token, outcome in found.items():
                             w['events'][token].setdefault('outcome', outcome)
 
-    def _scan_watch(self, key, w, initial=False):
+    def _scan_watch(self, key, w, initial=False, *, background=False):
         with self.watch_lock:
             if self.watches.get(key) is not w or w.get('stopped'):
                 return
             epoch = self.watch_scans[key] = self.watch_scans.get(key, 0) + 1
+        try:
+            self._watch_snapshot(key, w, initial, epoch)
+        except (self.HttpError, OSError):
+            # A slower poll must not hide a newer successful refresh or reopen a closed watch.
+            with self.watch_lock:
+                if self.watches.get(key) is w and self.watch_scans.get(key) == epoch and not w.get('stopped'):
+                    if initial and not background:
+                        with self.watch_store.change(lambda: self.watches):
+                            w['status'] = 'Paused. Check GitHub access or update the helper.'
+                    elif background:
+                        w.update(status='Paused. Check GitHub access or connection.', active=[])
+            raise
+
+    def _watch_snapshot(self, key, w, initial, epoch):
         m = PR_URL_RE.fullmatch(w['url'])
         r = self._ask(w['name'], dict(verb='pr_again', watch=True, sid=w['sid'],
                                       github=m[1], number=int(m[2])))
@@ -500,8 +516,7 @@ class Changes:
             try:
                 self._scan_watch(key, w, True)
             except self.HttpError:
-                with self.watch_lock, self.watch_store.change(lambda: self.watches):
-                    w['status'] = 'Paused. Check GitHub access or update the helper.'
+                pass  # The watch stays registered for the next poll.
             return {'ok': True}
         if action != 'fix' or not w or w.get('stopped') or not isinstance(body.get('event'), str):
             raise self.HttpError(409, 'Refresh the pull request.')
@@ -561,10 +576,9 @@ class Changes:
                     continue
                 try:
                     self._read_fixes(key, w)
-                    self._scan_watch(key, w, w.get('first'))
+                    self._scan_watch(key, w, w.get('first'), background=True)
                 except (self.HttpError, OSError):
-                    with self.watch_lock:
-                        w.update(status='Paused. Check GitHub access or connection.', active=[])
+                    continue
         try:
             threading.Thread(target=run, daemon=True).start()
         except RuntimeError:

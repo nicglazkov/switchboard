@@ -487,6 +487,26 @@ impl View {
             for (index, event) in p.watch_events.iter().enumerate() {
                 let number = index + 1;
                 events = events.child(ui::wrap(format!("{}: {} {}", event.label, event.result, event.preview)));
+                if let Some(dest) = &event.destination {
+                    let key = format!("{machine}:{dest}");
+                    let origin = self.key.clone();
+                    events = events.child(
+                        ui::line_btn(t, SharedString::from(format!("chat-{}", event.id)), 32.)
+                            .aria_label(format!("Open fix chat for event {number}, {}", event.label))
+                            .child("Open fix chat")
+                            .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                                if v.key != origin {
+                                    return;
+                                }
+                                cx.emit(ChangesEvent::Close { esc: false });
+                                if key != origin {
+                                    crate::state::app(cx).update(cx, |_, cx| {
+                                        cx.emit(crate::state::AppEvent::OpenTerm { key: key.clone(), resume: false });
+                                    });
+                                }
+                            })),
+                    );
+                }
                 if let Some(url) = event.source.as_deref().and_then(changes::github).map(str::to_string) {
                     events = events.child(
                         ui::line_btn(t, SharedString::from(format!("source-{}", event.id)), 32.)

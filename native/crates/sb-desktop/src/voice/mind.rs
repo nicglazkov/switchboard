@@ -288,7 +288,7 @@ pub(super) fn echo_prefix(text: &str, sample: &str, limit: usize) -> usize {
                 end = n + 1;
             } else {
                 missed += 1;
-                if missed > 2 || matches!(key.as_str(), "no" | "not" | "never" | "don't") {
+                if missed > 2 || matches!(key.as_str(), "no" | "not" | "never" | "dont") || key.ends_with("n't") {
                     break;
                 }
             }
@@ -709,23 +709,25 @@ impl Feed {
 
     fn flush(&mut self, out: &mut Vec<String>, end: bool) {
         let Some(text) = self.pending.take() else { return };
-        let mut fence = None;
+        let mut fence: Option<&str> = None;
         let mut used = 0;
         let mut pos = 0;
         for line in text.split_inclusive('\n') {
             pos += line.len();
             let trimmed = line.trim();
-            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                let marker = &trimmed[..3];
-                if fence == Some(marker) {
+            if let Some(marker) = fence {
+                if (end || line.ends_with('\n'))
+                    && trimmed.starts_with(marker)
+                    && trimmed.bytes().all(|b| b == marker.as_bytes()[0])
+                {
                     fence = None;
                     used = pos;
-                } else if fence.is_none() {
-                    fence = Some(marker);
                 }
                 continue;
             }
-            if fence.is_some() {
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                let len = trimmed.bytes().take_while(|b| *b == trimmed.as_bytes()[0]).count();
+                fence = Some(&trimmed[..len]);
                 continue;
             }
             let mut part = line;
@@ -998,6 +1000,7 @@ mod tests {
 
     #[test]
     fn negation_survives_an_echo_match() {
+        assert_eq!(echo_prefix("I can't agree", "i agree", 3), 0);
         let mut m = Mind::default();
         assert!(!m.recognize("Don't", 1., Some("Don't")));
         assert!(m.recognize("Don't stop running tests", 1.1, None));
@@ -1246,6 +1249,19 @@ mod tests {
             f.read(page(json!([{"k":"text","o":2,"text":"Checking"},{"k":"tool","o":3}]), true), false),
             ["Checking"]
         );
+    }
+
+    #[test]
+    fn nested_code_stays_silent_across_polls() {
+        for mark in ["`", "~"] {
+            let mut f = Feed::default();
+            f.read(page(json!([]), false), false);
+            let fence = mark.repeat(4);
+            let inside = format!("Ready.\n{fence}md\n{}\nExample only.\n{fence}", mark.repeat(3));
+            let mut read = |text: &str, working| f.read(page(json!([{"k":"text","o":1,"text":text}]), working), false);
+            assert_eq!(read(&inside, true), ["Ready."]);
+            assert_eq!(read(&format!("{inside}text\nStill inside.\n{fence}{mark}\nFinished."), false), ["Finished."]);
+        }
     }
 
     #[test]

@@ -40,7 +40,8 @@ def name_letters(s):
         if out and ((cat in ('Mn', 'Me', 'Mc') and c not in NAME_NOT_JOIN) or c in '\u200c\u200d\u0e33\u0eb3\uff9e\uff9f' or 0x1f3fb <= o <= 0x1f3ff or 0xe0020 <= o <= 0xe007f
                     or prev == '\u200d' and cat in ('So', 'Cn')
                     or flag and len(out[-1]) == 1 and 0x1f1e6 <= ord(out[-1]) <= 0x1f1ff
-                    or cat == 'Lo' and prev in NAME_INCB_LINKERS and prev):  # Indic/Khmer/Myanmar conjuncts
+                    or cat == 'Lo' and (prev in NAME_INCB_LINKERS  # A conjunct may include a joiner after the linker.
+                                        or prev == '\u200d' and len(out[-1]) >= 2 and out[-1][-2] in NAME_INCB_LINKERS)):
             out[-1] += c
         else:
             out.append(c)

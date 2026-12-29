@@ -464,7 +464,7 @@ pub fn outcome<T>(res: &Result<T, CoreError>) -> Outcome {
         Ok(_) => Outcome::Done,
         Err(CoreError::Unreachable | CoreError::Timeout | CoreError::Bad(_)) => Outcome::Unsure,
         // (a server that broke in the middle may have done it)
-        Err(CoreError::Server { status: 500.., .. }) => Outcome::Unsure,
+        Err(CoreError::Server { status: 408 | 500.., .. }) => Outcome::Unsure,
         Err(e) => Outcome::Refused(e.to_string()),
     }
 }
@@ -481,7 +481,7 @@ pub fn waiting_job_outcome(j: &crate::api::ApiJob) -> Option<Outcome> {
 pub fn job_outcome(j: &crate::api::ApiJob) -> Option<Outcome> {
     match j.state.as_deref() {
         Some("done") => Some(Outcome::Done),
-        Some("error") if j.maybe_sent == Some(true) => Some(Outcome::Unsure),
+        Some("error") if j.maybe_sent != Some(false) => Some(Outcome::Unsure),
         Some("error") => Some(Outcome::Refused(
             j.error.clone().unwrap_or_else(|| "Your message wasn't sent. Check the chat and try again.".into()),
         )),
@@ -790,8 +790,16 @@ impl Page {
 
     /// Start sending `text`. None while another is on its way or in doubt, or with nothing to send.
     pub fn send(&mut self, text: &str) -> Option<Sending> {
+        if !self.can_send() {
+            return None;
+        }
+        self.send_next(text)
+    }
+
+    /// Separately receipted messages may follow a POST that is still in progress.
+    pub fn send_next(&mut self, text: &str) -> Option<Sending> {
         let text = text.trim();
-        if !self.can_send() || text.is_empty() {
+        if self.out.iter().any(|s| s.state == SendState::Unsure) || text.is_empty() {
             return None;
         }
         let s = Sending {
@@ -1519,6 +1527,7 @@ mod tests {
         let e = |e| outcome::<()>(&Err(e));
         assert_eq!(e(CoreError::Timeout), Outcome::Unsure);
         assert_eq!(e(CoreError::Unreachable), Outcome::Unsure);
+        assert_eq!(e(CoreError::Server { status: 408, message: "Timed out".into() }), Outcome::Unsure);
         assert_eq!(e(CoreError::Server { status: 502, message: "x".into() }), Outcome::Unsure);
         assert_eq!(e(CoreError::Server { status: 409, message: "No.".into() }), Outcome::Refused("No.".into()));
     }
@@ -1574,6 +1583,7 @@ mod tests {
         assert_eq!(j(serde_json::json!({"state": "done"})), Some(Outcome::Done));
         let failed = |maybe: bool| j(serde_json::json!({"state": "error", "error": "Away.", "maybe_sent": maybe}));
         assert_eq!(failed(true), Some(Outcome::Unsure));
+        assert_eq!(j(serde_json::json!({"state": "error"})), Some(Outcome::Unsure));
         assert_eq!(failed(false), Some(Outcome::Refused("Away.".into())));
     }
 

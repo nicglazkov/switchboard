@@ -2084,9 +2084,19 @@ impl Client {
             return Err(CoreError::Unreachable);
         }
         let path = if body["voice"] == true { "/api/message" } else { "/api/voice_mode" };
-        let (code, raw) = self.post_raw_as(base, path, body, Some(rid))?;
-        check(code, &raw)?;
-        let value: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| CoreError::Bad(e.to_string()))?;
+        let response = self.post_raw_as(base, path, body, Some(rid)).and_then(|(code, raw)| {
+            check(code, &raw)?;
+            serde_json::from_slice::<serde_json::Value>(&raw).map_err(|e| CoreError::Bad(e.to_string()))
+        });
+        if body["voice"] == true && self.base().as_deref() == Some(base)
+            && matches!(crate::talk::outcome(&response), crate::talk::Outcome::Unsure)
+        {
+            let key = serde_json::json!({"machine": body["machine"], "sid": body["sid"], "id": body["id"]});
+            if let Ok(job) = self.post_json(base, "/api/message_receipt", &key).and_then(|raw| lookup_ticket(&raw)) {
+                return Ok(serde_json::json!({"ok": true, "job": job, "machine": "server"}));
+            }
+        }
+        let value = response?;
         if value["ok"] != true && value["job"].as_str().is_none() {
             return Err(CoreError::Bad("Check whether the message arrived.".into()));
         }
@@ -2385,12 +2395,13 @@ impl Client {
 
     /// POST /api/message: a job. `id` is the message's own.
     pub fn message(&self, machine: &str, sid: &str, text: &str, id: &str) -> Result<ApiPostReply, CoreError> {
-        let mut body = serde_json::json!({"machine": machine, "sid": sid, "text": text, "id": id});
-        if id.starts_with("wait-") {
-            body["when"] = "idle".into();
-            body["wake"] = false.into();
-        }
-        self.with_base(|base| chat_receipt(&self.post_json(base, "/api/message", &body)?))
+        let body = message_body(machine, sid, text, id);
+        self.with_base(|base| message_receipt(&self.post_json(base, "/api/message", &body)?))
+    }
+
+    pub fn lookup_message(&self, machine: &str, sid: &str, id: &str) -> Result<String, CoreError> {
+        let body = serde_json::json!({"machine": machine, "sid": sid, "id": id});
+        self.with_base(|base| lookup_ticket(&self.post_json(base, "/api/message_receipt", &body)?))
     }
 
     /// POST /api/interrupt
@@ -2646,6 +2657,28 @@ impl<R: std::io::BufRead> std::io::Read for Dechunk<R> {
 }
 
 // A successful HTTP status alone does not tell us whether the message or answer arrived.
+fn message_body(machine: &str, sid: &str, text: &str, id: &str) -> serde_json::Value {
+    serde_json::json!({"machine": machine, "sid": sid, "text": text, "id": id,
+                       "when": "idle", "wake": !id.starts_with("wait-")})
+}
+
+fn lookup_ticket(raw: &[u8]) -> Result<String, CoreError> {
+    let reply = message_receipt(raw)?;
+    reply.job.filter(|_| reply.machine.as_deref() == Some("server")).ok_or(CoreError::Unreachable)
+}
+
+fn message_receipt(raw: &[u8]) -> Result<ApiPostReply, CoreError> {
+    let reply = chat_receipt(raw)?;
+    if reply.job.as_deref().is_some_and(|id| !id.trim().is_empty()) {
+        return Ok(reply);
+    }
+    let answer = serde_json::from_slice::<serde_json::Value>(raw).ok();
+    if reply.ok == Some(true) && answer.is_some_and(|v| v["answered"] == true) {
+        return Ok(ApiPostReply { job: None, ..reply });
+    }
+    Err(CoreError::Bad("Not sure it arrived. Check the chat.".into()))
+}
+
 fn chat_receipt(raw: &[u8]) -> Result<ApiPostReply, CoreError> {
     let reply = parse_reply(raw)?;
     if reply.ok != Some(true) && reply.job.as_deref().is_none_or(str::is_empty) {
@@ -2840,6 +2873,12 @@ fn pref_val_eq(got: &serde_json::Value, want: &serde_json::Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_an_explicit_wait_disables_wake() {
+        assert_eq!(super::message_body("m", "s", "hi", "a")["wake"], true);
+        assert_eq!(super::message_body("m", "s", "hi", "wait-a")["wake"], false);
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2896,6 +2935,11 @@ mod tests {
         for body in ["", "{}", "not json"] {
             assert!(matches!(chat_receipt(body.as_bytes()), Err(CoreError::Bad(_))));
         }
+        assert_eq!(lookup_ticket(br#"{"ok":true,"machine":"server","job":"job1"}"#).unwrap(), "job1");
+        assert!(lookup_ticket(br#"{"ok":true,"machine":"other","job":"job1"}"#).is_err());
+        assert!(lookup_ticket(br#"{"ok":true,"answered":true}"#).is_err());
+        assert!(message_receipt(br#"{"ok":true,"job":""}"#).is_err());
+        assert!(message_receipt(br#"{"ok":true,"answered":true}"#).is_ok());
         assert!(chat_receipt(br#"{"ok":true}"#).is_ok());
         assert!(chat_receipt(br#"{"job":"123"}"#).is_ok());
     }

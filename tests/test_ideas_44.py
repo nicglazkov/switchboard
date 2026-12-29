@@ -309,6 +309,7 @@ class WatchTest(unittest.TestCase):
         reopened = changes.Changes(self.app, self.service.path.parent, Refused)
         view = reopened.watch_view(self.local, 'node', self.body['sid'])
         event = next(e for e in view['watch_events'] if e['id'] == self.token)
+        self.assertEqual(event['destination'], target)
         self.assertIn('local change', event['result'])
         self.assertIn('New revision cccccccc', event['result'])
         self.assertIn('passed', event['result'])
@@ -410,6 +411,20 @@ class WatchTest(unittest.TestCase):
         self.batch['events'] = []
         with self.assertRaises(Refused):
             self.act('fix', event=self.token)
+        self.app.message.assert_not_called()
+
+    def test_late_poll_failure_does_not_hide_a_newer_success(self):
+        def refresh(*args, **kwargs):
+            self.service._ask.side_effect = None
+            self.service._scan_watch(self.url, self.watch)
+            return dict(gh='limit')
+
+        self.service._ask.side_effect = refresh
+        with patch.object(changes.threading, 'Thread') as thread:
+            self.service._poll_watches()
+            thread.call_args.kwargs['target']()
+        self.assertEqual(self.watch['status'], 'Watching')
+        self.assertEqual(self.watch['active'], [self.token])
         self.app.message.assert_not_called()
 
     def test_access_failure_preserves_events_and_close_disables_fixes(self):

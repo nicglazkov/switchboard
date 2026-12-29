@@ -176,6 +176,11 @@ fn matches_preview(preview: &Value, turn: &Value) -> bool {
         && !text(turn, "account").is_empty()
 }
 
+// A recovered start already has the full status. Use it even if the link drops again.
+fn received_op<'a>(op: &'a str, data: &Value) -> &'a str {
+    if op == "start" && data["reviews"].is_array() { "status" } else { op }
+}
+
 fn review_reply(op: &str, request: &Value, reply: Value) -> Result<Value, sb_core::CoreError> {
     let valid = match op {
         "preview" => {
@@ -340,7 +345,8 @@ impl Evidence {
                                 .as_array()
                                 .is_some_and(|rows| rows.iter().any(|r| r["ticket"] == body["ticket"]))
                         {
-                            return Ok((found, Vec::new()));
+                            let images = pictures(&found);
+                            return Ok((found, images));
                         }
                     }
                     reply.map(|mut v| {
@@ -369,7 +375,7 @@ impl Evidence {
                             e.to_string()
                         }
                     }
-                    Ok((data, images)) => match op {
+                    Ok((data, images)) => match received_op(op, &data) {
                         "clip-preview" if data["clip"].is_object() => {
                             v.preview_clip = data["clip"].clone();
                             v.show_movie(false, cx);
@@ -795,6 +801,16 @@ mod tests {
             assert!(review_reply("clip-save", &request, reply).is_err());
         }
         assert!(review_reply("clip-save", &request, json!({"ok":true,"clip":request})).is_ok());
+    }
+
+    #[test]
+    fn recovered_start_uses_the_status_without_needing_a_second_read() {
+        for state in ["failed", "clean", "uncertain"] {
+            let status = json!({"reviews":[{"ticket":"new","state":state}]});
+            assert_eq!(received_op("start", &status), "status");
+            assert_eq!(conversation(&status, "new").unwrap()[0]["state"], state);
+        }
+        assert_eq!(received_op("start", &json!({"review":{"ticket":"new"}})), "start");
     }
 
     #[test]

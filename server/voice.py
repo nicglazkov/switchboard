@@ -174,13 +174,17 @@ def aloud(text, most=70, sentences=None):
             r"(?im)\b(?:pin|passphrase|(?:login|verification|security|access) code)\b(?: is)?[ :#-]*$",
             re.sub(r"[*_`]", "", text)):
         return '', True
-    prose, left, fence = [], False, False
+    prose, left, fence = [], False, None
     for line in text.splitlines():
         line = line.strip()
-        if line.startswith(('```', '~~~')):
-            fence, left = not fence, True
+        if fence:
+            if line.startswith(fence) and not line.strip(fence[0]):
+                fence = None
             continue
-        if fence or re.match(r'(?:[-+*•>#|]|\d+[.)]\s|<)', line) or '|' in line:
+        if line.startswith(('```', '~~~')):
+            fence, left = line[:len(line) - len(line.lstrip(line[0]))], True
+            continue
+        if re.match(r'(?:[-+*•>#|]|\d+[.)]\s|<)', line) or '|' in line:
             left = left or bool(line)
             continue
         if re.match(r'(?i)(?:git|npm|sudo|curl|pip|python3?|echo|cd|cargo|ssh|docker)(?!\s+(?:is|was|has|can)\b) ', line):
@@ -983,6 +987,15 @@ class Voice:
         check = getattr(getattr(self.app.feat, 'auto', None), '_agent_ok', None)
         if (isinstance(setup, dict) and ((setup.get('signed_in') is False and not account) or setup.get('here') is False
                 or setup.get('state') == 'missing' or (setup.get('state') == 'signed_out' and not account))) or (check and not check(m, agent, account)):
+            if agent == 'codex' and isinstance(setup, dict):
+                selected = next((a for a in m.get('accounts') or []
+                                 if account and a.get('agent') == agent and a.get('id') == account), None)
+                if setup.get('here') is False or setup.get('state') == 'missing' or (selected and selected.get('installed') is False):
+                    return 'Codex isn’t installed on that computer.'
+                if account and 'accounts' in m and selected is None:
+                    return 'That computer doesn’t list the selected Codex account.'
+                if selected and (selected.get('signed_in') is False or selected.get('method') == 'none'):
+                    return 'Check the selected Codex account’s sign-in on that computer.'
             return 'Check installation and sign-in on that computer.'
         return ''
 

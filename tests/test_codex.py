@@ -2289,6 +2289,16 @@ class ChatsTest(CodexBase):
         rows, chats, names = reads()
         self.assertEqual((chats, names, next(x for x in rows if x['sid'] == first[1]['sid'])['title']), (0, 1, 'Second'))
 
+    def test_a_new_turn_during_delivery_never_gets_stopped(self):
+        req = dict(sid=SID_X, relaunch=True, prompt='Next', queue_if_busy=True)
+        for status in ('busy', 'waiting'):
+            with mock.patch.object(self.sb, 'codex_running', return_value=True), \
+                    mock.patch.object(self.sb, 'codex_status_now', return_value=status), \
+                    mock.patch.object(self.sb, 'codex_stop_run') as stop:
+                result = self.sb.rpc_codex('resume', req, NOW, dict(sid=SID_X), alive=set())
+                self.assertEqual(result, dict(ok=True, still_busy=True, before_send=True))
+                stop.assert_not_called()
+
     def test_a_chat_with_no_message_is_on_the_board_and_can_be_stopped(self):
         self.add()
         r = self.start(prompt='')

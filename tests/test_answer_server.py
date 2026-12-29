@@ -1,5 +1,5 @@
 """The server's side of answering a chat (#159): it passes answers on, sends messages and stops turns."""
-import json, threading, unittest, urllib.error, urllib.request
+import json, threading, time, unittest, urllib.error, urllib.request
 from tests.test_server import sess
 from tests.test_server_jobs import Machine, ServerJobTest, SID
 import features, fleet, server
@@ -166,6 +166,54 @@ class AnswerServerTest(unittest.TestCase):
         self.assertEqual(app.post('/api/message', body, APP)['job'], job)
         self.assertEqual(len(self.m.got('resume')), 1)
 
+    def test_personal_receipt_read_only_and_after_move(self):
+        app = self.chat()
+        key = dict(machine='desk', sid=SID, id='message-1')
+        self.fails(404, app, '/api/message_receipt', key, APP)
+        body = dict(key, text='One', wake=True)
+        ticket = app.post('/api/message', body, APP)
+        job = ticket['job']
+        self.wait(app, job)
+        self.assertEqual(app.post('/api/message_receipt', key, APP)['job'], job)
+        self.fails(404, app, '/api/message_receipt', dict(key, sid='other'), APP)
+        from unittest import mock
+        moved = dict(body, machine='work', sid='bb' + SID[2:])
+        with mock.patch.dict(app.fleet.machines, work=app.fleet.machines['desk']):
+            self.assertEqual(app.post('/api/message', moved, 'SwitchboardAndroid/1')['job'], job)
+            self.fails(409, app, '/api/message', dict(moved, text='Other'), APP)
+        self.assertEqual(len(self.m.got('resume')), 1)
+        reopened = self.make(Chat(kind='background', status='idle'), state=self.state)
+        self.assertEqual(reopened.post('/api/message', body, APP)['job'], job)
+        self.assertFalse(self.m.got('resume'))
+
+    def test_unclear_send_survives_new_helper_and_model(self):
+        app = self.busy_chat()
+        self.m.said['busy_send'] = dict(delivery='unclear')
+        body = dict(machine='desk', sid=SID, text='One', id='message-1', wake=True)
+        job = app.post('/api/message', body, APP)['job']
+        self.assertTrue(self.wait(app, job)['maybe_sent'])
+        self.assertEqual(len(self.m.got('busy_send')), 1)
+        reopened = self.make(Chat(kind='background', status='idle', model='other'), state=self.state)
+        self.assertEqual(reopened.post('/api/message', body, APP)['job'], job)
+        self.assertFalse(self.m.got('busy_send') or self.m.got('resume'))
+
+    def test_restart_either_side_of_dispatch_marker(self):
+        for dispatched in (False, True):
+            app = self.chat()
+            app._drive = lambda jid: None
+            body = dict(machine='desk', sid=SID, text='One', id='message-1', wake=True)
+            job = app.post('/api/message', body, APP)['job']
+            if dispatched:
+                self.assertTrue(app._set(job, out=app.clock(), started=True))
+            reopened = self.make(self.m, state=self.state)
+            self.assertEqual(reopened.post('/api/message', body, APP)['job'], job)
+            if dispatched:
+                self.assertEqual(reopened.jobs[job]['state'], 'error')
+                self.assertTrue(reopened.jobs[job]['maybe_sent'])
+            else:
+                self.assertEqual(self.wait(reopened, job)['state'], 'done')
+            self.assertEqual(len(self.m.got('resume')), 0 if dispatched else 1)
+
     def busy_chat(self):
         app = self.chat(status='busy')
         self.m.features.append('busy_send')
@@ -211,6 +259,25 @@ class AnswerServerTest(unittest.TestCase):
         self.assertEqual(len(self.m.got('busy_send')), 1)
         req, = self.m.got('resume')
         self.assertEqual((req['prompt'], req['cut']), (body['text'], False))
+
+    def test_a_draft_in_the_box_only_delays_the_message(self):
+        app = self.busy_chat()
+        call, asked = app._call, []
+
+        def send(name, req, **kw):
+            if req['verb'] == 'busy_send':
+                asked.append(req['text'])
+                return dict(ok=True, delivery='sent' if len(asked) == 3 else 'later')
+            return call(name, req, **kw)
+
+        app._call = send
+        start, began = app.clock, time.monotonic()
+        app.clock = lambda: start() + (time.monotonic() - began) * 20
+        body = dict(machine='desk', sid=SID, text='One', id='message-1', wake=True)
+        job = app.post('/api/message', body, APP)['job']
+        self.assertEqual(self.wait(app, job)['state'], 'done')
+        self.assertEqual(asked, ['One'] * 3)
+        self.assertFalse(self.m.got('resume') or self.m.got('stop'))
 
     def test_busy_unconfirmed_never_resumes_even_after_restart(self):
         app = self.busy_chat()
@@ -264,6 +331,92 @@ class AnswerServerTest(unittest.TestCase):
         self.assertEqual(app.jobs[second]['plan']['after_messages'], [first])
         self.assertTrue(app.jobs[second]['plan']['wait_idle'])
         self.assertFalse(self.m.got('resume'))
+
+    def test_a_closed_question_refreshes_the_stale_waiting_row(self):
+        app = self.chat(status='waiting', asks=[dict(id=QID)])
+        self.m.said['asks'] = dict(asks=[])
+        refresh = []
+        def poll(name, delay):
+            refresh.append((name, delay))
+            self.m.row.update(status='idle', asks=[])
+            app.fleet.poll()
+        app._poll_soon = poll
+        body = dict(machine='desk', sid=SID, text='One', id='message-1', wake=True)
+        job = app.post('/api/message', body, APP)['job']
+        self.assertEqual(self.wait(app, job)['state'], 'done')
+        self.assertIn(('desk', 0), refresh)
+        self.assertEqual(len(self.m.got('resume')), 1)
+        self.assertFalse(self.m.got('answer'))
+
+    def test_only_one_typed_message_claims_the_displayed_question(self):
+        app = self.chat(status='waiting', asks=[dict(id=QID)])
+        app._drive = lambda jid: None
+        body = dict(machine='desk', sid=SID, text='One', id='message-1', wake=True)
+        first = app.post('/api/message', body, APP)['job']
+        second = app.post('/api/message', dict(body, id='message-2', text='Two'), APP)['job']
+        self.assertIn('answer_first', app.jobs[first]['plan']['said'][0])
+        plan = app.jobs[second]['plan']
+        self.assertNotIn('answer_first', plan['said'][0])
+        self.assertTrue(plan['said'][0]['busy_send'])
+        self.assertEqual(plan['after_messages'], [first])
+
+    def test_an_older_relaunch_helper_can_take_ordinary_text_without_answer(self):
+        app = self.chat()
+        self.m.features.remove('answer')
+        app.fleet.poll()
+        body = dict(machine='desk', sid=SID, text='One', id='message-1', wake=True)
+        job = app.post('/api/message', body, APP)['job']
+        self.assertEqual(self.wait(app, job)['state'], 'done')
+        self.assertEqual(len(self.m.got('resume')), 1)
+        self.assertFalse(self.m.got('answer'))
+
+    def test_a_question_or_terminal_closing_wakes_the_job_on_the_next_tick(self):
+        for was, terminal in [('waiting', False), ('idle', True)]:
+            app = self.chat(status='idle')
+            app.jobs['j'] = dict(plan=dict(said=[dict(owned_send=True)]), terminal_hold=terminal)
+            app.poll_every = 3
+            ticks = []
+            app.clock = lambda: 100 + len(ticks)
+            app.sleep = ticks.append
+            app.fleet.poll_one = lambda name: None
+            app._wait_on('j', 'desk', SID, 100, None, was)
+            self.assertEqual(ticks, [1])
+
+    def test_personal_text_behind_an_active_switch_or_compact_keeps_its_own_receipt(self):
+        for kind in ('relaunch', 'compact'):
+            app = self.chat()
+            drive = app._drive
+            app._drive = lambda jid: None
+            req = dict(sid=SID, verb='resume', flags=[], model='new')
+            app.jobs['first'] = dict(machine='desk', kind=kind, started=True, state='running',
+                                     created=app.clock(), plan=dict(req=req))
+            body = dict(machine='desk', sid=SID, text='One', id='message-1', wake=True)
+            job = app.post('/api/message', body, APP)['job']
+            self.assertEqual(app.jobs[job]['plan']['after_messages'], ['first'])
+            app.jobs['first']['state'] = 'done'
+            drive(job)
+            sent, = self.m.got('resume')
+            self.assertEqual((sent['sid'], sent['prompt']), (SID, 'One'))
+            if kind == 'relaunch':
+                self.assertEqual(sent['model'], 'new')
+
+    def test_codex_became_busy_after_idle_check_only_retry_if_proven_unsent(self):
+        app = self.chat(agent='codex')
+        call, attempts = app._call, []
+
+        def race(name, req, **kwargs):
+            if req['verb'] == 'resume':
+                attempts.append(req)
+                if len(attempts) == 1:
+                    return dict(ok=True, still_busy=True, before_send=True)
+            return call(name, req, **kwargs)
+
+        app._call = race
+        body = dict(machine='desk', sid=SID, text='One', id='message-1', wake=True)
+        job = app.post('/api/message', body, APP)['job']
+        self.assertEqual(self.wait(app, job)['state'], 'done')
+        self.assertTrue(attempts[0]['queue_if_busy'])
+        self.assertEqual(len(self.m.got('resume')), 1)
 
     def test_phone_answer_receipt_even_when_the_question_has_gone(self):
         for kind in ('permission', 'question'):

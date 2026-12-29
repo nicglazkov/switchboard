@@ -281,8 +281,8 @@ os.read(0, 1)
 
     def test_busy_attach_never_answers_a_question_or_retypes_after_enter(self):
         for frames, questions, expected, writes in (
-                (['draft'], [], 'queue', 0), ([None], [], 'queue', 0),
-                ([''], [True], 'queue', 0), (['', 'hello'], [False, True], 'queue', 1),
+                (['draft'], [], 'later', 0), ([None], [], 'later', 0),
+                ([''], [True], 'later', 0), (['', 'hello'], [False, True], 'queue', 1),
                 (['', None], [False], 'queue', 1), (['', 'hello', None], [False, False], 'unclear', 2),
                 (['', 'hello', ''], [False, False], 'unclear', 2)):
             with self.subTest(frames=frames, questions=questions):
@@ -294,20 +294,24 @@ os.read(0, 1)
                 self.assertEqual((result, len(out)), (expected, writes))
                 self.assertEqual(out.count(b'\r'), int(writes == 2))
 
-    def test_busy_rpc_only_attaches_to_an_unwatched_background_chat(self):
+    def test_busy_rpc_attaches_to_a_busy_background_chat_also_with_a_view_open(self):
         sid = 'aaaaaaaa-1111-2222-3333-444444444444'
         row = dict(sessionId=sid, kind='background', status='busy', id='c03ef0d9', account='work')
         req = dict(verb='busy_send', sid=sid, text='Hello')
         with mock.patch.object(self.sb, 'claude_procs', return_value={}), \
                 mock.patch.object(self.sb, 'find_session', return_value=('chat.jsonl', {})), \
                 mock.patch.object(self.sb, 'attach_env', return_value={}) as env, \
-                mock.patch.object(self.sb, 'attached', return_value=True) as attached, \
+                mock.patch.object(self.sb, 'attached', return_value=True), \
                 mock.patch.object(self.sb.subprocess, 'run') as run:
-            for change in ({}, {'status': 'waiting'}, {'kind': 'interactive'}):
+            for change in ({'status': 'waiting'}, {'kind': 'interactive'}):
                 self.assertEqual(self.sb.rpc(req, 100, agents=[dict(row, **change)])['delivery'], 'queue')
             run.assert_not_called()
-            attached.return_value = False
-            for reply, expected in ((b'queue\n', 'queue'), (b'enter\nqueue\n', 'unclear'), (b'enter\nsent\n', 'sent')):
+            for text, asked in (('/compact', 0), ('!ls', 0), ('/Users/you/a photo.jpg look', 1)):
+                run.reset_mock()
+                run.return_value.stdout = b'later\n'
+                self.assertEqual(self.sb.rpc(dict(req, text=text), 100, agents=[row])['delivery'], 'later' if asked else 'queue')
+                self.assertEqual(run.call_count, asked)
+            for reply, expected in ((b'queue\n', 'queue'), (b'later\n', 'later'), (b'enter\nqueue\n', 'unclear'), (b'enter\nsent\n', 'sent')):
                 run.return_value.stdout = reply
                 self.assertEqual(self.sb.rpc(req, 100, agents=[row])['delivery'], expected)
                 self.assertNotIn('Hello', run.call_args.args[0])

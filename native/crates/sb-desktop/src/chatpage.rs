@@ -120,7 +120,7 @@ const COLUMN: f32 = 760.;
 /// Said over a box with more than is written down (typed.rs), as soon as it has.
 const TOO_LONG: &str = "This draft is too long to save. Copy it somewhere safe before quitting Switchboard.";
 /// While a sleeping chat starts.
-const STARTING: &str = "The chat is starting. Your text will appear in the message box when it's ready.";
+const STARTING: &str = "Starting the chat.";
 
 /// Above the messages while the find bar is open, so it covers none for good.
 const UNDER_BAR: f32 = 52.;
@@ -224,8 +224,9 @@ pub struct ChatPage {
     /// The text box belongs to a window; what is typed moves along (`typed`).
     input: Option<(WindowId, Entity<TextareaState>, Subscription)>,
     typed: String,
-    // A chat without a terminal can only wake with a message. Confirm that exact draft.
-    wake_draft: Option<String>,
+    // Only serialize the POSTs. A job can keep running while the next message goes out.
+    previous_post: Option<smol::channel::Receiver<()>>,
+    deferred: Option<String>,
     /// Something was written here since the page opened (not only kept from before).
     wrote: bool,
     /// Text for the box, put there on the next frame.
@@ -257,6 +258,7 @@ pub struct ChatPage {
     finding: Finding,
     /// Ids this page sent or took over. Another window may have the same chat open and wait for others.
     mine: HashSet<String>,
+    checked_receipts: HashSet<String>,
     looks: u32,
     calm: u32,
     pub switch: Entity<crate::modelswitch::ModelSwitch>,
@@ -284,6 +286,7 @@ impl ChatPage {
     ) -> ChatPage {
         let sub = cx.observe(&app, |p, _, cx| {
             p.settle(cx);
+            p.send_deferred(cx);
             if !p.hidden {
                 cx.notify();
             }
@@ -303,7 +306,8 @@ impl ChatPage {
         let foryou_line = cx.new(|cx| crate::foryou::Line::new(&foryou, cx));
         let mut p = ChatPage {
             rest: None,
-            wake_draft: None,
+            previous_post: None,
+            deferred: None,
             find: None,
             finding: Finding::default(),
             hint: None,
@@ -344,6 +348,7 @@ impl ChatPage {
             to_end: true,
             hidden: false,
             mine: HashSet::new(),
+            checked_receipts: HashSet::new(),
             looks: 0,
             calm: 0,
             switch,
@@ -408,7 +413,7 @@ impl ChatPage {
         }
         let now = self.app.read(cx).typed(&self.chat()).unwrap_or_default();
         if self.typed != now && !(now.is_empty() && self.typed.trim().is_empty()) {
-            self.wake_draft = None;
+            self.deferred = None;
             self.typed = now.to_string();
             self.put = Some(self.typed.clone());
             cx.notify();
@@ -435,9 +440,41 @@ impl ChatPage {
                     self.read(cx);
                 }
                 Some(talk::Unsent { why: Some(why), .. }) => self.was_sent(&id, Outcome::Refused(why.clone()), cx),
-                Some(_) => {}
+                Some(_) => self.check_receipt(&id, cx),
             }
         }
+    }
+
+    // Read once per uncertain bubble, including after reopening the page. Never replay input.
+    fn check_receipt(&mut self, id: &str, cx: &mut Context<Self>) {
+        if id.starts_with("tty-")
+            || !self.page.out().iter().any(|s| s.id == id && s.state == SendState::Unsure)
+            || self.app.read(cx).delivering.contains(id)
+            || !self.checked_receipts.insert(id.to_string())
+        {
+            return;
+        }
+        let (core, app, home) = (self.core.clone(), self.app.clone(), self.home.clone());
+        let (machine, sid, id) = (self.machine.clone(), self.sid.clone(), id.to_string());
+        cx.spawn(async move |this, cx| {
+            let (client, mid) = (core.clone(), id.clone());
+            let Ok(job) = cx.background_executor().spawn(async move { client.lookup_message(&machine, &sid, &mid) }).await
+            else {
+                return;
+            };
+            let how = Self::follow(core, job, &app, &home, id.starts_with("wait-"), cx).await;
+            if matches!(how, Outcome::Unsure) {
+                return;
+            }
+            let _ = this.update(cx, |p, cx| {
+                if p.here(cx) && !app.read(cx).delivering.contains(&id)
+                    && p.page.out().iter().any(|s| s.id == id && s.state == SendState::Unsure)
+                {
+                    p.was_sent(&id, how, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// What this page waited for and no longer does is not kept either.
@@ -566,14 +603,21 @@ impl ChatPage {
         self.wrote && !self.typed.trim().is_empty()
     }
 
-    /// No message is on its way or in doubt, so another can go.
+    // With the terminal open the text goes straight in, also in the middle of a turn.
+    fn direct_input(&self) -> bool {
+        self.terminal.is_some()
+    }
+
+    /// A separate message can follow another POST from this page.
     pub fn can_send(&self, cx: &App) -> bool {
         let app = self.app.read(cx);
         let chat = app.storage_key(&self.chat());
         self.here(cx)
-            && self.page.can_send()
+            && (self.page.can_send()
+                || (!self.direct_input()
+                    && self.page.out().iter().all(|s| s.state != SendState::Unsure && !s.id.starts_with("tty-"))))
             && !app.chat_uploads.contains_key(&chat)
-            && !app.settings.unsent.iter().any(|u| u.chat == chat)
+            && !app.settings.unsent.iter().any(|u| u.chat == chat && !self.mine.contains(&u.id))
     }
 
     /// A message is on its way (`only`: its computer hasn't taken it yet).
@@ -1089,6 +1133,11 @@ impl ChatPage {
     // ---------- writing ----------
 
     pub(crate) fn send(&mut self, cx: &mut Context<Self>) {
+        if self.can_defer(cx) {
+            self.deferred = Some(self.typed.clone());
+            self.keep(cx);
+            return cx.notify();
+        }
         // (`blocked` is on screen already)
         if self.blocked(cx).is_some() {
             return;
@@ -1105,36 +1154,38 @@ impl ChatPage {
             cx.notify();
             return cx.emit(PageEvent::Ask);
         }
-        if self.terminal.is_none()
-            && self.whose(cx).is_acp()
-            && (self.rest.is_some() || self.session(cx).is_none_or(|s| !s.alive))
-            && !self.typed.trim().is_empty()
-        {
-            self.typed = self.typed.trim_end().to_string();
-            self.put = Some(self.typed.clone());
-            self.keep(cx);
-            self.wake_draft = Some(self.typed.clone());
-            return cx.notify();
-        }
-        self.wake_draft = None;
         self.send_now(cx);
     }
 
-    fn confirm_wake(&mut self, cx: &mut Context<Self>) {
-        let Some(text) = self.wake_draft.take() else { return };
-        cx.notify();
-        let app = self.app.read(cx);
-        if self.typed != text
-            || app.typed(&self.chat()) != Some(text.as_str())
-            || !app.unsent(&self.chat()).is_empty()
-            || !self.can_send(cx)
-            || self.blocked(cx).is_some()
-            || self.rest.as_ref().is_some_and(|r| r.ask)
+    fn can_defer(&self, cx: &App) -> bool {
+        if !self.here(cx)
+            || self.deferred.is_some()
+            || self.typed.trim().chars().count() > talk::SAY_MAX
+            || self.rest.as_ref().is_some_and(|r| r.no_message.is_some())
         {
-            self.error = Some("Check the chat and your draft before sending.".into());
+            return false;
+        }
+        let app = self.app.read(cx);
+        let key = app.storage_key(&self.chat());
+        if let Some(files) = app.chat_uploads.get(&key) {
+            return files.pending > 0 && files.failed.is_empty();
+        }
+        !self.typed.trim().is_empty() && self.terminal.is_none() && self.away(cx) && self.can_send(cx)
+    }
+
+    fn send_deferred(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self.deferred.as_ref() else { return };
+        if !self.here(cx) || self.typed != *text {
+            self.deferred = None;
             return;
         }
-        self.send_now(cx);
+        if self.blocked(cx).is_some() || !self.can_send(cx) {
+            return;
+        }
+        if self.app.read(cx).typed(&self.chat()) == Some(text.as_str()) {
+            self.deferred = None;
+            self.send(cx);
+        }
     }
 
     fn supports_wait(&self, cx: &App) -> bool {
@@ -1158,7 +1209,7 @@ impl ChatPage {
             && self.typed.trim().chars().count() <= talk::SAY_MAX
             && !self.rest.as_ref().is_some_and(|r| r.going || r.no_message.is_some())
             && !needs_terminal(&self.typed)
-            && self.wake_draft.is_none()
+            && self.deferred.is_none()
             && (self.away(cx)
                 || self.working(cx)
                 || self.asking(cx)
@@ -1193,14 +1244,15 @@ impl ChatPage {
                 return cx.notify();
             }
             let app = self.app.read(cx);
-            if app.typed(&self.chat()).map(str::trim) != Some(self.typed.trim()) || !app.unsent(&self.chat()).is_empty()
+            if app.typed(&self.chat()).map(str::trim) != Some(self.typed.trim())
+                || app.unsent(&self.chat()).iter().any(|u| !self.mine.contains(&u.id))
             {
                 self.error = Some("The draft changed or another message is waiting. Check the chat.".into());
                 return cx.notify();
             }
         }
         let text = self.typed.clone();
-        let sending = if self.terminal.is_some() { self.page.terminal_send(&text) } else { self.page.send(&text) };
+        let sending = if self.direct_input() { self.page.terminal_send(&text) } else { self.page.send_next(&text) };
         let Some(s) = sending else { return };
         self.typed.clear();
         self.put = Some(String::new());
@@ -1262,7 +1314,7 @@ impl ChatPage {
             cx.notify();
             a.unsent_put(chat.clone(), &s)
         });
-        self.mine.insert(s.id.clone());
+        let retry = !self.mine.insert(s.id.clone());
         let terminal_answer =
             self.terminal.is_some() && s.id.starts_with("tty-") && (!self.asks.is_empty() || self.asking(cx));
         if let Some(tab) = self.terminal.clone().filter(|_| s.id.starts_with("tty-") && !terminal_answer) {
@@ -1310,7 +1362,12 @@ impl ChatPage {
             .filter(|_| terminal_answer)
             .and_then(|q| Self::typed_reply(q, &s.text).map(|r| (q.id.clone(), r)));
         let (m, sid, id) = (self.machine.clone(), self.sid.clone(), s.id.clone());
+        let (posted, next) = smol::channel::bounded::<()>(1);
+        let previous = self.previous_post.replace(next);
         cx.spawn(async move |this, cx| {
+            if let Some(previous) = previous {
+                let _ = previous.recv().await;
+            }
             let c = core.clone();
             let ready = cx.background_executor().spawn(async move { crate::save::before_send(saved) }).await;
             let res = match ready {
@@ -1328,11 +1385,13 @@ impl ChatPage {
                         .await
                 }
             };
+            drop(posted);
             let how = match res {
                 Ok(Some(job)) => Self::follow(core, job, &app, &home, id.starts_with("wait-"), cx).await,
                 other => talk::outcome(&other),
             };
             // (the page may be closed by now: what became of it is kept for the next one)
+            let how = retry_outcome(retry, how);
             if this.update(cx, |p, cx| p.was_sent(&id, how.clone(), cx)).is_err() {
                 app.update(cx, |a, cx| a.unsent_is(&id, &how, cx));
             }
@@ -1352,7 +1411,9 @@ impl ChatPage {
     ) -> Outcome {
         // A guarded message can spend 15 minutes waiting for its chat.
         let (looks, delay) = if waiting { (192, 5000) } else { (JOB_LOOKS, 800) };
-        for _ in 0..looks {
+        let mut misses = 0;
+        while misses < looks {
+            misses += 1;
             if !app.update(cx, |a, _| a.chat_home() == home) {
                 return Outcome::Unsure;
             }
@@ -1361,6 +1422,9 @@ impl ChatPage {
                 Ok(j) => {
                     if !app.update(cx, |a, _| a.chat_home() == home) {
                         return Outcome::Unsure;
+                    }
+                    if matches!(j.state.as_deref(), Some("running" | "queued")) {
+                        misses = 0;
                     }
                     let outcome = if waiting { talk::waiting_job_outcome(&j) } else { talk::job_outcome(&j) };
                     if let Some(how) = outcome {
@@ -1386,9 +1450,13 @@ impl ChatPage {
                 cx.notify();
             }
         });
+        let unsure = matches!(how, Outcome::Unsure);
         if let Some((text, why)) = self.page.sent(id, how) {
             self.give_back(&text, cx);
             self.error = Some(format!("Your message wasn't sent. {why} Check the message and try again."));
+        }
+        if unsure {
+            self.check_receipt(id, cx);
         }
         self.drop_settled(cx);
         self.read(cx);
@@ -1485,7 +1553,7 @@ impl ChatPage {
                 InputEvent::Change => {
                     let now = input.read(cx).value().to_string();
                     if this.typed != now && this.put.is_none() {
-                        this.wake_draft = None;
+                        this.deferred = None;
                         (this.typed, this.wrote) = (now, true);
                         this.keep(cx);
                     }
@@ -1837,7 +1905,7 @@ impl ChatPage {
                 None
             }
             Some(Stand::Sent) => {
-                why = Some("Waiting for the chat to continue.".into());
+                why = Some("Answer sent.".into());
                 None
             }
             _ => None,
@@ -1874,7 +1942,7 @@ impl ChatPage {
         }
         match self.app.read(cx).request_status(&r.id) {
             Some(Sent::Going) => return col.child(small(t, "Sending your answer")),
-            Some(Sent::Done) => return col.child(small(t, "Waiting for the chat to continue.")),
+            Some(Sent::Done) => return col.child(small(t, "Answer sent.")),
             Some(Sent::Unsure) => return col.child(small(t, "Not sure your answer arrived. Check Terminal.")),
             Some(Sent::Refused(why)) => col = col.child(small(t, why.clone()).text_color(t.bad)),
             None => {}
@@ -2000,9 +2068,8 @@ impl ChatPage {
         let active = self.app.read(cx).delivering.contains(&s.id);
         let word = match s.state {
             SendState::Unsure if active => "Sending",
-            SendState::Going if s.id.starts_with("wait-") => "Waiting for the chat to be awake and idle",
+            SendState::Going if s.id.starts_with("wait-") => "Queued for idle",
             SendState::Going => "Sending",
-            SendState::Taken if self.working(cx) => "Waits until this answer is done",
             SendState::Taken => "Sent",
             SendState::Unsure if s.id.starts_with("tty-") => {
                 "Not sure it arrived. Check Terminal before sending again."
@@ -2024,7 +2091,7 @@ impl ChatPage {
                     .items_center()
                     .gap(px(6.))
                     .child(small(t, word).when(unsure, |d| d.text_color(t.bad)))
-                    .when(unsure && !s.id.starts_with("tty-") && self.terminal.is_none(), |d| {
+                    .when(unsure && !s.id.starts_with("tty-"), |d| {
                         d.child(
                             ui::ghost(t, "chat-again", Some("Retry"), None)
                                 .aria_label("Retry message")
@@ -2274,7 +2341,7 @@ impl ChatPage {
         self.error = None;
         cx.notify();
         let (core, machine) = (self.core.clone(), self.machine.clone());
-        cx.spawn(async move |_, cx| {
+        cx.spawn(async move |this, cx| {
             for path in paths {
                 if !app.update(cx, |a, _| a.chat_home() == home) {
                     app.update(cx, |a, cx| {
@@ -2305,16 +2372,18 @@ impl ChatPage {
                         (res.map(|u| u.path).map_err(|e| e.to_string()), unsure.then_some((machine, data)))
                     })
                     .await;
-                app.update(cx, |a, cx| {
+                let selected = this.update(cx, |p, _| p.deferred.take()).ok().flatten();
+                let next = app.update(cx, |a, cx| {
                     a.upload_result(&work, failed, cx);
                     let draft = a.typed.get(&storage).unwrap_or_default().to_string();
-                    let Some(files) = a.chat_uploads.get_mut(&storage) else { return };
+                    let files = a.chat_uploads.get_mut(&storage)?;
                     let text = files.finish(&draft, result.map_err(|why| format!("Couldn't attach {name}. {why}")));
+                    let send = files.failed.is_empty() && selected.as_deref() == Some(draft.as_str());
                     if files.ready() {
                         a.chat_uploads.remove(&storage);
                     }
-                    if let Some(text) = text {
-                        a.typed.put(&storage, &text, AppState::now());
+                    if let Some(ref text) = text {
+                        a.typed.put(&storage, text, AppState::now());
                         if a.storage_key(&chat) == storage {
                             cx.emit(AppEvent::Typed(chat.clone()));
                         }
@@ -2324,7 +2393,17 @@ impl ChatPage {
                         a.typed_flush();
                     }
                     cx.notify();
+                    text.filter(|_| send)
                 });
+                if let Some(next) = next {
+                    let _ = this.update(cx, |p, cx| {
+                        p.same(cx);
+                        if p.typed == next {
+                            p.deferred = Some(next);
+                            p.send_deferred(cx);
+                        }
+                    });
+                }
             }
         })
         .detach();
@@ -2370,7 +2449,7 @@ impl ChatPage {
                         let start = before.split_whitespace().last().map_or(0, |word| before.len() - word.len());
                         p.typed = format!("{}{} ", &before[..start], choice);
                         p.put = Some(p.typed.clone());
-                        p.wake_draft = None;
+                        p.deferred = None;
                         p.wrote = true;
                         p.keep(cx);
                         p.focus(window, cx);
@@ -2380,9 +2459,13 @@ impl ChatPage {
         }
         let blocked = self.blocked(cx);
         let files = self.app.read(cx).chat_uploads.get(&self.app.read(cx).storage_key(&self.chat()));
-        let can = blocked.is_none() && self.can_send(cx) && !self.typed.trim().is_empty();
+        let can = self.can_defer(cx) || (blocked.is_none() && self.can_send(cx) && !self.typed.trim().is_empty());
         // What is wrong now comes before what went wrong; with neither, what a message would do.
         let line = match (&blocked, &self.error, &self.read_error) {
+            _ if self.deferred.is_some() => {
+                let note = if files.is_some() { "Sends after upload." } else { "Sends when connected." };
+                Some((note.to_string(), t.dim))
+            }
             (_, Some(e), _) => Some((e.clone(), t.bad)),
             (Some(b), _, _) => Some((b.clone(), t.dim)),
             (_, _, Some(e)) if self.page.loaded => Some((e.clone(), t.bad)),
@@ -2418,30 +2501,6 @@ impl ChatPage {
                             .aria_label("Send when awake and idle. Waits up to 15 minutes. It won’t wake the chat or answer a question.")
                             .child("Send when awake and idle")
                             .on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.send_when_ready(cx))),
-                    )
-                })
-                .when(self.wake_draft.is_some(), |d| {
-                    d.child(ui::wrap("Start this chat and send your message?").text_color(t.ink)).child(
-                        div()
-                            .flex()
-                            .gap(px(sb_core::chat_states::GAP))
-                            .child(
-                                ui::primary_btn(t, "wake-send", 34.)
-                                    .role(gpui::Role::Button)
-                                    .aria_label("Yes, start this chat and send my message")
-                                    .child("Yes, send")
-                                    .on_click(cx.listener(|p, _: &ClickEvent, _, cx| p.confirm_wake(cx))),
-                            )
-                            .child(
-                                ui::line_btn(t, "wake-cancel", 34.)
-                                    .role(gpui::Role::Button)
-                                    .aria_label("Keep my draft without sending")
-                                    .child("Not now")
-                                    .on_click(cx.listener(|p, _: &ClickEvent, _, cx| {
-                                        p.wake_draft = None;
-                                        cx.notify();
-                                    })),
-                            ),
                     )
                 })
                 .when(files.is_some_and(|f| f.pending == 0 && !f.failed.is_empty()), |d| {
@@ -2549,6 +2608,11 @@ impl ChatPage {
 
 fn small(t: &Theme, text: impl Into<SharedString>) -> Div {
     ui::wrap(text).text_size(ui::font(12.5)).line_height(relative(1.45)).text_color(t.dim)
+}
+
+fn retry_outcome(retry: bool, how: Outcome) -> Outcome {
+    // A refusal of a retry says nothing about the first request.
+    if retry && matches!(how, Outcome::Refused(_)) { Outcome::Unsure } else { how }
 }
 
 fn needs_terminal(text: &str) -> bool {
@@ -3125,21 +3189,35 @@ mod tests {
     }
 
     #[gpui::test]
-    fn sleeping_agent_needs_consent_for_this_draft_once(cx: &mut TestAppContext) {
+    fn upload_send_tracks_only_the_selected_draft(cx: &mut TestAppContext) {
+        let p = page(true, "idle", cx);
+        p.update(cx, |p, cx| {
+            let key = p.app.read(cx).storage_key(&p.chat());
+            p.app.update(cx, |a, _| a.chat_uploads.entry(key.clone()).or_default().pending = 1);
+            assert!(p.can_defer(cx), "picture without a caption");
+            p.typed = "describe".into();
+            p.send(cx);
+            assert_eq!(p.deferred.as_deref(), Some("describe"));
+            p.typed = "changed".into();
+            p.app.update(cx, |a, _| {
+                a.chat_uploads.remove(&key);
+            });
+            p.send_deferred(cx);
+            assert!(p.deferred.is_none() && p.page.out().is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn sleeping_agent_takes_two_distinct_messages_without_a_wake_prompt(cx: &mut TestAppContext) {
         let p = page(true, "stopped", cx);
         p.update(cx, |p, cx| {
             p.typed = "first".into();
             p.send(cx);
             p.send(cx);
-            assert!(p.page.out().is_empty());
-            assert_eq!(p.wake_draft.as_deref(), Some("first"));
-            p.typed = "edited".into();
-            p.confirm_wake(cx);
-            assert!(p.page.out().is_empty());
+            p.typed = "second".into();
             p.send(cx);
-            p.confirm_wake(cx);
-            p.confirm_wake(cx);
-            assert_eq!(p.page.out().len(), 1);
+            assert_eq!(p.page.out().len(), 2);
+            assert_ne!(p.page.out()[0].id, p.page.out()[1].id);
         });
     }
 
@@ -3220,7 +3298,12 @@ mod tests {
             assert_eq!(p.page.out()[0].state, talk::SendState::Unsure);
             p.send_again(cx);
             assert_eq!((p.page.out().len(), p.page.out()[0].id.as_str()), (1, id.as_str()));
-            // a no: the text is back in the box, before what was typed since
+            p.was_sent(&id, retry_outcome(true, Outcome::Refused("No.".into())), cx);
+            assert_eq!(p.page.out()[0].state, SendState::Unsure);
+            p.back_to_box(cx);
+            p.send(cx);
+            let id = p.page.out()[0].id.clone();
+            // A definite no on a fresh message restores it before later edits.
             p.typed = "more".into();
             p.was_sent(&id, Outcome::Refused("No.".into()), cx);
             assert!(!p.mine.contains(&id));
@@ -3255,6 +3338,11 @@ mod tests {
             assert_eq!(p.blocked(cx), Some(talk::computer_away("Studio")));
             assert!(p.page.out().is_empty());
             assert_eq!(p.typed, "hello");
+            assert_eq!(p.deferred.as_deref(), Some("hello"));
+            p.app.update(cx, |a, _| a.snap.machines[0].online = Some(true));
+            p.send_deferred(cx);
+            p.send_deferred(cx);
+            assert_eq!(p.page.out().len(), 1);
         });
     }
 

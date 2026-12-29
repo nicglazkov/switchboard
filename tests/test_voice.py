@@ -421,6 +421,12 @@ class Conversation(unittest.TestCase):
             self.assertFalse(spoken_reply(line), line)
             self.assertEqual(aloud('Done. ' + line + ' More follows.'), ('Done. More follows.', True), line)
 
+    def test_nested_example_is_not_prose(self):
+        for mark in ('`', '~'):
+            inside = f"Ready.\n{mark*4}md\n{mark*3}\nExample only.\n{mark*4}text\nStill inside."
+            self.assertEqual(aloud(inside), ('Ready.', True))
+            self.assertEqual(aloud(inside + f"\n{mark*5}\nFinished."), ('Ready. Finished.', True))
+
     def test_a_longer_answer_is_said_without_code_or_keys(self):
         text = 'You have a **Model 20**. It holds six liters.\n\n```\nrun me\n```\n- a list\nThe password is hunter. Fill it daily.'
         self.assertEqual(aloud(text), ('You have a Model 20. It holds six liters. Fill it daily.', True))

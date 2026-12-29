@@ -6029,7 +6029,8 @@ def name_letters(s):
         if out and ((cat in ('Mn', 'Me', 'Mc') and c not in NAME_NOT_JOIN) or c in '\u200c\u200d\u0e33\u0eb3\uff9e\uff9f' or 0x1f3fb <= o <= 0x1f3ff or 0xe0020 <= o <= 0xe007f
                     or prev == '\u200d' and cat in ('So', 'Cn')
                     or flag and len(out[-1]) == 1 and 0x1f1e6 <= ord(out[-1]) <= 0x1f1ff
-                    or cat == 'Lo' and prev in NAME_INCB_LINKERS and prev):  # Indic/Khmer/Myanmar conjuncts
+                    or cat == 'Lo' and (prev in NAME_INCB_LINKERS  # A conjunct may include a joiner after the linker.
+                                        or prev == '\u200d' and len(out[-1]) >= 2 and out[-1][-2] in NAME_INCB_LINKERS)):
             out[-1] += c
         else:
             out.append(c)
@@ -12467,9 +12468,9 @@ def _attach_question(sid):
 
 
 def _attach_submit(sid, text, transcript, screen, write, entering, clock=time.monotonic):
-    """Only an explicit pre-Enter failure can return to the ordinary queue."""
+    """Only an explicit pre-Enter failure can return to the ordinary queue. 'later': nothing was written, so it may try again."""
     if screen(5, initial=True) != '' or _attach_question(sid):
-        return 'queue'
+        return 'later'
     write(b'\x1b[200~' + text.replace('\n', '\r').encode('utf-8') + b'\x1b[201~')
     shown = screen(3, filled=True)
     # Claude folds long pastes into a numbered chip and wraps other lines.
@@ -12594,15 +12595,16 @@ def _attach_worker():
 def _busy_send(sid, text, get_agents):
     if not isinstance(text, str) or not text.strip() or len(text) > 20000 or re.search(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]', text):
         return 'queue'
-    if re.match(r'[\s\u200b-\u200f\u2060\ufe00-\ufe0f\ufeff]*[!/]', text):
-        return 'queue'  # a menu would open over the box
+    first = re.match(r'[\s\u200b-\u200f\u2060\ufe00-\ufe0f\ufeff]*(\S*)', text)[1]
+    if first.startswith('!') or (first.startswith('/') and '/' not in first[1:]):
+        return 'queue'  # a menu would open over the box (the path of an attached file opens none)
     lock = paths()['state'] / ('attach-' + sid + '.lock')
     if not lock_take(lock, time.time(), 60):
-        return 'queue'
+        return 'later'
     try:
         agents = get_agents()
         if not agents_known(agents):
-            return 'queue'
+            return 'later'
         rows = [a for a in agents if a.get('sessionId') == sid and a.get('status') != 'stopped']
         if len(rows) != 1:
             return 'queue'
@@ -12614,8 +12616,7 @@ def _busy_send(sid, text, get_agents):
         path, _ = find_session(sid)
         env = attach_env(a.get('account') or bg_account(bg))
         env['TERM'] = 'xterm-256color'
-        if attached(sid, a, claude_procs()) is not False:
-            return 'queue'
+        # Other views of the chat share its text box. An empty box is what counts, not whether one is open.
         try:
             run = subprocess.run([sys.executable, str(Path(__file__).resolve()), 'busy-attach'],
                                  input=json.dumps([sid, bg, text, str(path)]).encode(), cwd=str(Path.home()), env=env,
@@ -12627,7 +12628,7 @@ def _busy_send(sid, text, get_agents):
             return 'queue'  # the worker could not start
         if b'enter' in lines:
             return 'sent' if lines[-1] == b'sent' else 'unclear'
-        return 'queue' if lines == [b'queue'] else 'unclear'
+        return lines[0].decode() if lines in ([b'queue'], [b'later']) else 'unclear'
     finally:
         lock_drop(lock)
 
@@ -32629,7 +32630,7 @@ def _acp_bg(sid):
     return sid.replace('-', '')[:20]
 
 
-def acp_say(sid, text, now, limit=ACP_SAY_MAX, voice_mid=None, wait_awake=False):
+def acp_say(sid, text, now, limit=ACP_SAY_MAX, voice_mid=None, wait_awake=False, personal=False):
     """Hand a message to the chat's keeper, and start one when none is there."""
     rec = acp_need(sid) or {}
     _acp_on(acp_of(rec))
@@ -32638,7 +32639,7 @@ def acp_say(sid, text, now, limit=ACP_SAY_MAX, voice_mid=None, wait_awake=False)
     if not text:
         raise ValueError('The message is empty.')
     sent = _acp_sent(rec)
-    if sum(p.name not in sent for p, _ in _acp_mail(sid, 'say')) >= ACP_WAITING:
+    if not personal and sum(p.name not in sent for p, _ in _acp_mail(sid, 'say')) >= ACP_WAITING:
         raise RpcError(f'{ACP_WAITING} messages are waiting in this chat already. Wait for the answer first.')
     if wait_awake:
         if not rec.get('keeper') or not acp_running(sid) or acp_busy(sid) or gate_opens(now, sid):
@@ -32906,6 +32907,8 @@ def rpc_acp(verb, req, now, rec):
             opts = {'voice_mid': req['voice_mid']} if _talk_mid(req.get('voice_mid')) else {}
             if req.get('wait_awake'):
                 opts['wait_awake'] = True
+            if req.get('personal_message') is True:
+                opts['personal'] = True
             acp_say(sid, text, now, **opts)
         except Exception:
             if jid:  # it was not taken, so the same id may come again
@@ -34314,6 +34317,9 @@ def rpc_codex(verb, req, now, rec, alive=None, runner=None):
     running = not rec.get('ext') and codex_running(rec, alive)
     if verb == 'resume' and req.get('wait_awake') and (not running or codex_status_now(rec) != 'idle'):
         raise RpcError('This chat is no longer awake and idle. Nothing was sent.')
+    queued_prompt = verb == 'resume' and running and req.get('relaunch') and req.get('prompt') and req.get('queue_if_busy')
+    if queued_prompt and codex_status_now(rec) in ('busy', 'waiting'):
+        return {'ok': True, 'before_send': True, 'still_busy': True}
     if verb == 'resume' and running and req.get('relaunch') and req.get('prompt') and codex_status_now(rec) == 'waiting':
         raise ValueError('Open Terminal and answer the current Codex question there. Nothing was sent.')
     if verb == 'resume' and rec.get('unsent') and (not running or req.get('relaunch') or req.get('fork')):
@@ -34434,6 +34440,10 @@ def rpc_codex(verb, req, now, rec, alive=None, runner=None):
                 current = codex_find(sid)
                 if not current or current.get('run') != rec['run'] or codex_status_now(current) != 'idle':
                     raise ValueError('Codex is no longer idle. Finish the reply or question before changing approvals.')
+        if queued_prompt:
+            current = codex_find(sid)
+            if not current or current.get('run') != rec['run'] or codex_status_now(current) in ('busy', 'waiting'):
+                return {'ok': True, 'before_send': True, 'still_busy': True}
         if running and not codex_stop_run(rec['run'], runner):  # (or what a stop left of it: never two on one chat)
             raise RpcError(CODEX_NOT_STOPPED)
         rollback = {}

@@ -1190,6 +1190,10 @@ impl Core {
         Ok(self.client.message(machine, sid, text, id)?.job)
     }
 
+    pub fn lookup_message(&self, machine: &str, sid: &str, id: &str) -> Result<String, CoreError> {
+        self.client.lookup_message(machine, sid, id)
+    }
+
     /// Ends the answer a chat is writing. The chat goes on.
     pub fn interrupt(&self, machine: &str, sid: &str) -> Result<(), CoreError> {
         self.client.interrupt(machine, sid)

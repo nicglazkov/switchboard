@@ -24,6 +24,7 @@ class LateWatch(watches.WatchTest):
                 self.service.watch_action(dict(self.body, watch_action='fix', event=self.token), 'phone', None)
             view = self.service.watch_view(self.local, 'node', self.body['sid'])
             event, = [row for row in view['watch_events'] if row['id'] == self.token]
+            self.assertEqual(event['destination'], self.body['sid'])
             self.assertIn('failed', event['result'])
             self.assertFalse(event['preview'])
         self.app.message.assert_called_once()

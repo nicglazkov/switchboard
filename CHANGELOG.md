@@ -3,6 +3,23 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.54 (2026-12-29)
+
+### Changed
+
+- Several messages can leave at once from the desktop app, also while a file is still uploading or the chat is busy.
+- Android: A message whose reply got lost goes again by itself. It arrives once.
+- iPhone and Android: Answers that contain code blocks inside code blocks are no longer read aloud in full.
+- Pull request pages have a button that opens a chat to fix them.
+
+### Fixed
+
+- A message to a busy Claude chat no longer waits because the chat is also open in a terminal, or because it starts with a photo.
+- When it isn’t clear whether a message arrived, the app looks it up on the home computer before it asks you.
+- Talking over a spoken answer that contains “not” no longer turns your sentence around.
+- iPhone: Words from the voice board no longer show up in the chat you opened from it.
+- Android: The sign-in rows name the computer they belong to.
+
 ## 0.9.53 (2026-12-29)
 
 ### Changed

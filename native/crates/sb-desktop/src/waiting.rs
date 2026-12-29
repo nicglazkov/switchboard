@@ -290,6 +290,7 @@ impl Waiting {
         self.sent_work.clear();
         self.sent_notice = None;
         self.read_sent(cx);
+        self.check_messages(cx);
         self.focus.focus(window, cx);
         self.restore_schedule(window, cx);
         cx.notify();
@@ -351,6 +352,41 @@ impl Waiting {
             }
             cx.notify();
         }
+    }
+
+    // The chat may be closed. Check its saved receipt once when Waiting opens.
+    fn check_messages(&self, cx: &mut Context<Self>) {
+        let app = self.app.read(cx);
+        let home = app.chat_home();
+        let core = app.page_core.clone();
+        let pending: Vec<_> = app.waiting_messages().filter_map(|(u, key)| {
+            let (machine, sid) = key.split_once(':')?;
+            (u.why.is_none() && !u.id.starts_with("tty-") && !app.delivering.contains(&u.id))
+                .then(|| (u.id.clone(), machine.to_owned(), sid.to_owned()))
+        }).collect();
+        let app = self.app.clone();
+        cx.spawn(async move |_, cx| {
+            for (id, machine, sid) in pending {
+                if !app.update(cx, |a, _| a.chat_home() == home) {
+                    return;
+                }
+                let (c, mid) = (core.clone(), id.clone());
+                let result = cx.background_executor().spawn(async move {
+                    let job = c.lookup_message(&machine, &sid, &mid).ok()?;
+                    sb_core::talk::job_outcome(&c.poll_job(&job).ok()?)
+                }).await;
+                if let Some(how) = result {
+                    app.update(cx, |a, cx| {
+                        if a.chat_home() == home && !a.delivering.contains(&id)
+                            && a.waiting_messages().any(|(u, _)| u.id == id && u.why.is_none())
+                        {
+                            a.unsent_is(&id, &how, cx);
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     fn read_sent(&mut self, cx: &mut Context<Self>) {

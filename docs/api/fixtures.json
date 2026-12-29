@@ -537,6 +537,11 @@
       "id": "message-01",
       "when": "idle"
     },
+    "message_receipt": {
+      "machine": "studio",
+      "sid": "11111111-2222-3333-4444-555555555555",
+      "id": "message-01"
+    },
     "answer": {
       "machine": "studio",
       "sid": "11111111-2222-3333-4444-555555555555",

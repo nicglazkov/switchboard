@@ -805,11 +805,10 @@ impl TermTab {
         let main = self.asleep.main.get_or_insert_with(|| cx.focus_handle()).clone();
         let face = self.face(cx);
         let card = self.asleep.card.as_ref();
-        let acp = self.is_acp(cx);
         let rest = Rest {
-            going: matches!(face, Face::Going(_)),
+            going: matches!(face, Face::Going(_)) && self.asleep.tried.is_some(),
             // (after a start that went wrong too: a message never starts the chat another way than was chosen)
-            ask: !self.stopped() || self.asleep.tried.is_some() || card.is_none_or(|c| !c.message_starts(acp)),
+            ask: self.asleep.tried.is_some(),
             start: face == Face::Quiet && card.is_some_and(|c| !c.offers.is_empty()),
             no_message: (self.is_codex(cx) && card.is_some_and(|c| c.message_wakes != Some(true)))
                 .then_some(NO_MESSAGE),
@@ -1506,13 +1505,8 @@ mod tests {
         assert_eq!(face(&tab, cx), Face::Quiet);
         cx.simulate_input("i");
         tab.read_with(cx, |t, cx| assert_eq!(t.asleep.page.as_ref().unwrap().0.read(cx).typed(), "hi"));
-        // sent, it stays in the box and the question is back: nothing wakes silently
         press_enter(cx);
-        assert_eq!(ways(&tab, cx), [Way::Whole]);
-        let page = tab.read_with(cx, |t, _| t.asleep.page.as_ref().unwrap().0.clone());
-        page.read_with(cx, |p, _| assert!(p.typed() == "hi" && !p.sending(false)));
-        // the answer sends it
-        press_enter(cx);
+        let page = page_of(&tab, cx);
         assert!(!matches!(face(&tab, cx), Face::Ask(_)));
         page.read_with(cx, |p, _| assert_eq!(p.typed(), ""));
     }
@@ -1526,10 +1520,7 @@ mod tests {
         page.update_in(cx, |p, window, cx| p.focus(window, cx));
         cx.simulate_input("go on");
         assert_eq!(ways(&tab, cx).len(), 2);
-        press_enter(cx);
-        page.read_with(cx, |p, _| assert_eq!(p.typed(), "go on"));
-        assert!(at_main(&tab, cx));
-        press_enter(cx);
+        tab.update(cx, |t, cx| t.choose(Way::Summary, cx));
         page.read_with(cx, |p, _| assert!(p.typed() == "go on" && !p.sending(false)));
         tab.read_with(cx, |t, _| assert_eq!(t.asleep.tried, Some(Way::Summary)));
     }
@@ -1854,7 +1845,6 @@ mod tests {
         let page = page_of(&tab, cx);
         page.update_in(cx, |p, window, cx| p.focus(window, cx));
         cx.simulate_input("go on");
-        press_enter(cx);
         let fail = |cx: &mut VisualTestContext| {
             tab.update(cx, |t, cx| {
                 t.epoch += 1; // (the test's server never answers)
@@ -1863,7 +1853,7 @@ mod tests {
             });
             cx.run_until_parked();
         };
-        press_enter(cx);
+        tab.update(cx, |t, cx| t.choose(Way::Summary, cx));
         tab.read_with(cx, |t, _| assert_eq!(t.asleep.tried, Some(Way::Summary)));
         fail(cx);
         // the keyboard is with the text: Enter there goes to Try again and sends nothing
@@ -2015,8 +2005,7 @@ mod tests {
         let page = page_of(&tab, cx);
         page.update_in(cx, |p, window, cx| p.focus(window, cx));
         cx.simulate_input("go on");
-        press_enter(cx);
-        assert_eq!(kept(&app, "studio:a", cx).as_deref(), Some("go on"), "while it waits for the answer too");
+        assert_eq!(kept(&app, "studio:a", cx).as_deref(), Some("go on"));
         tab.update(cx, |t, cx| t.closed(cx));
         // the chat again: the text is in the box, and the question is asked all the same
         let again = |cx: &mut VisualTestContext| {
@@ -2121,7 +2110,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn cant_tell_shows_reason_holds_message_and_asks_again(cx: &mut TestAppContext) {
+    fn cant_tell_shows_reason_without_holding_a_typed_message(cx: &mut TestAppContext) {
         let why = "Studio can't tell right now if this chat is running. Try again in a minute.";
         // Test both the new server (`message_wakes: false`) and an older server (`message_wakes: true`).
         for wakes in [false, true] {
@@ -2148,7 +2137,7 @@ mod tests {
             }
             tab.read_with(cx, |t, cx| {
                 let r = t.asleep.page.as_ref().unwrap().0.read(cx).rest.clone().unwrap();
-                assert!(r.ask, "message must be held while chat state is unknown (wakes={wakes})");
+                assert!(!r.ask, "a wake lookup is not a permission prompt (wakes={wakes})");
             });
             // After WAKE_AGAIN the tab asks the server again on its own and updates to the new offers.
             let next = serde_json::from_value(offers("whole", &["whole", "summary"]).unwrap()).unwrap();

@@ -716,3 +716,6 @@ usage that will expire unused protects nothing.
   asks nothing then, and the computer checks its own copy of the switch, which every check-in says again. It is a setting of
   Switchboard and changes nothing in Antigravity's own files. It can be turned on only by a request from an app, which is told by
   its User-Agent, as for every other setting.
+- 2026-12-29 (#180) The default voice call uses the selected chat for the work and the phone for speech. A local cue can
+  answer right away while the chat works. The reader speaks sentences as they arrive. This records the design in use.
+  We still need timings from real short and long chats before deciding whether to add a separate fast model by default.

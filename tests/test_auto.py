@@ -199,6 +199,35 @@ class AutoServer(unittest.TestCase):
         self.assertFalse(auto._agent_ok(m, 'claude'))
         self.assertTrue(auto._agent_ok(m, 'claude', 'work'))
 
+    def test_voice_checks_the_chats_codex_account_even_when_default_signed_out(self):
+        from voice import Voice
+        app = self.make()
+        voice = Voice(app)
+        setup = dict(here=True, signed_in=False, state='signed_out')
+        chat = dict(sid=NEW, title='Work', agent='codex', account='work', status='idle')
+        machine = dict(name='desk', online=True, features=['codex'], sessions=[chat],
+                       agent_setup=dict(codex=setup), accounts=[
+                           dict(id='codex-default', agent='codex', signed_in=False),
+                           dict(id='work', agent='codex', signed_in=True)])
+        with mock.patch.object(app.fleet, 'snapshot', return_value=dict(machines=[machine])):
+            def reason():
+                return voice.unavailable(dict(chat=voice.identity(voice.chats()[0])))
+            self.assertEqual(reason(), '')
+            setup['here'] = False
+            self.assertIn('isn’t installed', reason())
+            setup['here'] = True
+            chat['account'] = 'codex-default'
+            self.assertIn('sign-in', reason())
+            chat['account'] = 'unknown'
+            self.assertIn('doesn’t list', reason())
+            setup.update(signed_in=True, state='ready')
+            machine['accounts'][0]['signed_in'] = True
+            machine['accounts'][1]['signed_in'] = False
+            chat['account'] = 'work'
+            self.assertIn('selected Codex account’s sign-in', reason())
+            machine['accounts'][1]['installed'] = False
+            self.assertIn('isn’t installed', reason())
+
     def test_partial_reports_are_not_negative_reports(self):
         auto = self.make().feat.auto
         m = {'features': ['codex'], 'agent_setup': {'codex': {'here': True}}}

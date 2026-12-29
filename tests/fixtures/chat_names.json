@@ -1,6 +1,7 @@
 {
   "about": "One list for the server, the helper and the apps (#248). seen: the characters a person counts, up to 64.",
   "good": [
+    {"name": "क्\u200dष", "seen": 1},
     {"name": "Fix the login page", "seen": 18},
     {"name": "Почему не работает?", "seen": 19},
     {"name": "修复登录页面", "seen": 6},
@@ -52,6 +53,7 @@
     {"name": "修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修修", "why": "long"}
   ],
   "clean": [
+    {"typed": "क्\u200dष!", "room": 1, "name": "क्\u200dष"},
     {"typed": "  Widget   fix ", "room": 64, "name": "Widget fix"},
     {"typed": "Widget\nfix\t2", "room": 64, "name": "Widget fix 2"},
     {"typed": "a\u202eb\u200b c", "room": 64, "name": "a b c"},

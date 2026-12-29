@@ -2076,7 +2076,10 @@ class App:
             return old
         if personal and (self.fleet.state.get(name) or {}).get('online') is False and body.get('wake') is not False:
             raise HttpError(503, 'Computer offline.', {'before_send': True})
-        self._answerable(body, asleep_ok=True)
+        features = (self.fleet.state.get(name) or {}).get('features') or []
+        legacy_send = personal and mid and body.get('wake') is True and 'relaunch' in features and 'busy' in features
+        if not legacy_send:
+            self._answerable(body, asleep_ok=True)
         if (personal or (body.get('voice') is True and origin in features_mod.APP_ORIGINS)) and when is None and body.get('wake') is not False:
             when = 'idle'
         m, s = self._session(name, sid, look=True)
@@ -2101,7 +2104,7 @@ class App:
         blocked = s.get('state') == 'blocked' and s.get('status') not in ('done', 'stopped')
         waiting = s.get('status') == 'waiting' or waiting_ov or s.get('asks') or s.get('waiting') or (blocked and s.get('ask'))
         durable = personal and mid and not wait_awake
-        can_answer = fleet_mod.allows_control(self.fleet.state.get(name) or {}, s.get('agent') or 'claude', 'answer')
+        can_answer = 'answer' in features and fleet_mod.allows_control(self.fleet.state.get(name) or {}, s.get('agent') or 'claude', 'answer')
         if not wait_awake and waiting and not can_answer and not (durable and body.get('wake') is True):
             why = ('Open Terminal and answer the current Codex question there.' if s.get('agent') == 'codex'
                    else 'Answer the question on the chat computer first.')
@@ -2126,7 +2129,7 @@ class App:
         said = {'text': text, 'id': mid, 'by': self._who(body, origin, peer)}
         if personal:
             said['personal'] = True
-            if not waiting and not wait_awake and (s.get('agent') or 'claude') == 'claude' and when == 'idle':
+            if not wait_awake and (s.get('agent') or 'claude') == 'claude' and when == 'idle':
                 said['busy_send'] = True
         if durable and body.get('wake') is True and when == 'idle':
             said['owned_send'] = True
@@ -2156,14 +2159,30 @@ class App:
                                said, queue)
         return dict(r, **extra_out) if extra_out else r
 
+    def message_receipt(self, body):
+        mid = body.get('id')
+        if not isinstance(mid, str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,64}', mid):
+            raise HttpError(400, 'bad message id')
+        self.need_jobs()
+        with self.jobs_lock:
+            for jid, job in self.jobs.items():
+                plan = job.get('plan') or {}
+                if (self._chat_of(job.get('kind'), job.get('machine'), plan) == (body.get('machine'), body.get('sid'))
+                        and any(isinstance(x, dict) and x.get('id') == mid and (x.get('personal') or x.get('voice'))
+                                for x in plan.get('said') or [])):
+                    return dict(ok=True, job=jid, machine='server')
+        raise HttpError(404, 'Message receipt unavailable.')
+
     def _sent_before(self, name, sid, mid, text):  # caller holds jobs_lock
         for jid, j in self.jobs.items() if mid else ():
             p = j.get('plan') or {}
             said = p.get('said') or ([{'id': p.get('mid'), 'text': (p.get('req') or {}).get('prompt')}] if j.get('kind') == 'message' else [])
             chat = self._chat_of(j.get('kind'), j.get('machine'), p)
-            for x in said if chat[0] == name else ():
+            for x in said:
                 if x.get('id') == mid:
-                    if chat[1] != sid or x.get('text') != text:
+                    if chat[0] != name and not x.get('personal'):
+                        continue
+                    if (chat[0] == name and chat[1] != sid) or x.get('text') != text:
                         raise HttpError(409, 'That message id was used for another message.')
                     if (j.get('state') == 'error' and (p.get('req') or {}).get('verb') == 'say'
                             and not (x.get('personal') or j.get('maybe_sent') or j.get('unclear'))):
@@ -2839,7 +2858,8 @@ class App:
             turns = plan.get('said') or []
             if (job['kind'] != 'message' or job.get('cancel') or job.get('started') or job.get('go')
                     or plan.get('changes') or plan.get('tried_attach') or len(turns) != 1
-                    or not turns[0].get('busy_send') or turns[0].get('answer_first')):
+                    or not turns[0].get('busy_send') or turns[0].get('answer_first')
+                    or self.clock() < (job.get('attach_at') or 0)):
                 return False
             # Own the attempt before leaving the lock. Restart must not resume an uncertain paste.
             job.update(started=True, out=self.clock())
@@ -2855,11 +2875,17 @@ class App:
             outcome = 'unclear' if e.maybe_delivered else 'queue'
         if outcome == 'sent':
             return True
-        if outcome != 'queue':
+        if outcome not in ('queue', 'later'):
             error = HttpError(502, 'Delivery is unconfirmed. Check the chat before sending it again.')
             error.maybe_delivered = True
             raise error
         # The helper never pressed Enter. Keep the same job, position and message id.
+        if outcome == 'later':
+            # Nothing was written: someone's draft is in the box, or it was being drawn. Try again soon.
+            with self.jobs_lock:
+                job['plan'].pop('tried_attach', None)
+                job['attach_tries'] = tries = job.get('attach_tries', 0) + 1
+                job['attach_at'] = self.clock() + min(30, 2 * 2 ** min(tries, 4))
         self._set(jid, started=False, out=None)
         return False
 
@@ -2889,9 +2915,11 @@ class App:
             prior = (self.jobs.get(jid, {}).get('plan') or {}).get('after_approval')
             waiting_approval = False
             # Never inject a return key into a terminal owned by another process.
+            terminal_hold = False
             if any(x.get('owned_send') for x in (self.jobs.get(jid, {}).get('plan') or {}).get('said', [])):
                 row = next((x for x in (self.fleet.state.get(name) or {}).get('sessions') or [] if x.get('sid') == sid), {})
                 if row.get('kind') == 'interactive' and row.get('status') not in (None, 'stopped'):
+                    terminal_hold = True
                     hold = 'The chat is open in another terminal.'
             predecessor = None
             for previous in (self.jobs.get(jid, {}).get('plan') or {}).get('after_messages', []):
@@ -2899,6 +2927,20 @@ class App:
                     predecessor = previous
                     hold = 'Sending the previous message.'
                     break
+            switch_id = (self.jobs.get(jid, {}).get('plan') or {}).get('after_switch')
+            if switch_id and not predecessor:
+                change = self.jobs.get(switch_id, {})
+                if not change or change.get('unclear') or change.get('maybe_sent'):
+                    raise HttpError(409, 'Check the model change. Your message was not sent.')
+                if change.get('state') == 'done':
+                    # A snapshot taken while the switch was running still has the old model.
+                    with self.jobs_lock:
+                        req = self.jobs[jid]['plan']['req']
+                        self.jobs[jid]['plan'].pop('after_switch', None)
+                        switched = change['plan']['req']
+                        for key in ('flags', 'model', 'effort'):
+                            if key in switched:
+                                req[key] = switched[key]
             if prior:
                 change = self.jobs.get(prior, {})
                 if change and change.get('state') not in ('done', 'error'):
@@ -2972,7 +3014,8 @@ class App:
                 ends = 'If that never ends (a dev server, a watcher), it starts anyway after 30 minutes.'
             else:
                 ends = 'It waits up to 4 hours.'
-            self._set(jid, state='queued', step='waiting', note=f"{b['summary']} {ends}".strip(), wait_to=start + limit, wait_cmds=cmds)
+            note = 'Sending.' if personal else f"{b['summary']} {ends}".strip()
+            self._set(jid, state='queued', step='waiting', note=note, wait_to=start + limit, wait_cmds=cmds, terminal_hold=terminal_hold)
             self._wait_on(jid, name, sid, asked, ended, was, prior if waiting_approval else predecessor)
 
     def _row_status(self, name, sid):
@@ -2992,7 +3035,14 @@ class App:
                 return
             if j.get('cancel') or j.get('go'):
                 return
-            if self._ended.get(key) != ended or (was == 'busy' and self._row_status(name, sid) != 'busy'):
+            if j.get('attach_at') and now >= j['attach_at'] and self._row_status(name, sid) == 'busy' and not prior:
+                return
+            owned = any(t.get('owned_send') for t in (j.get('plan') or {}).get('said', []))
+            current = self._row_status(name, sid) if was == 'busy' or owned else was
+            released = (owned and j.get('terminal_hold') and
+                        not any(r.get('sid') == sid and r.get('kind') == 'interactive'
+                                for r in (self.fleet.state.get(name) or {}).get('sessions') or []))
+            if released or self._ended.get(key) != ended or ((was == 'busy' or owned) and current != was):
                 with self.jobs_lock:  # (a new key while the jobs are being saved would stop the save)
                     j['check_soon'] = now + WAIT_SOON
                 break
@@ -4439,6 +4489,18 @@ class App:
                 old = self._sent_before(machine, req.get('sid'), x['id'], x['text'])
                 if old:  # sent twice at the same moment
                     return old
+            # Claim the displayed question once, including ACP jobs which skip _one_job.
+            # The next text is an ordinary message behind the first, never a competing answer.
+            if kind == 'message' and plan.get('said'):
+                turn = plan['said'][0]
+                question = turn.get('answer_first')
+                if question and any(
+                        other.get('kind') == 'message' and other.get('state') not in ('done', 'error')
+                        and not other.get('cancel') and other['machine'] == machine
+                        and other['plan']['req'].get('sid') == req['sid']
+                        and any(t.get('answer_first') == question for t in other['plan'].get('said', []))
+                        for other in self.jobs.values()):
+                    turn.pop('answer_first')
             same = self._one_job(kind, machine, plan, title) if kind in ONE_JOB and req.get('verb') != 'say' else None
             if same:
                 return same
@@ -4522,6 +4584,14 @@ class App:
             if kind == j['kind'] == 'message' and incoming and incoming[0].get('personal') and not plan.get('wait_awake'):
                 # Each phone send owns a receipt, including while its predecessor is already launching.
                 plan.setdefault('after_messages', []).append(jid)
+                continue
+            if (kind == 'message' and incoming and incoming[0].get('owned_send') and plan.get('wait_idle')
+                    and (j['kind'] == 'compact' or (j['kind'] == 'relaunch' and j.get('started')
+                         and not (j['plan']['req'].get('codex') or {}).get('approval')))):
+                # Keep the addressed sid even when compact creates a separate summary chat.
+                plan.setdefault('after_messages', []).append(jid)
+                if j['kind'] == 'relaunch':
+                    plan['after_switch'] = jid
                 continue
             if any(x.get('answer_first') for x in earlier) or any(x.get('answer_first') for x in incoming):
                 raise HttpError(409, 'A reply is being delivered to this chat.')
@@ -4685,6 +4755,9 @@ class App:
             try:
                 reply = self._call(name, req)
                 verb = req.get('verb')
+                if (verb == 'resume' and req.get('queue_if_busy') and reply.get('still_busy') is True
+                        and reply.get('before_send') is True and 'job' not in reply):
+                    return reply
                 if (verb in ('start', 'resume', 'fresh', 'handoff', 'compact')
                         or (verb == 'import_chat' and req.get('stage') != 'chunk')
                         or (verb == 'say' and mark)):
@@ -4816,6 +4889,9 @@ class App:
                     done = None
                 if done:
                     return self._finish(jid, {'state': 'done', 'sid': sid})
+                # Refresh a stale waiting row now. The idle gate still protects a replacement prompt.
+                if self._row_status(name, sid) == 'waiting':
+                    self._poll_soon(name, 0)
                 # Nothing carried the text. The normal job can safely resume after a restart.
                 with self.jobs_lock:
                     self.jobs[jid]['plan']['said'][0].pop('answer_first', None)
@@ -4845,6 +4921,8 @@ class App:
                 turns = plan.get('said') or []
                 if req.get('verb') == 'resume' and any(x.get('personal') for x in turns):
                     req['agreed'] = True
+                if req.get('verb') == 'say' and len(turns) == 1 and turns[0].get('owned_send'):
+                    req['personal_message'] = True
                 if len(turns) == 1 and turns[0].get('voice') and req.get('verb') in ('resume', 'say'):
                     spoken = True
                     req['voice_mid'] = turns[0]['id']
@@ -4856,7 +4934,18 @@ class App:
                 req = self.feat.library.ready(name, plan, req, jid)  # tools the machine lacks go there first
                 if plan.get('wait_awake'):
                     req['wait_awake'] = True
-                inner = self._reach(jid, name, req).get('job')
+                if (req.get('verb') == 'resume' and plan.get('wait_idle') and not req.get('message')
+                        and req.get('prompt') and any(x.get('owned_send') for x in turns)):
+                    req['queue_if_busy'] = True
+                while True:
+                    receipt = self._reach(jid, name, req)
+                    inner = receipt.get('job')
+                    if inner or not req.get('queue_if_busy') or receipt.get('still_busy') is not True:
+                        break
+                    # Codex began a turn after the idle check. No stop or paste happened.
+                    if not self._set(jid, out=None):
+                        raise HttpError(507, 'Could not save the message.')
+                    self._wait_idle(jid, name, req['sid'])
             if inner is None:  # a verb that is done when it answers (stop)
                 res = {'state': 'done'}
             else:
@@ -5848,6 +5937,9 @@ class App:
             return self.relaunch(body)
         if path == '/api/answer':
             return self.answer(body, origin, peer, ua)
+        if path == '/api/message_receipt':
+            self._by_person('chat' if self._non_person_sender(body, origin, ua) else origin)
+            return self.message_receipt(body)
         if path == '/api/message':
             return self.message(body, 'chat' if self._non_person_sender(body, origin, ua) else origin, peer)
         if path == '/api/interrupt':
