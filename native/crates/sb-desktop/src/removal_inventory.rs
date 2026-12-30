@@ -123,6 +123,11 @@ impl Inventory {
     }
 
     #[cfg(unix)]
+    pub fn verified_server(&self) -> bool {
+        self.server && !self.incomplete
+    }
+
+    #[cfg(unix)]
     pub fn protect_home(&self) -> bool {
         self.server || self.incomplete
     }

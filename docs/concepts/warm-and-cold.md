@@ -57,7 +57,7 @@ Going cold costs little for a short chat and a lot for a long one. Switchboard s
 | 150k or more | Reads it all again at full price. The guard holds your message first. |
 
 On the board, the app's main view of every chat, only a cold chat of 150k or more moves to the
-<span class="sb-pill cold">Gone cold</span> column. A smaller cold chat stays in **Quiet**, and its details still
+<span class="sb-pill cold">Cold</span> column. A smaller cold chat stays in **Quiet**, and its details still
 say it is cold.
 
 See [What a chat costs](what-a-chat-costs.md).
@@ -77,7 +77,7 @@ before, 5 minutes or 1 hour, counted from the last reply.
 
 | Place | What it shows |
 |---|---|
-| A card on the board | A warm chat sits in <span class="sb-pill warm">Warm now</span> and counts down, for example **Cache good for 4:12**. A cold one says **Next message re-reads 290k**. |
+| A card on the board | A warm chat sits in <span class="sb-pill warm">Warm</span> and counts down, for example **Cache good for 4:12**. A cold one says **Next message re-reads 290k**. |
 | The strip above a chat's terminal | **Warm 4:12** on the right, amber in the last minute, then **Cold, re-reads 290k**, or **Cache ?** when it isn't known. |
 | Claude Code's status line | Switchboard has it redraw every 15 seconds, so what it says about the cache stays true while nobody types. |
 

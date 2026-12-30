@@ -342,6 +342,6 @@ log**, **Copy diagnostics and logs** (including up to 200 scrubbed log lines) an
 | Color themes | Forest by default. Seven Original themes and sixteen New themes. Adding choices leaves the selected colors alone. The color choice stays on the phone. Light, Dark and System sync with home |
 | Chat icons | Shown. Hiding them is local. Changing a chat’s icon sends the new icon to home |
 | Open new chats | On. Opens a chat after it starts. This preference stays on the phone |
-| Skip actions that need approval | Off for Claude Code and Codex. Sends the selected agent’s approval mode with new chats started here. The agent skips actions that would need approval |
+| Never ask before using | Off for Claude Code and Codex. New chats started on this phone never stop to ask you. They do what the computer’s settings already allow and skip the rest |
 | Speak progress | On in the voice panel. Reads progress aloud on this phone. It does not turn on alerts |
 | Projects and Connections | Project grouping decisions go to home. The connection choice stays with this phone’s pairing |

@@ -39,6 +39,9 @@ import zipfile
 
 sys.dont_write_bytecode = True  # nothing of ours is left in the clean copy
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(REPO, 'native', 'scripts'))
+import kit_vendor
+
 WORK = os.environ.get('SB_RELEASE_DIR') or os.path.expanduser('~/.cache/switchboard/releases')
 SYSTEMS = ('linux', 'mac', 'windows')
 HOSTS = {'linux': 'SB_LINUX_HOST', 'mac': 'SB_MAC_BUILD_HOST', 'windows': 'SB_WINDOWS_BUILD_HOST'}
@@ -641,12 +644,17 @@ class Release:
         # Without its own Python the server can't be set up on a computer that has none.
         if 'mac' in self.only:
             with zipfile.ZipFile(os.path.join(self.dist, 'Switchboard-mac.zip')) as z:
+                kit_vendor.check(z.namelist())
                 if not any('/server-kit/python/' in n for n in z.namelist()):
                     raise Stop('Switchboard-mac.zip has no Python in its server kit')
         if 'linux' in self.only:
             with tarfile.open(os.path.join(self.dist, 'Switchboard-linux-x86_64.tar.gz')) as t:
+                kit_vendor.check(t.getnames())
                 if not any('server-kit/python/' in n for n in t.getnames()):
                     raise Stop('Switchboard-linux-x86_64.tar.gz has no Python in its server kit')
+        if 'windows' in self.only:
+            with zipfile.ZipFile(os.path.join(self.dist, 'Switchboard-windows.zip')) as z:
+                kit_vendor.windows(z.read('Switchboard.exe'))
         self.no_paths('check', self.built())
 
     def no_paths(self, step, files):
@@ -794,12 +802,7 @@ class Release:
         lack = [k for k in KIT_PYTHONS if not any(n.endswith(f'/python/python-{k}.tar.gz') for n in names)]
         if lack:
             raise Stop(f'the server kit has no Python for {", ".join(lack)}')
-        vendor = any('/server/vendor/' in n for n in names)
-        if not vendor:  # (pack-server-kit.sh carries on without it)
-            lack = "the server kit has no python-zeroconf (server/vendor): python3 needs pip and the internet here"
-            if self.real:
-                raise Stop(lack)
-            say(f'note: a real release would stop here: {lack}')
+        kit_vendor.check(names, 'switchboard-server-kit/')
         return [kit, kit + '.sha256', os.path.join(self.kit_dir, 'get-server.sh')]
 
     def do_parts(self):

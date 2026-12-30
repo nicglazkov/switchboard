@@ -38,7 +38,9 @@ impl BoardView {
         let app = c.app;
         let cx = c.cx;
         let csd = matches!(decorations, Decorations::Client { .. });
-        let update = self.update_chip(c);
+        // While the home server here is down, its start button gets the room (its updates can't run then anyway).
+        let start = app.error.is_some() && app.local_control().is_some();
+        let update = if start && app.update.is_none() { None } else { self.update_chip(c) };
         let (usage, usage_width) = self.week_chip(c);
         let compact = compact_header(self.win_w, ui::text_scale(app.settings.ui_text_scale));
         let ink = if active || !MAC { t.ink2 } else { t.faint };
@@ -47,6 +49,8 @@ impl BoardView {
                 if app.error.is_some() { "Not connected".into() } else { "Connecting".into() },
                 if app.error.is_some() { t.cold } else { t.faint },
             )
+        } else if start {
+            ("Offline".into(), t.cold)
         } else if app.error.is_some() {
             (format!("Offline. Showing the board from {}.", fmt::ago(app.synced, c.now)), t.cold)
         } else if !app.live {
@@ -147,6 +151,21 @@ impl BoardView {
                     .child(div().flex_none().w(px(1.)).h(px(18.)).bg(t.line))
                     .child(self.tab_strip(c, update.is_some(), csd, usage_width)),
             )
+            .when(start, |d| {
+                d.child(
+                    ui::line_btn(&t, "home-start", 30.)
+                        .tooltip(ui::tip("Start Switchboard on this computer"))
+                        .child(match app.home_start {
+                            Some(true) => "Starting Switchboard…",
+                            Some(false) => "Could not start. Try again",
+                            None => "Start Switchboard",
+                        })
+                        .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                            v.app.update(cx, |s, cx| s.start_home(cx));
+                            cx.defer(|cx| crate::settings::open_at(crate::settings::Section::Server, cx));
+                        })),
+                )
+            })
             // Hidden while the tab row is crowded, unless it says the connection is down.
             .when(!self.tabs_crowded.get() || app.error.is_some(), |d| {
                 d.child(
@@ -162,6 +181,7 @@ impl BoardView {
             .when(self.tabs_crowded.get() && app.error.is_none(), |d| d.child(div().w(px(12.))))
             .when(
                 self.tab == 0
+                    && !start
                     && self.main == crate::view::Main::Board
                     && self.float.is_none()
                     && self.pier.view.is_none()

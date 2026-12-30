@@ -194,6 +194,21 @@ class Helper(unittest.TestCase):
         self.assertIn('private', self.submit(SID))
         self.assertNotIn('private', self.submit(SID))
 
+    def test_a_message_the_server_types_is_still_a_spoken_one(self):
+        self.rpc('next', text='yes', cut=True, heard='private')
+        with mock.patch.object(sb, '_busy_send', return_value='sent') as send:
+            for _ in range(2):  # the server may ask again
+                got = sb.rpc(dict(verb='busy_send', sid=SID, text='yes', voice_mid='message1'), self.now, agents=[])
+        self.assertEqual((got['delivery'], send.call_count), ('sent', 2))
+        self.assertIn('private', self.submit(SID))
+        self.assertNotIn('private', self.submit(SID))
+
+    def test_a_refused_typed_message_keeps_its_note_for_the_restart(self):
+        self.rpc('next', text='yes', cut=True, heard='private')
+        with mock.patch.object(sb, '_busy_send', return_value='later'):
+            sb.rpc(dict(verb='busy_send', sid=SID, text='yes', voice_mid='message1'), self.now, agents=[])
+        self.assertIn('private', self.note('yes'))
+
     def test_new_turn_retires_typed_only_in_its_conversation(self):
         self.rpc('next', typed=True, text='wait', cut=True, heard='first')
         self.rpc('next', typed=True, text='yes', cut=True, heard='second', message_id='message2', id='d' * 32)
@@ -395,6 +410,7 @@ class Server(unittest.TestCase):
         app = mock.Mock()
         app.jobs_lock, app.overlay_lock, app.overlay = mock.MagicMock(), mock.MagicMock(), {}
         app._answerable.return_value = ('work', SID)
+        app._goes_on.side_effect = lambda name, sid: (name, sid)
         app._sent_before.return_value = None
         app.fleet.state = {}
         for status in ('stopped', None, 'waiting'):

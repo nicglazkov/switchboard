@@ -106,6 +106,56 @@ class StartJobTest(JobBase):
         with mock.patch.object(self.sb, 'machine_name', lambda: 'laptop'):
             self.assertTrue(self.sb.rpc({'verb': 'start', 'folder': ''}, NOW, agents=[])['ok'])
 
+    def test_background_disclaimer_leaves_consent_to_the_user(self):
+        refused = '--bg with bypassPermissions requires accepting the disclaimer first'
+        if os.name == 'nt':
+            fake = self.tmp / 'claude.cmd'
+            fake.write_bytes(f'@echo off\r\n>>calls echo %*\r\n>&2 echo {refused}\r\nexit /b 1\r\n'.encode())
+        else:
+            fake = self.tmp / 'claude'
+            fake.write_text(f"""#!/bin/sh
+echo "$@" >> calls
+echo '{refused}' >&2
+exit 1
+""")
+            fake.chmod(0o700)
+        settings = self.cdir / 'settings.json'
+        before = settings.read_bytes() if settings.exists() else None
+        with mock.patch.object(self.sb, '_claude_exe', return_value=str(fake)), \
+                mock.patch.object(self.sb, 'claude_flags', return_value=['--permission-mode']), \
+                mock.patch.object(self.sb, 'claude_perms', return_value=['manual', 'bypassPermissions']), \
+                mock.patch.object(self.sb, 'scoped_launch', side_effect=lambda kind, argv: argv):
+            for mode, advice in [('bypassPermissions', 'claude --dangerously-skip-permissions'), (None, 'Asks first')]:
+                flags = [['--permission-mode', mode]] if mode else []
+                jid = self.job({'verb': 'start', 'folder': 'proj', 'flags': flags, 'prompt': 'keep this'})
+                self.drain(runner=self.sb._run_launch)
+                result = self.sb.rpc({'verb': 'job', 'id': jid}, NOW + 6, agents=[])
+                self.assertEqual(result['state'], 'error')
+                self.assertIn(advice, result['error'])
+                self.assertTrue(result['unstarted'])
+        calls = (self.root / 'proj' / 'calls').read_text().splitlines()
+        self.assertEqual(len(calls), 2)
+        self.assertIn('--permission-mode=bypassPermissions', calls[0])
+        self.assertNotIn('--permission-mode', calls[1])
+        self.assertTrue(all('--bg' in c and 'keep this' in c for c in calls))
+        self.assertEqual(settings.read_bytes() if settings.exists() else None, before)
+
+    def test_slow_disclaimer_is_still_a_definite_refusal(self):
+        jid = self.job({'verb': 'start', 'folder': 'proj', 'prompt': 'keep this'})
+        with mock.patch.object(self.sb, 'CARRY_RETRY_S', 0):
+            self.drain(runner=self.runner(1, '--bg with bypassPermissions requires accepting the disclaimer first'))
+        self.assertTrue(self.sb.rpc({'verb': 'job', 'id': jid}, NOW + 6, agents=[])['unstarted'])
+
+    def test_first_launch_guidance(self):
+        for reason, action in [('Please run /login', 'Accounts'), ('Finish onboarding', 'run `claude`'),
+                               ('Choose a theme', 'run `claude`')]:
+            self.assertIn(action, self.sb.claude_setup_error(reason.lower(), []))
+
+    def test_disclaimer_when_user_settings_are_disabled(self):
+        reason = ('--bg with bypassPermissions requires accepting the disclaimer first. '
+                  'Acceptance is kept in your user settings, which this launch does not read.')
+        self.assertIn('read your user settings', self.sb.claude_setup_error(reason.lower(), []))
+
     def test_launch_failure_is_readable(self):
         jid = self.job({'verb': 'start', 'folder': 'proj'})
         self.drain(runner=self.runner(rc=1, out='\x1b[31mWorkspace not trusted.\x1b[0m The home directory...'))
@@ -403,6 +453,34 @@ class CarryOverTest(JobBase):
 
 
 class SessionJobTest(JobBase):
+    def test_stop_reason_survives_a_failed_last_turn(self):
+        path = self.transcript(SID_A, str(self.root / 'proj'), NOW - 60)
+        with Path(path).open('a') as f:
+            f.write('\n' + json.dumps(dict(type='assistant', message={'content': 'Limit reached.'},
+                                          isApiErrorMessage=True, error='rate_limit')) + '\n')
+        os.utime(path, (NOW - 30, NOW - 30))
+        agents = [dict(sessionId=SID_A, id='aaaaaaaa', kind='background', status='stopped', state='stopped')]
+        def listed():
+            return self.sb.rpc({'verb': 'list'}, NOW, agents=agents)['sessions'][0]
+        row = listed()
+        self.assertEqual(row['state'], 'failed')
+        self.assertTrue(row['user_stopped'])
+        self.sb.log_event('stop', NOW, sid=SID_A, by='idle')
+        self.assertTrue(listed()['auto_sleep'])
+
+    def test_stale_relaunch_cannot_replace_same_chat_twice(self):
+        self.transcript(SID_A, str(self.root / 'proj'), NOW - 60)
+        jid = self.job(dict(verb='resume', sid=SID_A, relaunch=True, message=True, prompt='Update'))
+        by = {'machine': self.sb.machine_name(), 'sid': SID_B}
+        self.sb.mark_replaced(SID_A, 'resumed', NOW, by)
+        self.drain()
+        self.assertFalse(self.launched)
+        r = self.sb.rpc({'verb': 'job', 'id': jid}, NOW + 6, agents=[])  # what the server follows (App._follow)
+        self.assertEqual((r['state'], r['before_send'], r['unstarted'], r['moved']), ('error', True, True, by))
+        self.job(dict(verb='resume', sid=SID_A))  # Start on the older chat in the list of replaced ones still opens it
+        self.drain()
+        self.assertEqual(len(self.launched), 1)
+
     def setUp(self):
         super().setUp()
         self.t = self.transcript(SID_A, str(self.root / 'proj'), NOW - 60)

@@ -47,6 +47,7 @@ ACTION_VERBS = {'resume', 'fresh', 'handoff', 'stop', 'dismiss', 'pass'}
 MODES = {'normal', 'max', 'ultracode'}
 EFFORTS = {'low', 'medium', 'high', 'xhigh', 'max', None}  # a stand-in: the machines' model catalogs add theirs (effort_ok)
 PING_WHY = {'prompt', 'stop', 'wait', 'start', 'end', 'status'}
+STOP_HOLDS = 6        # Claude Code calls a chat busy until its own end-of-turn hooks are done: a finished turn stays finished
 OVERLAY_FOR = 45      # a ping's guess at a session (busy, idle, its context) holds until the machine's next answer
 STREAM_FOR, STREAM_MAX, STREAM_BEAT = 600, 64, 15  # live pages: reconnect every 10 min, at most 64, a beat every 15 s
 STREAM_IDLE = 30  # with nothing changed for this long, a live page is told to load again anyway
@@ -151,6 +152,18 @@ def _move_done_summary(mode, delivery, src_label, dst_label, uncommitted=0, drop
     return note, carried, not_carried
 QUICK_FOR, QUICK_POLL = 20, 1  # a job's machine is asked every second for its first 20 s: most resumes end by then
 WAIT_CHECKS = 20  # an action that waits for a chat asks its computer every 20 polls of a job: once a minute (_wait_on)
+ATTACH_AGAIN = (1, 2, 2, 5, 10, 15, 30)  # seconds until a message that couldn't go into the chat's box is tried again
+ATTACH_WHY = {  # by the `why` of the helper's busy_send
+    'draft': "Waiting for a draft in the chat's terminal to be sent or cleared.",
+    'typing': "Waiting for someone to finish typing in the chat's terminal.",
+    'question': 'Waiting for you to answer the question.',
+    'menu': "Waiting for a menu or question in the chat's terminal to be closed.",
+    'transcript': "Waiting for the transcript in the chat's terminal to be closed.",
+    'shell': "Waiting for shell mode in the chat's terminal to be closed.",
+    'agent': "Waiting for a subagent's page in the chat's terminal to be closed.",
+    **dict.fromkeys(('echo', 'nobox', 'lock', 'start', 'slow'), "The chat's terminal wasn't ready. Trying again."),
+    'list': 'Waiting for a complete chat list from this computer.',
+}
 WAIT_SOON = 15  # and as often as a job is polled for this many seconds after the chat said something ended
 RELAUNCH_WAIT = 15 * 60  # a relaunch that waits for Claude to finish its reply gives up after this
 CHILD_WAIT = 4 * 3600  # ... and one that waits for subagents or background commands, after this
@@ -617,7 +630,7 @@ class App:
         # live updates: every change bumps the version; open pages hear it over /api/stream and load again
         self.boards = board_stream.History()
         self.version, self.changed, self.streams = 0, threading.Condition(), 0
-        self.overlay, self.overlay_lock, self._polls = {}, threading.Lock(), set()
+        self.overlay, self.overlay_lock, self._polls, self._stop_polls = {}, threading.Lock(), set(), set()
         self.widget_pusher, self.widget_lock = None, threading.Lock()
         self._widget, self._answered = {'key': None, 'sent': None, 'last': 0, 'timer': None}, set()
         if hasattr(fleet, 'on_change'):
@@ -1672,11 +1685,11 @@ class App:
         if isinstance(url, str) and re.fullmatch(r'https?://[A-Za-z0-9.:\-]+(?:/[A-Za-z0-9._\-/]*)?', url):
             base = url.rstrip('/')
             try:
-                with urlopen(base + '/latest.json', timeout=5) as r:
+                with urlopen(base + '/latest.json', timeout=5, context=releases_mod.context()) as r:
                     text = r.read(200_000).decode('utf-8')
                 d = json.loads(text)
                 try:
-                    with urlopen(base + '/latest.json.sig', timeout=5) as r:
+                    with urlopen(base + '/latest.json.sig', timeout=5, context=releases_mod.context()) as r:
                         sig = r.read(1000).decode('ascii').strip() or None
                 except Exception:  # an unsigned page: the app shows nothing
                     sig = None
@@ -2076,13 +2089,19 @@ class App:
         if when not in (None, 'idle', 'now'):
             raise HttpError(400, 'when is "idle" or "now"')
         self.need_jobs()
+        was, (name, sid) = (name, sid), self._goes_on(name, sid)
+        if (name, sid) != was:
+            body = dict(body, machine=name, sid=sid)
         with self.jobs_lock:  # before anything about the chat: once it was sent, the chat goes on under another id
-            old = self._sent_before(name, sid, mid, text)
+            old = self._sent_before(name, sid, mid, text, was)
         if old:
             return old
-        if personal and (self.fleet.state.get(name) or {}).get('online') is False and body.get('wake') is not False:
+        # During the first poll after a restart, missing capabilities don't mean an old helper.
+        state = self.fleet.state.get(name) or {}
+        if personal and body.get('wake') is not False and (state.get('online') is False or
+                (state.get('online') is None and not state.get('features'))):
             raise HttpError(503, 'Computer offline.', {'before_send': True, 'kind': 'computer_offline'})
-        features = (self.fleet.state.get(name) or {}).get('features') or []
+        features = state.get('features') or []
         legacy_send = personal and mid and body.get('wake') is True and 'relaunch' in features and 'busy' in features
         if not legacy_send:
             self._answerable(body, asleep_ok=True)
@@ -2148,6 +2167,8 @@ class App:
             said['wait_awake'] = True
         if mid and body.get('voice') is True and origin in features_mod.APP_ORIGINS:
             said['voice'] = True
+            if (s.get('agent') or 'claude') == 'claude' and when == 'idle':
+                said['busy_send'] = True  # a talk stays in the same running chat
         if s.get('agent') in fleet_mod.ACP:  # nothing is resumed there: that computer takes it, and it waits its turn
             r = self._submit('message', name, {'req': {'verb': 'say', 'sid': sid, 'text': text, **({'cut': True} if when == 'now' else {}), **(agreed or {})},
                                                # the same message always goes under the same id there, and is taken once
@@ -2170,16 +2191,33 @@ class App:
         if not isinstance(mid, str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,64}', mid):
             raise HttpError(400, 'bad message id')
         self.need_jobs()
+        chat = (body.get('machine'), body.get('sid'))
+        ids = (chat, self._goes_on(*chat)) if all(isinstance(x, str) for x in chat) else (chat,)
         with self.jobs_lock:
             for jid, job in self.jobs.items():
                 plan = job.get('plan') or {}
-                if (self._chat_of(job.get('kind'), job.get('machine'), plan) == (body.get('machine'), body.get('sid'))
+                if ((self._chat_of(job.get('kind'), job.get('machine'), plan) in ids or list(chat) in (plan.get('was') or []))
                         and any(isinstance(x, dict) and x.get('id') == mid and (x.get('personal') or x.get('voice'))
                                 for x in plan.get('said') or [])):
                     return dict(ok=True, job=jid, machine='server')
         raise HttpError(404, 'Message receipt unavailable.')
 
-    def _sent_before(self, name, sid, mid, text):  # caller holds jobs_lock
+    def _goes_on(self, name, sid):
+        """(computer, id) under which this chat goes on: the same ones, or those of the copy that took its place. A phone can
+        hold a message for the old id, written while it had no connection or before it heard of the new one."""
+        with self.fleet.lock:
+            for _ in range(8):
+                st = self.fleet.state.get(name) or {}
+                if any(s.get('sid') == sid for s in st.get('sessions') or []):
+                    break
+                by = next((s.get('by') for s in st.get('replaced') or [] if s.get('sid') == sid), None)
+                if not (isinstance(by, dict) and by.get('machine') in self.fleet.state
+                        and isinstance(by.get('sid'), str) and SID_RE.fullmatch(by['sid'])) or (by['machine'], by['sid']) == (name, sid):
+                    break
+                name, sid = by['machine'], by['sid']
+        return name, sid
+
+    def _sent_before(self, name, sid, mid, text, was=None):  # caller holds jobs_lock. was: the chat's earlier (computer, id)
         for jid, j in self.jobs.items() if mid else ():
             p = j.get('plan') or {}
             said = p.get('said') or ([{'id': p.get('mid'), 'text': (p.get('req') or {}).get('prompt')}] if j.get('kind') == 'message' else [])
@@ -2188,7 +2226,7 @@ class App:
                 if x.get('id') == mid:
                     if chat[0] != name and not x.get('personal'):
                         continue
-                    if (chat[0] == name and chat[1] != sid) or x.get('text') != text:
+                    if (chat[0] == name and chat[1] != sid and chat != was and [name, sid] not in (p.get('was') or [])) or x.get('text') != text:
                         raise HttpError(409, 'That message id was used for another message.')
                     if (j.get('state') == 'error' and (p.get('req') or {}).get('verb') == 'say'
                             and not (x.get('personal') or j.get('maybe_sent') or j.get('unclear'))):
@@ -2878,9 +2916,12 @@ class App:
                 plan.pop('tried_attach', None)
                 return False
             req = dict(verb='busy_send', sid=sid, text=turns[0]['text'])
+            if turns[0].get('voice'):
+                req['voice_mid'] = turns[0]['id']
+        why = None
         try:
             result = self._call(name, req)
-            outcome = result.get('delivery')
+            outcome, why = result.get('delivery'), result.get('why')
         except HttpError as e:
             outcome = 'unclear' if e.maybe_delivered or '(timed out)' in str(e) else 'later'
         if outcome == 'sent':
@@ -2898,7 +2939,8 @@ class App:
             with self.jobs_lock:
                 job['plan'].pop('tried_attach', None)
                 job['attach_tries'] = tries = job.get('attach_tries', 0) + 1
-                job['attach_at'] = self.clock() + min(30, 2 * 2 ** min(tries, 4))
+                job['attach_at'] = self.clock() + ATTACH_AGAIN[min(tries, len(ATTACH_AGAIN)) - 1]
+                job['attach_why'] = why if isinstance(why, str) else None
         self._set(jid, started=False, out=None)
         return False
 
@@ -2997,10 +3039,11 @@ class App:
                 b = dict({'subagents': [], 'commands': [], 'pending': []}, **b)
                 cmds = None
                 b = dict(b, live=True, lasting=[], replying=True, summary='This chat is asking something. Answer it first.')
-            # A busy report can be newer than the board snapshot. An idle chat with a command still running gets the
-            # message too: waiting for the command could take forever, and a restart of the chat would end it.
-            if (try_attach and was != 'busy' and b['live'] and not b.get('unknown')
-                    and (b.get('status') == 'busy' or b.get('status') == 'idle' and self._idle_send(name))
+            # A busy report can be newer than the board snapshot. An idle chat gets the message in its own text box too,
+            # whether or not a command still runs in it: a restart gives it a new id, ends its commands and makes the
+            # Claude app say a session started, for every message. Refused there, the restart below still delivers it.
+            if (try_attach and (was != 'busy' or not b['live']) and not b.get('unknown')
+                    and (b['live'] and b.get('status') == 'busy' or b.get('status') == 'idle' and self._idle_send(name))
                     and self._send_during_turn(jid, name, sid)):
                 return True
             if not b['live'] or (lasting_ok and self._stays_up(b)):
@@ -3046,7 +3089,8 @@ class App:
                     reason = 'Waiting for the computer to reconnect.'
                 elif reason not in ('The chat is starting.', 'This chat is asking something. Answer it first.'):
                     if job.get('attach_at') and not job['plan'].get('tried_attach'):
-                        reason = 'Waiting for the terminal input to be clear.'
+                        # (a helper before 0.9.58 says no reason)
+                        reason = ATTACH_WHY.get(job.get('attach_why'), 'Waiting for the terminal input to be clear.')
                     else:
                         reason = 'Waiting for the current reply.' if only_reply else 'Waiting for work in this chat to finish.'
             note = f"{reason} {ends}".strip()
@@ -3086,7 +3130,7 @@ class App:
                     and (self.fleet.state.get(name) or {}).get('online')):
                 return
             owned = any(t.get('owned_send') for t in (j.get('plan') or {}).get('said', []))
-            track = was == 'busy' or owned or (j.get('plan') or {}).get('wait_awake')
+            track = was == 'busy' or owned or j.get('attach_at') or (j.get('plan') or {}).get('wait_awake')
             current = self._row_status(name, sid) if track else was
             released = (owned and j.get('terminal_hold') and
                         not any(r.get('sid') == sid and r.get('kind') == 'interactive'
@@ -3094,6 +3138,8 @@ class App:
             if released or self._ended.get(key) != ended or current != was:
                 with self.jobs_lock:  # (a new key while the jobs are being saved would stop the save)
                     j['check_soon'] = now + WAIT_SOON
+                    if j.get('attach_at'):  # what was in the way may be gone with it
+                        j['attach_at'] = min(j['attach_at'], now)
                 break
             if not 0 <= now - asked < (self.poll_every if now < (j.get('check_soon') or 0) else slow):
                 break
@@ -3194,6 +3240,8 @@ class App:
             self._poll_soon(name, 0.12)
         elif why != 'status':  # the status line changes all the time; its numbers need no confirming
             self._poll_soon(name, 0.3)
+        if why == 'stop':
+            self._poll_soon(name, STOP_HOLDS, after=self._stop_polls)
         return {'ok': True}
 
     def _apply_overlay(self, snap):
@@ -3211,8 +3259,9 @@ class App:
             mname = m['name']
             for s in m['sessions']:
                 o = ov.get((mname, s.get('sid'))) if ov else None
-                if o and o['at'] < asked:  # the machine has answered since: it knows best
-                    o = None
+                if o and o['at'] < asked and not (o.get('why') == 'stop' and s.get('status') == 'busy'
+                                                  and now - o['at'] < STOP_HOLDS):
+                    o = None  # the machine has answered since: it knows best
                 held = self.guard.held(mname, s.get('sid'))
                 s['held'] = held
                 hook = None
@@ -3245,16 +3294,18 @@ class App:
                 log('questions for a chat failed: ' + traceback.format_exc(limit=2))
             self.feat.reaper.asked(snap['machines'])
 
-    def _poll_soon(self, name, delay):
-        """Ask a machine for its list once, soon; pings that come together share one ask."""
+    def _poll_soon(self, name, delay, after=None):
+        """Ask a machine for its list once, soon; pings that come together share one ask. after: the names already
+        waiting for such an ask, when it isn't the usual quick one."""
+        waiting = self._polls if after is None else after
         with self.overlay_lock:
-            if name in self._polls:
+            if name in waiting:
                 return
-            self._polls.add(name)
+            waiting.add(name)
 
         def run():
             with self.overlay_lock:
-                self._polls.discard(name)
+                waiting.discard(name)
             try:
                 self.fleet.poll_one(name)
             except Exception:
@@ -3265,7 +3316,7 @@ class App:
             t.start()
         except RuntimeError:
             with self.overlay_lock:
-                self._polls.discard(name)
+                waiting.discard(name)
             log('Could not start an early poll.')
 
     # ---- iPhone widgets: a WidgetKit push when what they show changed
@@ -4624,9 +4675,9 @@ class App:
                                          if other.get('state') not in ('done', 'error') and (other.get('plan') or {}).get('in_turn')
                                          and other['plan']['req']['verb'] == 'resume'
                                          and self._chat_of(other['kind'], other['machine'], other['plan']) == (machine, req['sid'])]
-                # ACP skips _one_job, but a deferred send must yield here too.
-                if (kind == 'message' and not plan['after_changes'] and not plan.get('wait_awake')
-                        and any(t.get('personal') for t in plan.get('said', []))):
+                # ACP orders all immediate sends together, including voice. Otherwise
+                # deferred -> typed -> voice -> deferred can wait in a circle.
+                if kind == 'message' and not plan['after_changes'] and not plan.get('wait_awake'):
                     plan['passes'] = [key for key, other in self.jobs.items()
                                       if other.get('kind') == 'message' and other.get('state') not in ('done', 'error')
                                       and not other.get('cancel') and other['plan'].get('wait_awake')
@@ -5009,6 +5060,39 @@ class App:
             raise HttpError(507, 'Could not save the message.')
         return True
 
+    def _follow(self, jid, j, res):
+        """A chat gets a new id each time it is resumed. A message a person sent to the id before that, in the seconds
+        until the next list, is refused there before anything starts, with where the chat went (`moved`): it goes on to
+        that chat, as the same job. What Switchboard sends by itself stays refused."""
+        to, turns, was = res.get('moved'), j['plan'].get('said') or [], j['plan'].get('was') or []
+        old = [j['machine'], (j['plan'].get('req') or {}).get('sid')]
+        if (j['kind'] != 'message' or res.get('state') != 'error' or res.get('unclear') or j.get('cancel')
+                or res.get('unstarted') is not True or res.get('before_send') is not True
+                or not turns or not all(t.get('personal') or t.get('voice') for t in turns)
+                or not isinstance(to, dict) or to.get('machine') not in self.fleet.state
+                or not isinstance(to.get('sid'), str) or not SID_RE.fullmatch(to['sid'])
+                or [to['machine'], to['sid']] in [old, *was] or len(was) >= 8):
+            return False
+        name, sid = to['machine'], to['sid']
+        self.fleet.look(name)
+        with self.fleet.lock:
+            row = next((s for s in self.fleet.state[name].get('sessions') or [] if s.get('sid') == sid), None)
+        if (row.get('agent') or 'claude') != 'claude' if row else name != old[0]:
+            return False
+        with self.jobs_lock:
+            plan = self.jobs[jid]['plan']
+            plan.update(was=[*was, old], wait_idle=True)
+            plan.pop('tried_attach', None)
+            plan['req'].update(sid=sid, cut=False)
+            if row and not plan.get('changes'):  # as it runs now: the restart may have changed the model
+                flags, model, effort = self._runs_with(row)
+                plan['req'].update(flags=flags_mod.fit_perm(flags, self.ask_mode(name)), model=model, effort=effort)
+            self.jobs[jid].pop('go', None)
+        if not self._set(jid, machine=name, inner=None, inner_at=None, started=False, out=None, state='queued',
+                         step='waiting', wait_from=self.clock(), note='Waiting for the current reply.'):
+            raise HttpError(507, 'Could not save the message.')
+        return True
+
     def _drive(self, jid):
         while self._drive_once(jid):
             pass
@@ -5129,7 +5213,7 @@ class App:
                     res = self._watch(jid, name, inner, voice=True)
                 else:
                     res = self._watch(jid, name, inner)
-                if self._launch_raced(jid, j, res):
+                if self._launch_raced(jid, j, res) or self._follow(jid, j, res):
                     return True
             if j['kind'] == 'continue' and res.get('state') == 'done':
                 self._superseded(plan, name, res)
@@ -5155,7 +5239,7 @@ class App:
             j = dict(self.jobs[jid])
         try:
             res = self._watch(jid, j['machine'], j.get('inner') or self._landed(jid, j))
-            if self._launch_raced(jid, j, res):
+            if self._launch_raced(jid, j, res) or self._follow(jid, j, res):
                 return self._drive(jid)
             if j['kind'] == 'continue' and res.get('state') == 'done' and (j.get('plan') or {}).get('src'):
                 self._superseded(j['plan'], j['machine'], res)  # as _drive does: the old chat steps aside
@@ -5881,7 +5965,10 @@ class App:
         m = re.fullmatch(r'/api/transcript/([a-z0-9]+)/([0-9a-f-]{36})', path)
         if m:  # a chat as its messages, a slice at a time: ?before=<start> pages back, ?after=<end> asks for what is new
             name = self._machine(m.group(1))
-            if 'transcript' not in (self.fleet.state.get(name, {}).get('features') or []):
+            st = self.fleet.state.get(name, {})
+            if 'transcript' not in (st.get('features') or []):
+                if not st.get('updated'):  # not asked yet since this server started: the apps ask again, where a 409 ends it
+                    raise HttpError(503, f'{self._label(name)} has not answered yet.')
                 raise HttpError(409, f'Update Switchboard on {self._label(name)} to read its chats here.')
             req = {'verb': 'transcript', 'sid': m.group(2)}
             sub = (query or {}).get('subagent', [''])[0]
@@ -6243,7 +6330,13 @@ class App:
                 return self._submit(verb, name, {'req': req, 'wait_idle': True}, self._title(name, sid))
             if verb in ('resume', 'fresh', 'handoff'):
                 return self._submit(verb, name, {'req': req}, self._title(name, sid))
-            r = self._call(name, req)
+            held = verb == 'stop' and self.feat.subs.hold_reports(name, sid)
+            try:
+                r = self._call(name, req)
+            except HttpError as e:
+                if held and not getattr(e, 'maybe_delivered', False):
+                    self.feat.subs.hold_reports(name, sid, False, created=held)
+                raise
             if verb == 'stop' and isinstance(r, dict) and r.get('ok'):
                 self.fleet.mark_stopped(name, sid)  # off the board now, not at the next poll
                 self.bump()

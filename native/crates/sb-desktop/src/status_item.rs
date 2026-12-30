@@ -37,6 +37,18 @@ pub fn install(app: gpui::Entity<crate::AppState>, links: std::sync::mpsc::Recei
                         platform::show(Some(waiting(a, crate::AppState::now()).count()));
                     }
                 }
+                #[cfg(windows)]
+                if crate::alerts::ACTIVATE.swap(false, Ordering::Acquire) {
+                    cx.activate(true);
+                    for w in cx.windows() {
+                        let Some(board) = w.downcast::<crate::view::BoardView>() else { continue };
+                        let _ = board.update(cx, |v, window, _| {
+                            if v.solo.is_none() {
+                                window.activate_window();
+                            }
+                        });
+                    }
+                }
                 if let Some(key) = next_link(&links, app.read(cx).live) {
                     cx.activate(true);
                     crate::open_alert(&app, key, cx);

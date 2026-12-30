@@ -6,7 +6,7 @@ description: A chat shows as cold, or a message is held, although you answered i
 
 <p class="sb-meta">Last validated: Nov 23, 2026</p>
 
-A chat you answered a few minutes ago already sits in <span class="sb-pill cold">Gone cold</span>, or the
+A chat you answered a few minutes ago already sits in <span class="sb-pill cold">Cold</span>, or the
 message you sent to it was held as if the chat were cold. A cold chat is one Claude no longer keeps a ready copy
 of, so the next message reads the whole chat again.
 

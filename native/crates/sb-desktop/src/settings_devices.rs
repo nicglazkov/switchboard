@@ -196,6 +196,28 @@ struct Add {
 }
 
 impl Add {
+    // A network change must not mint another secret or extend this offer.
+    fn refresh_addresses(&mut self, node: &keys::NodeStatus) {
+        let Some(id) = node.id.as_ref() else { return };
+        let Some((base, label)) = self.offer.link.rsplit_once("&n=") else { return };
+        if node.role != keys::Role::Home
+            || !(label.starts_with("Home%20at%20") || label == "Home%20%28no%20address%29")
+            || !base.starts_with(&format!("switchboard://pair/1?h={id}&"))
+        {
+            return;
+        }
+        let current = keys::invitation_label(node.addrs.iter().filter_map(|a| a.parse().ok()))
+            .replace(' ', "%20")
+            .replace(':', "%3A")
+            .replace(',', "%2C")
+            .replace('(', "%28")
+            .replace(')', "%29");
+        if current != label {
+            self.offer.link = format!("{base}&n={current}");
+            self.qr = crate::qr::Qr::of(&self.offer.link);
+        }
+    }
+
     fn waiting(&self, now: f64) -> bool {
         self.paired.is_none() && keys::offer_left(&self.offer, now) > 0.
     }
@@ -514,6 +536,10 @@ impl SettingsView {
                     match view {
                         OfferView::Waiting(_) => {
                             if n.is_multiple_of(LIST_EVERY) {
+                                if let (Some(add), Some(node)) = (&mut v.dev.add, &v.app.read(cx).keys.node) {
+                                    add.refresh_addresses(node);
+                                }
+                                v.app.update(cx, |s, cx| s.load_keys(cx));
                                 v.devices_load(cx);
                             }
                             true
@@ -2029,6 +2055,22 @@ mod tests {
         assert_eq!(add.computer.as_deref(), Some("a"));
         assert!(add.observe(&list));
         assert!(add.computer.is_none());
+    }
+
+    #[test]
+    fn a_network_change_updates_the_same_invitation() {
+        let base = "switchboard://pair/1?h=abc&s=example";
+        let offer =
+            PairOffer { expires: 10., link: format!("{base}&n=Home%20%28no%20address%29"), ..Default::default() };
+        let mut add = Add { offer, qr: None, known: None, paired: None, computer: None };
+        let mut node = keys::read_status(&serde_json::json!({"role":"home","id":"abc","addrs":["10.0.0.1:1234"]}));
+        add.refresh_addresses(&node);
+        let first = add.qr.clone().unwrap();
+        node.addrs = vec!["10.0.0.2:1234".into()];
+        add.refresh_addresses(&node);
+        assert_ne!(first, add.qr.unwrap());
+        assert_eq!(add.offer.link, format!("{base}&n=Home%20at%2010.0.0.2%3A1234"));
+        assert_eq!(add.offer.expires, 10.);
     }
 
     #[test]

@@ -715,3 +715,7 @@ usage that will expire unused protects nothing.
 - 2026-12-29 (#180) The default voice call uses the selected chat for the work and the phone for speech. A local cue can
   answer right away while the chat works. The reader speaks sentences as they arrive. This records the design in use.
   We still need timings from real short and long chats before deciding whether to add a separate fast model by default.
+
+- 2026-12-29. Keep published history intact. Correct obsolete documentation links in the current files.
+  Preserve required license and attribution notices. Review any proposed change to older revisions separately
+  before agreeing to it. Keep the revision inventory out of public documents.

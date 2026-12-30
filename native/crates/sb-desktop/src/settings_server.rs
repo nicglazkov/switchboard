@@ -56,6 +56,8 @@ pub(super) struct Pane {
     old: bool,
     loading: bool,
     load_ticket: u64,
+    checked_sync: f64,
+    checked_offline: bool,
     offer: Option<Result<Option<ServerOffer>, String>>,
     checking: bool,
     /// An update or a restart was asked for at this time, and the page is watching for the server to come back.
@@ -65,12 +67,29 @@ pub(super) struct Pane {
     sending: bool,
     error: Option<String>,
     restart_armed: Option<f64>,
+    bundle_armed: Option<f64>,
+    bundle_note: Option<String>,
+    #[cfg(windows_kit)]
+    remove_armed: Option<f64>,
+    #[cfg(windows_kit)]
+    removal_note: Option<String>,
     logs: Option<Logs>,
     /// Bumped when the page closes or starts watching anew, so an older watch stops.
     watch: u64,
 }
 
 impl Pane {
+    fn lost_connection(&mut self, offline: bool) -> bool {
+        if !offline {
+            self.checked_offline = false;
+        }
+        offline && !self.checked_offline && !self.loading && !self.sending && self.waiting.is_none()
+    }
+
+    fn retry_after_sync(&self, synced: f64, connected: bool) -> bool {
+        connected && !self.loading && !self.old && synced > self.checked_sync && matches!(self.info, Some(Err(_)))
+    }
+
     fn finish_send(&mut self, section: super::Section) -> bool {
         self.sending = false;
         section == super::Section::Server
@@ -171,7 +190,19 @@ impl SettingsView {
         }
     }
 
+    pub(super) fn server_recovered(&mut self, cx: &mut Context<Self>) {
+        let app = self.app.read(cx);
+        if self.srv.lost_connection(app.error.is_some()) || self.srv.retry_after_sync(app.synced, app.error.is_none()) {
+            self.server_load(false, cx);
+        }
+    }
+
     pub(super) fn server_close(&mut self) {
+        #[cfg(windows_kit)]
+        {
+            self.srv.remove_armed = None;
+        }
+        self.srv.bundle_armed = None;
         self.srv.cancel_load();
         self.srv.watch += 1;
         self.srv.waiting = None;
@@ -183,6 +214,8 @@ impl SettingsView {
             return;
         }
         self.srv.loading = true;
+        self.srv.checked_sync = self.app.read(cx).synced;
+        self.srv.checked_offline = self.app.read(cx).error.is_some();
         let ticket = self.srv.load_ticket;
         let epoch = self.machine_home;
         let core = self.app.read(cx).page_core.clone();
@@ -197,6 +230,17 @@ impl SettingsView {
                 // An update already under way (started from this page before it was left, or from another device)
                 // is followed to its end, or its progress row would sit on one step.
                 let running = res.as_ref().is_ok_and(update_running);
+                if res.as_ref().is_ok_and(crate::home_update::checking) {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(POLL).await;
+                        let _ = this.update(cx, |v, cx| {
+                            if ticket == v.srv.load_ticket && epoch == v.app.read(cx).prefs_epoch && !v.srv.sending {
+                                v.server_load(false, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
                 v.srv.info = Some(res.map_err(|e| e.to_string()));
                 if running && v.srv.waiting.is_none() {
                     v.server_watch(Kind::Update, true, cx);
@@ -288,6 +332,88 @@ impl SettingsView {
                 v.server_load(false, cx);
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    fn bundle_update(&mut self, cx: &mut Context<Self>) {
+        let app = self.app.read(cx);
+        let Some(addr) = app.core.server().filter(|a| crate::state::installed_home(a)) else { return };
+        let Some(n) = app.keys.node.as_ref().filter(|n| crate::update::home_helper(n)) else { return };
+        let Some(id) = n.id.clone() else { return };
+        if self.srv.sending || app.updating_helper || self.machine_home != app.prefs_epoch {
+            return;
+        }
+        match super::arm_click(self.srv.bundle_armed, AppState::now()) {
+            super::ArmClick::Go => {}
+            super::ArmClick::Wait => return,
+            super::ArmClick::Arm => {
+                self.srv.bundle_armed = Some(AppState::now());
+                self.disarm_later(cx);
+                cx.notify();
+                return;
+            }
+        }
+        let node = app.node.clone();
+        let core = app.page_core.clone();
+        let epoch = app.prefs_epoch;
+        self.srv.bundle_armed = None;
+        self.srv.sending = true;
+        self.srv.error = None;
+        self.srv.bundle_note = Some("Updating this home computer…".into());
+        self.app.update(cx, |s, _| s.updating_helper = true);
+        let app = self.app.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let read = || core.server_info().map_err(|_| "Cannot reach the home server.");
+                    let mut info = read()?;
+                    let start = std::time::Instant::now();
+                    while crate::home_update::checking(&info) && start.elapsed() < Duration::from_secs(35) {
+                        std::thread::sleep(POLL);
+                        info = read()?;
+                    }
+                    crate::home_update::install(&info, &addr, &*node, &id)?;
+                    core.server_info()
+                        .ok()
+                        .filter(|i| {
+                            i.version == crate::home_update::VERSION
+                                && i.hub.running
+                                && i.hub.version == crate::home_update::VERSION
+                        })
+                        .ok_or("Check the server and hub after restart.")?;
+                    Ok::<_, &str>(())
+                })
+                .await;
+            let ok = result.is_ok();
+            app.update(cx, |s, cx| {
+                s.updating_helper = false;
+                s.check_computers(cx);
+                cx.notify();
+            });
+            let _ = this.update(cx, |v, cx| {
+                if epoch != v.app.read(cx).prefs_epoch {
+                    return;
+                }
+                v.srv.sending = false;
+                v.srv.bundle_note = None;
+                match result {
+                    Ok(()) => {
+                        v.srv.bundle_note =
+                            Some(format!("Installed server, hub, node and helper {}", crate::home_update::VERSION))
+                    }
+                    Err(e) => v.srv.error = Some(e.into()),
+                }
+                v.server_load(false, cx);
+                cx.notify();
+            });
+            // The first look is while the helper is still reconnecting, and would call it offline until the next one.
+            if ok {
+                cx.background_executor().timer(Duration::from_secs(10)).await;
+                app.update(cx, |s, cx| s.check_computers(cx));
+            }
         })
         .detach();
     }
@@ -417,18 +543,110 @@ impl SettingsView {
         .detach();
     }
 
+    #[cfg(windows_kit)]
+    fn remove_home(&mut self, cx: &mut Context<Self>) {
+        if self.srv.sending
+            || self.srv.loading
+            || self.srv.waiting.is_some()
+            || !self.app.read(cx).core.server().as_deref().is_some_and(crate::state::installed_home)
+            || self.machine_home != self.app.read(cx).prefs_epoch
+        {
+            return;
+        }
+        let now = AppState::now();
+        match super::arm_click(self.srv.remove_armed, now) {
+            super::ArmClick::Go => {}
+            super::ArmClick::Wait => return,
+            super::ArmClick::Arm => {
+                self.srv.remove_armed = Some(now);
+                self.disarm_later(cx);
+                cx.notify();
+                return;
+            }
+        }
+        self.srv.remove_armed = None;
+        self.srv.sending = true;
+        self.srv.removal_note = Some("Removing the home server on this PC…".into());
+        cx.notify();
+        let epoch = self.machine_home;
+        let app = self.app.clone();
+        cx.spawn(async move |this, cx| {
+            let ok = cx
+                .background_executor()
+                .spawn(async move {
+                    use sb_core::hostsetup::{Kit, Os};
+                    let Some(kit) = Kit::find() else { return false };
+                    let (program, args) = kit.command(Os::Windows, false);
+                    sb_core::quiet::command(program)
+                        .args(args)
+                        .args(["-Uninstall", "-DesktopRemoval"])
+                        .output()
+                        .is_ok_and(|out| out.status.success() && !sb_core::hostsetup::server_installed(Os::Windows))
+                })
+                .await;
+            if ok {
+                app.update(cx, |s, cx| {
+                    if epoch == s.prefs_epoch {
+                        s.removed_home(cx);
+                    }
+                });
+                return;
+            }
+            let _ = this.update(cx, |v, cx| {
+                if epoch != v.app.read(cx).prefs_epoch {
+                    return;
+                }
+                v.srv.sending = false;
+                v.srv.removal_note = Some(
+                    "Removal could not finish. Check for another installation in progress or files in use.".into(),
+                );
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     // ---------- the page ----------
 
     pub(super) fn server(&self, t: &Theme, cx: &Context<Self>) -> AnyElement {
         let now = AppState::now();
+        if self.app.read(cx).settings.home_removed {
+            return Self::head(
+                t,
+                "There is no home on this computer now",
+                "Settings and history are still here. Go to the board to set up this computer or join another home.",
+            )
+            .into_any_element();
+        }
         let addr = self.app.read(cx).core.server().unwrap_or_default();
         let sub = "The server runs on your home computer and connects your devices. Chats run on their own computers. \
                    Restarting the server briefly interrupts connections. Your chats normally keep running.";
         let page = div().child(Self::head(t, "Server", sub));
+        #[cfg(windows_kit)]
+        let page = page.when_some(self.srv.removal_note.clone(), |d, note| d.child(ui::wrap(note)));
         let info = match &self.srv.info {
             None => return page.child(ui::loading(t, "srv-loading", "Checking the server")).into_any_element(),
             Some(Err(_)) if self.srv.old => return page.child(self.server_old(t, &addr, cx)).into_any_element(),
             Some(Err(e)) => {
+                let app = self.app.read(cx);
+                if app.local_control().is_some() {
+                    let note = match app.home_start {
+                        Some(true) => "Starting Switchboard…",
+                        Some(false) => "Could not start Switchboard. Check the home installation and try again.",
+                        None => "This computer runs your home server. It is not responding.",
+                    };
+                    return page
+                        .child(ui::wrap(note))
+                        .child(ui::line_btn(t, "srv-start", 32.).child("Start Switchboard on this computer").on_click(
+                            cx.listener(|v, _: &ClickEvent, _, cx| v.app.update(cx, |s, cx| s.start_home(cx))),
+                        ))
+                        .child(
+                            ui::line_btn(t, "srv-retry", 32.)
+                                .child("Try again")
+                                .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.server_load(true, cx))),
+                        )
+                        .into_any_element();
+                }
                 return page
                     .child(self.server_banner(
                         t,
@@ -449,7 +667,12 @@ impl SettingsView {
             }
             Some(Ok(i)) => i,
         };
-        let mut page = page.child(self.server_status(t, info, &addr, now));
+        let mut page = page.child(self.server_updates(t, info, now, cx)).child(self.server_status(t, info, &addr, now));
+        if cfg!(target_os = "macos") && info.mode == "plain" && self.app.read(cx).local_control().is_some() {
+            page = page.child(ui::wrap(
+                "Start at login is off. After you restart this Mac, open Switchboard and click Start Switchboard.",
+            ));
+        }
         if info.mode == "windows" {
             let action = info.start_at_login.map(|on| {
                 let busy = self.srv.sending || self.srv.loading || self.srv.waiting.is_some();
@@ -466,7 +689,8 @@ impl SettingsView {
             });
             let login = match info.start_at_login {
                 Some(true) => "On. The server starts when you sign in. Turning this off leaves it running now.",
-                Some(false) => "Off. After signing in, start the server with switchboard.ps1 start.",
+                Some(false) => manual_start_hint(self.app.read(cx).local_control().is_some()),
+                None if crate::home_update::checking(info) => "Checking the sign-in tasks...",
                 None => "Could not confirm the sign-in tasks. Check Task Scheduler on this PC.",
             };
             page = page.child(Self::group(t, "Windows home computer", None, vec![
@@ -476,10 +700,32 @@ impl SettingsView {
                 Self::crow(t, "Local terminals", Some("Windows cannot always identify the program in a terminal. Switchboard asks before closing an open shell.".into()), None),
             ]));
         }
-        page.child(self.server_updates(t, info, now, cx))
-            .child(self.server_care(t, info, &addr, now, cx))
-            .child(Self::setup_again(t))
-            .into_any_element()
+        #[cfg(windows_kit)]
+        if info.mode == "windows"
+            && info.can_manage
+            && crate::state::installed_home(&addr)
+            && !update_running(info)
+            && !self.srv.sending
+            && self.srv.waiting.is_none()
+            && sb_core::hostsetup::server_installed(sb_core::hostsetup::Os::Windows)
+        {
+            let armed = self.srv.remove_armed.is_some_and(|at| now - at < super::ARM_FOR);
+            let remove = ui::line_btn(t, "remove-home", 32.)
+                .child(if armed { "Click again to remove" } else { "Remove home server" })
+                .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.remove_home(cx)))
+                .into_any_element();
+            page = page.child(Self::crow(
+                t,
+                "Remove the home server from this PC",
+                Some(
+                    "Disconnects devices and removes the server, downloads and local link. Finish active work first. \
+                      The app, helper, settings and history stay here."
+                        .into(),
+                ),
+                Some(remove),
+            ));
+        }
+        page.child(self.server_care(t, info, &addr, now, cx)).child(Self::setup_again(t)).into_any_element()
     }
 
     /// Setup, from its optional settings on, in the board window.
@@ -662,8 +908,29 @@ impl SettingsView {
         let up = i.update.as_ref();
         let running = up.is_some_and(|u| u.ok.is_none()) || self.srv.waiting.is_some_and(|(k, _)| k == Kind::Update);
         let mut rows: Vec<AnyElement> = vec![];
-        if running {
+        let app = self.app.read(cx);
+        if let Some(note) = &self.srv.bundle_note {
+            rows.push(ui::wrap(note.clone()).into_any_element());
+        }
+        if self.srv.sending && self.srv.bundle_note.is_some() {
+            // The progress note replaces the button until installation finishes.
+        } else if running {
             rows.push(self.server_progress(t, up, now));
+        } else if crate::home_update::offered(i)
+            && app.core.server().as_deref().is_some_and(crate::state::installed_home)
+            && app.keys.node.as_ref().is_some_and(crate::update::home_helper)
+        {
+            let armed = self.srv.bundle_armed.is_some_and(|at| now - at < super::ARM_FOR);
+            let button = ui::primary_btn(t, "srv-bundle", 32.)
+                .child(if armed { "Confirm update" } else { "Update this home computer" })
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.bundle_update(cx)));
+            rows.push(Self::crow(t, format!("Home {ver}, app {}", crate::home_update::VERSION),
+                Some(if ver == crate::home_update::VERSION {
+                    "Finish updating the helper and node. Chats and terminals may disconnect. Finish active work first."
+                } else {
+                    "Install the newer home software from this app. Chats and terminals may disconnect. Finish active work first."
+                }.into()),
+                Some(button.into_any_element())));
         } else if !i.can_manage {
             rows.push(Self::crow(t, format!("Version {ver}"), Some(i.why_not.clone().unwrap_or_default()), None));
             if i.mode != "windows" && i.mode != "checkout" {
@@ -1207,4 +1474,43 @@ fn a_home_change_discards_server_actions_and_pending_replies(cx: &mut gpui::Test
         assert!(v.srv.restart_armed.is_none() && v.srv.waiting.is_none() && !v.srv.loading);
     })
     .unwrap();
+}
+
+#[test]
+fn first_sync_after_failure_reloads_server_details() {
+    let mut pane = Pane { checked_sync: 20., info: Some(Err("offline".into())), ..Default::default() };
+    assert!(!pane.retry_after_sync(20., true));
+    assert!(!pane.retry_after_sync(21., false));
+    assert!(pane.retry_after_sync(21., true));
+    pane.loading = true;
+    assert!(!pane.retry_after_sync(21., true));
+    pane.loading = false;
+    pane.old = true;
+    assert!(!pane.retry_after_sync(21., true));
+}
+
+#[test]
+fn an_open_server_pane_checks_once_when_the_board_goes_offline() {
+    let mut pane = Pane::default();
+    assert!(!pane.lost_connection(false));
+    assert!(pane.lost_connection(true));
+    pane.checked_offline = true;
+    assert!(!pane.lost_connection(true));
+    assert!(!pane.lost_connection(false));
+    assert!(pane.lost_connection(true));
+}
+
+fn manual_start_hint(local: bool) -> &'static str {
+    if local {
+        "Off. After signing in, open Switchboard and click Start Switchboard on the board."
+    } else {
+        "Off. Turn on to start Switchboard automatically when you sign in."
+    }
+}
+
+#[test]
+fn manual_start_points_to_the_local_button_only() {
+    assert!(manual_start_hint(true).contains("Start Switchboard"));
+    assert!(!manual_start_hint(false).contains("Start Switchboard"));
+    assert!(!manual_start_hint(true).contains(".ps1"));
 }

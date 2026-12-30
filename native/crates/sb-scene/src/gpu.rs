@@ -205,6 +205,12 @@ pub fn find_chip() {
     let _ = std::panic::catch_unwind(|| chip().map(drop));
 }
 
+// The live scene often comes out scrambled on Apple's virtual Metal device.
+// Keep the normal still-picture path there, even when the adapter reports hardware acceleration.
+fn needs_still(backend: wgpu::Backend, name: &str) -> bool {
+    backend == wgpu::Backend::Metal && name.starts_with("Apple Paravirtual")
+}
+
 /// Whether this computer has a graphics chip the scene can use. A software one is far too slow (157 ms a frame).
 fn adapter(software: bool) -> Result<wgpu::Adapter, Why> {
     // Kept until the program ends. It holds the driver's library and no graphics memory. NVIDIA's Linux driver can only be
@@ -226,6 +232,9 @@ fn adapter(software: bool) -> Result<wgpu::Adapter, Why> {
     }))
     .map_err(|e| Why::NoChip(e.to_string()))?;
     let info = got.get_info();
+    if needs_still(info.backend, &info.name) {
+        return Err(Why::NoChip(format!("{} uses still pictures", info.name)));
+    }
     if info.device_type == wgpu::DeviceType::Cpu && !software {
         return Err(Why::NoChip(format!("{} draws on the processor", info.name)));
     }
@@ -1010,6 +1019,15 @@ fn done<T>(t: std::thread::ScopedJoinHandle<'_, T>) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_virtual_apple_metal_uses_stills() {
+        use wgpu::Backend::{Metal, Vulkan};
+        assert!(needs_still(Metal, "Apple Paravirtual device"));
+        assert!(!needs_still(Metal, "Apple M4 Pro"));
+        assert!(!needs_still(Metal, "AMD Radeon Pro 5500M"));
+        assert!(!needs_still(Vulkan, "Apple Paravirtual device"));
+    }
 
     #[test]
     fn half_floats() {

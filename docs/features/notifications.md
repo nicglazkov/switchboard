@@ -7,8 +7,7 @@ description: The notifications Switchboard sends, on the desktop and on the iPho
 <p class="sb-meta">Last validated: Nov 22, 2026</p>
 
 !!! note ""
-    Phone notifications exist only for the iPhone app, which you can't download today. There are none for
-    Android.
+    Phone notifications require the [iPhone app](../apps.md#iphone). Android has no phone notifications.
 
 Notifications tell you that a chat needs you when you aren't looking at the board, the app's main view of every
 chat. This page lists each notification, when it fires, and how to turn it off.

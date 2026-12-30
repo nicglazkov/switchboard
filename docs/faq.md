@@ -48,17 +48,11 @@ else can reach the board. See [Install Switchboard](install.md).
 
 ### Can the home computer run Windows?
 
-Yes, when you install it from the server kit, which carries the hub, the part that runs terminals and adds
-computers with a code. From a plain copy of the repository there is no hub, so no terminals, and computers are
-added over ssh only. Either way it can't update itself from the app. See
-[Install Switchboard](install.md#a-windows-server).
+Yes. Windows Setup includes the home server and hub. See [Quickstart](quickstart.md).
 
 ### Does it work away from home?
 
-Yes, in one of two ways. A device that connects by address needs a VPN (virtual private network), such as
-Tailscale, on the home computer and on the device. A computer or phone paired with a device key reaches the home
-computer from any network with no VPN. The server installer turns on device keys after a fresh home computer links itself. Updates keep your choice. See
-[Install Switchboard](install.md#away-from-home).
+Yes. Use [Tailscale or a relay](install.md#away-from-home). Connections by address need a VPN such as Tailscale.
 
 ### Do I have to keep the app open?
 
@@ -136,9 +130,7 @@ No. Switchboard runs on your own computers and has no account.
 
 ### Is there an iPhone or Android app?
 
-Not one you can download. An iPhone app exists, but it isn't on the App Store or TestFlight. An Android app is
-being written, and there is nothing to install. See [The apps](apps.md#iphone) and
-[Pair a phone](features/pair-a-phone.md).
+Check [iPhone availability](apps.md#iphone) or [Android availability](apps.md#android). If you have the app, see [Pair a phone](features/pair-a-phone.md).
 
 ### How do I update Switchboard?
 

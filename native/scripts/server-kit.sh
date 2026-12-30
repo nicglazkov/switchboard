@@ -2,7 +2,7 @@
 # Lays out the server kit the desktop app carries, for "Run the server on this computer" (sb-core/src/hostsetup.rs):
 # the server, the agent and the installer, in the repository's own layout, so install-server.sh finds them two
 # folders up from itself, plus the hub and the node binary for Add a machine when the build made them.
-#   server-kit.sh <repo root> <kit dir> [hub binary] [node binary]
+#   server-kit.sh <repo root> <kit dir> [hub binary] [node binary] [windows]
 # On a Mac the kit goes in Switchboard.app/Contents/Resources/server-kit (scripts/remote/mac-build.sh).
 # The hub and node go in <kit>/native/dist/ as switchboard-hub-<os> and switchboard-node-<os>, where install-server.sh
 # looks for them. Without a hub the app runs the installer with --no-hub and says what that leaves out.
@@ -33,7 +33,11 @@ trap 'rm -rf -- "${stage:?}"' EXIT
 KIT=$stage/kit
 mkdir -p "$KIT/agent" "$KIT/scripts/install" "$KIT/native/dist"
 # The server without caches, everything else as it is in the repository.
-( cd "$SRC" && tar -cf - --exclude '__pycache__' --exclude '*.pyc' server ) | ( cd "$KIT" && tar -xf - )
+( cd "$SRC" && tar -cf - --exclude '__pycache__' --exclude '*.pyc' --exclude server/vendor server ) | ( cd "$KIT" && tar -xf - )
+# Pass --no-vendor as argument six only for offline test kits.
+if [ "${6:-}" != --no-vendor ]; then
+  python3 "$(dirname "$0")/kit_vendor.py" "$KIT/server/vendor" --extract
+fi
 cp "$SRC/agent/sb.py" "$KIT/agent/sb.py"
 mkdir -p "$KIT/native/crates/sb-core/src/term"
 cp "$SRC/native/crates/sb-core/src/term/schemes.json" "$KIT/native/crates/sb-core/src/term/schemes.json"
@@ -63,7 +67,8 @@ if [ -n "${SB_UPDATE_PUBKEY:-}" ]; then
   if [ -n "${SB_UPDATE_PUBKEY_NEXT:-}" ]; then printf '%s\n' "$SB_UPDATE_PUBKEY_NEXT" >> "$KIT/server/update.pub"; fi
 fi
 PYS=""
-if [ -f "$SRC/python/SHA256SUMS" ]; then
+# Windows stages the pinned archive separately after this script, even on a Mac build host.
+if [ "${5:-}" != windows ] && [ -f "$SRC/python/SHA256SUMS" ]; then
   for a in "$SRC"/python/python-"$OSN"-*.tar.gz; do
     [ -f "$a" ] || continue
     n=$(basename "$a"); k=${n#python-}; k=${k%.tar.gz}
@@ -82,6 +87,9 @@ if [ -f "$SRC/python/SHA256SUMS" ]; then
   done
   # (the app shows this version before it installs: sb-core/src/hostsetup.rs)
   if [ -n "$PYS" ] && [ -f "$SRC/python/VERSION" ]; then cp "$SRC/python/VERSION" "$KIT/python/VERSION"; fi
+fi
+if [ "${5:-}" = windows ]; then
+  cp "$SRC/scripts/install/"{install-server,switchboard}.ps1 "$KIT/scripts/install/"
 fi
 for f in fetch-python.sh python-pins.txt; do
   if [ -f "$SRC/scripts/install/$f" ]; then cp "$SRC/scripts/install/$f" "$KIT/scripts/install/$f"; fi

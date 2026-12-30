@@ -337,9 +337,12 @@ class HttpTest(unittest.TestCase):
 
     def test_a_chat_as_messages_needs_an_agent_that_reads_them(self):
         sid = '11111111-2222-3333-4444-555555555555'
-        self.assertEqual(self.req(f'/api/transcript/desk/{sid}')[0], 409)
         st = self.app.fleet.state['desk']
         had = st.get('features')
+        with unittest.mock.patch.dict(st, updated=1000.0):
+            self.assertEqual(self.req(f'/api/transcript/desk/{sid}')[0], 409)
+        with unittest.mock.patch.dict(st, updated=None):  # just after a start nothing is known of the computer: ask again
+            self.assertEqual(self.req(f'/api/transcript/desk/{sid}')[0], 503)
         st['features'] = ['transcript']
         try:
             echo = lambda q: json.loads(self.req(f'/api/transcript/desk/{sid}' + q)[1])['echo']

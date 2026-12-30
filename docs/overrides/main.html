@@ -18,3 +18,20 @@
   <meta name="twitter:description" content="{{ description }}">
   <meta name="twitter:image" content="{{ config.site_url }}assets/social.png">
 {% endblock %}
+
+{% block site_meta %}
+  {# Keep standard and social descriptions in sync for guides covering multiple agents. #}
+  {% set summaries = {
+    'board.md': 'Find chats by computer and see which ones need an answer.',
+    'terminals.md': 'Open chat terminals and shells side by side in Switchboard.',
+    'features/start-a-chat.md': 'Choose a computer, folder, agent and model for a new chat.',
+    'features/answer-from-the-board.md': 'Reply to a waiting chat from its card on the board.',
+    'features/tidy-up.md': 'Put idle chats to sleep and choose which ones stay running.',
+    'concepts/chat-states.md': 'Learn what each chat state means and when it changes.',
+    'concepts/what-is-switchboard.md': config.site_description
+  } %}
+  {% if page and page.file and page.file.src_uri in summaries %}
+    {% set _ = page.meta.update(description=summaries[page.file.src_uri]) %}
+  {% endif %}
+  {{ super() }}
+{% endblock %}

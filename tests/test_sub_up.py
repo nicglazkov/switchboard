@@ -94,6 +94,70 @@ class UpwardBase(Base):
 
 
 class UpwardDeliveryTest(UpwardBase):
+    def test_failed_stop_cannot_undo_a_later_stop(self):
+        subs = self.app.feat.subs
+        first = subs.hold_reports('desk', FROM)
+        self.clk.step(1)
+        subs.hold_reports('desk', FROM)
+        subs.hold_reports('desk', FROM, False, created=first)
+        self.assertTrue(subs._reports_held(subchats.ck('desk', FROM), {}))
+
+    def test_app_stop_survives_restart_until_resume(self):
+        _, child = self.spawn()
+        self.app.post('/api/subchats/tell_parent', {'from': {'machine': 'desk', 'sid': child},
+                      'text': 'Review complete', 'id': 'tp-stop-123'})
+        target = dict(machine='desk', sid=FROM)
+        self.assertTrue(self.app.post('/api/action', dict(target, verb='stop', when='now'))['ok'])
+        self.f.chat(FROM).update(status='stopped', state='done')
+        self.flush(3600)
+        self.make(self.f, self.state, self.clk)
+        self.app.feat.subs.up_job_done('older', dict(kind='resume', machine='desk', state='done',
+                                                    created=self.clk() - 4000, plan={'req': {'sid': FROM}}))
+        self.flush()
+        self.assertEqual(sent_messages(self.f), [])
+        self.assertTrue(self.app.post('/api/action', dict(target, verb='resume'))['ok'])
+        self.flush()
+        self.f.chat(FROM).update(status='idle')
+        self.flush()
+        self.assertEqual(len(sent_messages(self.f)), 1)
+
+    def test_auto_sleep_while_blocked_is_still_wakeable(self):
+        _, child = self.spawn()
+        self.f.chat(FROM).update(status='stopped', state='stopped', auto_sleep=True)
+        self.app.post('/api/subchats/tell_parent', {'from': {'machine': 'desk', 'sid': child},
+                      'text': 'Review complete', 'id': 'tp-sleep-123'})
+        self.flush()
+        self.assertEqual(len(sent_messages(self.f)), 1)
+
+    def test_stopped_parent_keeps_late_reports_until_manual_send(self):
+        _, child = self.spawn()
+        self.f.chat(child).update(status='idle')
+        self.f.reports[child] = {'text': 'Result: late review', 'at': self.clk(), 'open': False}
+        self.poll_all()
+        self.flush(7200)
+        self.f.chat(FROM).update(status='stopped', state='stopped', kind='background')
+        self.flush()
+        self.assertEqual(sent_messages(self.f), [])
+        self.app.message(dict(machine='desk', sid=FROM, text='Continue', id='manual-123'), 'ios', None)
+        self.flush()
+        self.assertEqual(sent_messages(self.f), [('resume', 'Continue')])
+        self.f.chat(FROM).update(status='idle', state='running')
+        self.flush()
+        self.flush()
+        self.assertEqual(len(sent_messages(self.f)), 2)
+        self.assertIn('late review', sent_messages(self.f)[1][1])
+
+    def test_second_batch_waits_for_replacement_to_appear(self):
+        _, child = self.spawn()
+        self.f.chat(FROM).update(status='stopped')
+        self.f.fate['job'] = dict(state='done', sid=OTHER)
+        for n in range(2):
+            self.app.post('/api/subchats/tell_parent', {'from': {'machine': 'desk', 'sid': child},
+                          'text': str(n) * 12000, 'id': 'tp-batch-%d' % n})
+        self.flush()
+        self.flush()
+        self.assertEqual(len(sent_messages(self.f)), 1)
+
     def test_tell_parent_delivers_marked_message_to_idle_parent_and_refuses_top_level(self):
         did, csid = self.spawn(name='Review helper')
         self.f.chat(FROM).update(status='idle')

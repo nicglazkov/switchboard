@@ -114,12 +114,7 @@ if [ "$PYTHON" = 1 ]; then
 fi
 if [ "$VENDOR" = 1 ]; then
   WHEELS=$(mktemp -d)
-  if ! python3 -m pip download -q --no-deps --only-binary=:all: --platform any --python-version 3.9 -d "$WHEELS" \
-      zeroconf==0.39.4 ifaddr==0.2.0 async-timeout==5.0.1 >/dev/null 2>&1; then
-    echo "pack-server-kit.sh: could not download python-zeroconf (offline?); the kit is made without server/vendor" >&2
-    rm -rf "$WHEELS"
-    WHEELS=""
-  fi
+  python3 "$REPO/native/scripts/kit_vendor.py" "$WHEELS"
 fi
 
 # Python's tarfile makes the same archive on macOS and Linux: sorted names, one time stamp, no owners.

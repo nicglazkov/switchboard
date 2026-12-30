@@ -516,6 +516,23 @@ class AgyServerTest(unittest.TestCase):
     def send(self, app, text='more', mid='message-1', **kw):
         return app.post('/api/message', dict({'machine': 'desk', 'sid': SID, 'text': text, 'id': mid}, **kw))['job']
 
+    def test_voice_then_typing_do_not_cycle_behind_a_deferred_acp_turn(self):
+        app = self.app()
+        app._drive = lambda jid: None  # inspect the order before any helper call
+        self.m.features.extend(['wait_awake', 'acp_wait_awake'])
+        self.m.row['status'] = 'busy'
+        app.fleet.poll()
+        body = dict(machine='desk', sid=SID, text='Later', id='message-a', wake=False, when='idle')
+        ua = 'Mozilla/5.0 SwitchboardApp/1'
+        later = app.post('/api/message', body, ua)['job']
+        voice = app.post('/api/message', dict(body, text='First', id='message-b', wake=True, voice=True), ua)['job']
+        typed = app.post('/api/message', dict(body, text='Second', id='message-c', wake=True), ua)['job']
+        self.assertEqual(app.jobs[later]['plan']['after_messages'], [voice, typed])
+        app.sleep = lambda _: self.fail('an immediate send waited for the deferred message')
+        app._in_turn(voice)
+        app.jobs[voice]['state'] = 'done'
+        app._in_turn(typed)
+
     def test_an_ordinary_send_passes_a_deferred_acp_turn(self):
         app = self.app()
         self.m.features.extend(['wait_awake', 'acp_wait_awake'])

@@ -169,6 +169,7 @@ pub struct Forward {
 /// The node's `GET /status`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct NodeStatus {
+    pub version: Option<String>,
     pub keys: bool,
     pub role: Role,
     /// This computer's name in the list of computers.
@@ -503,6 +504,7 @@ pub fn read_status(v: &Value) -> NodeStatus {
         .collect();
     let row = v.get("relay").filter(|r| r.is_object());
     NodeStatus {
+        version: text(v, "version"),
         keys,
         role,
         machine: text(v, "machine"),
@@ -1252,6 +1254,55 @@ pub fn relay_input(typed: &str) -> Result<String, String> {
         return Err("Enter a relay address such as https://relay.example.com.".into());
     }
     Ok(url)
+}
+
+fn allowed_invitation_address(a: &std::net::SocketAddrV4) -> bool {
+    let ip = *a.ip();
+    a.port() != 0
+        && (ip.is_private() || matches!(ip.octets(), [100, 64..=127, _, _]) || ip == std::net::Ipv4Addr::LOCALHOST)
+}
+
+/// Old v1 readers reject extra fields and may display the optional label. Keep its
+/// 64-character limit. The authenticated welcome supplies the actual home name.
+pub fn invitation_label(addrs: impl IntoIterator<Item = std::net::SocketAddr>) -> String {
+    let mut entries = Vec::new();
+    for addr in addrs {
+        let std::net::SocketAddr::V4(a) = addr else { continue };
+        let ip = *a.ip();
+        let tail = matches!(ip.octets(), [100, 64..=127, _, _]);
+        if allowed_invitation_address(&a) {
+            entries.push((ip.is_loopback(), !tail, a));
+        }
+    }
+    entries.sort_unstable();
+    entries.dedup();
+    let mut label = String::new();
+    for (_, _, a) in entries.into_iter().take(3) {
+        let next = if label.is_empty() { format!("Home at {a}") } else { format!("{label}, {a}") };
+        if next.len() <= 64 {
+            label = next;
+        }
+    }
+    if label.is_empty() { "Home (no address)".into() } else { label }
+}
+
+pub fn invitation_addresses(label: &str) -> Vec<std::net::SocketAddr> {
+    let Some(raw) = label.strip_prefix("Home at ") else { return vec![] };
+    if label.len() > 64 {
+        return vec![];
+    }
+    let mut addresses = Vec::new();
+    for part in raw.split(", ") {
+        if addresses.len() == 3 || part.len() > 21 {
+            return vec![];
+        }
+        let Ok(a) = part.parse::<std::net::SocketAddrV4>() else { return vec![] };
+        if !allowed_invitation_address(&a) || addresses.contains(&std::net::SocketAddr::V4(a)) {
+            return vec![];
+        }
+        addresses.push(std::net::SocketAddr::V4(a));
+    }
+    addresses
 }
 
 /// The address a computer on the same network would type for this home computer: the first that is not this
@@ -3343,5 +3394,29 @@ mod tests {
         assert_eq!(moving(&Readiness { keys: Mode::Off, ..Default::default() }, NOW), None);
         assert!(CLOSE_EXPLAINS.contains("Only paired devices"));
         assert!(CLOSE_BY_HAND.contains("switchboard keys only") && !CLOSE_BY_HAND.contains("server.json"));
+    }
+
+    #[test]
+    fn invitation_addresses_are_bounded_and_private() {
+        let routes = ["10.0.0.1:1234", "100.64.0.1:4321", "10.0.0.2:1234", "10.0.0.3:1234"];
+        let label = invitation_label(routes.map(|a| a.parse().unwrap()));
+        let read = invitation_addresses(&label);
+        assert_eq!(read.len(), 3);
+        assert_eq!(read[0].to_string(), routes[1]);
+        let reversed = format!("Home at {}, {}, {}", read[2], read[1], read[0]);
+        assert_eq!(invitation_addresses(&reversed), [read[2], read[1], read[0]]);
+        for bad in [
+            "Studio",
+            "Home at host.invalid:1234",
+            "Home at 0.0.0.0:1",
+            "Home at 255.255.255.255:1",
+            "Home at 203.0.113.1:53",
+            "Home at 10.0.0.1:0",
+            "Home at 10.0.0.1:65536",
+            "Home at 10.0.0.1:1, 10.0.0.1:1",
+            "Home at 10.0.0.1:1, 10.0.0.2:1, 10.0.0.3:1, 10.0.0.4:1",
+        ] {
+            assert!(invitation_addresses(bad).is_empty());
+        }
     }
 }

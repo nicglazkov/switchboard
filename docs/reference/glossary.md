@@ -123,9 +123,9 @@ a **5-hour cap** can warn you before it fills.
 
 A floating sheet is a terminal shown over the board, not in a tab or a window of its own.
 
-## Cache expired {#gone-cold}
+## Cold column {#gone-cold}
 
-**Cache expired** (formerly **Gone cold**) is the board's column for quiet chats that are cold and large, 150k tokens
+**Cold** is the board's column for quiet chats that are cold and large, 150k tokens
 or more. A reply to one of them reads all of it again.
 
 ## Guard
@@ -299,9 +299,9 @@ in** this folder the first time, the same question Claude Code itself would ask.
 A chat is warm while its cache lasts. A reply to a warm chat is cheap, because Claude reads the chat from the
 cache.
 
-## Warm now
+## Warm column {#warm-now}
 
-**Warm now** is the board's column for quiet chats whose cache is still warm. The one about to go cold comes
+**Warm** is the board's column for quiet chats whose cache is still warm. The one about to go cold comes
 first.
 
 ## Weekly limit

@@ -687,10 +687,24 @@ pub async fn requests_ended(most: Duration) {
     }
 }
 
+// Same as FAST_BOOT in sb.py. Older scripts have no delimiter and run in full.
+pub const RPC_BOOT: &str = "import sys,os; sys.argv=sys.argv[1:]; __file__=os.path.abspath(sys.argv[0]); os.path.isfile(__file__) or sys.exit(); _source=open(__file__,'rb').read(); exec(compile(_source.partition(b'# end switchboard boot v1')[0],__file__,'exec'))";
+
+pub fn rpc_argv(cfg: &NodeConfig) -> Vec<String> {
+    let sb = cfg.sb();
+    let mut args = vec![cfg.python()];
+    if sb.ends_with(".py") {
+        args.extend(["-I".into(), "-c".into(), RPC_BOOT.into()]);
+    }
+    args.extend([sb, "rpc".into()]);
+    args
+}
+
 async fn rpc_capped(cfg: &NodeConfig, req: &Value, timeout: u64, output_max: usize) -> Value {
     let _running = Running::one(); // (first, so it is dropped after the child, which is stopped when it is dropped)
-    let mut cmd = tokio::process::Command::new(cfg.python());
-    cmd.arg(cfg.sb()).arg("rpc").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    let argv = rpc_argv(cfg);
+    let mut cmd = tokio::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     cmd.env_remove("SSH_ORIGINAL_COMMAND").current_dir(crate::home());
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: never flash a console on the desktop
@@ -1026,7 +1040,7 @@ async fn open_term(
         say_and_exit("Switchboard: that isn't a background session id.\r\n".into(), 2);
         return None;
     }
-    let argv = vec![cfg.python(), cfg.sb(), "rpc".into()];
+    let argv = crate::link::rpc_argv(cfg);
     let env = vec![
         ("SSH_ORIGINAL_COMMAND".to_string(), format!("term {bg}")),
         ("TERM".to_string(), "xterm-256color".to_string()),

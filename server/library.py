@@ -219,7 +219,7 @@ class Library:
         elif status == durable.RECOVERED:
             log('library: library.json could not be read, so its last good copy is in use')
         elif status == durable.BROKEN:
-            log("library: library.json could not be read and has no good copy, so no machine's tools are touched")
+            log("library: library.json could not be read and has no good copy, so no computer's tools are touched")
         if d is None:
             d = {}
         d['tools'] = d.get('tools') if isinstance(d.get('tools'), dict) else {}

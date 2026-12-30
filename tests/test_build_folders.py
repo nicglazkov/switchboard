@@ -1,6 +1,6 @@
 """native/scripts/remote-dir.sh: the check before a build or deploy script empties a folder on another computer. The
 "other computer" is a throwaway home folder: a stand-in `ssh` runs the commands there, and rsync goes through it."""
-import os, shutil, subprocess, sys, unittest
+import hashlib, os, shutil, signal, subprocess, sys, unittest
 from pathlib import Path
 from tempfile import mkdtemp
 
@@ -241,7 +241,12 @@ printf "$FAKE_APP" > "build/ddev/Build/Products/$2-iphoneos/Switchboard.app/Swit
         self.tool('ssh', '#!/bin/sh\necho "$*" >> "$FAKE_LOG"\ncase "$*" in *Write-Output*) echo "C:/Users/you" ;; '
                          '*-File*) cat > "$FAKE_LOG.stdin"; exit 1 ;; esac\n')
         self.tool('tar', '#!/bin/sh\nexit 0\n')
-        self.run_it('bash', ROOT / 'native/scripts/build-windows.sh', SB_WIN_SIGN_PASSWORD="it's-a-secret",
+        # The build downloads Python first: a small file under pins of its own, so this needs no internet.
+        self.tool('curl', '#!/bin/sh\nwhile [ $# -gt 0 ] && [ "$1" != -o ]; do shift; done\n[ $# -gt 0 ] || exit 1\necho python > "$2"\n')
+        self.tool('python3', f'#!/bin/sh\ncase "$1" in *kit_vendor.py) exit 0 ;; esac\nexec "{sys.executable}" "$@"\n')
+        pins = self.tmp / 'pins.txt'
+        pins.write_text(f"release 1\nversion 3\nbase http://192.0.2.10\nwindows-x86_64 {hashlib.sha256(b'python' + bytes([10])).hexdigest()} a.tar.gz\n")
+        self.run_it('bash', ROOT / 'native/scripts/build-windows.sh', SWITCHBOARD_PYTHON_PINS=pins, SB_WIN_SIGN_PASSWORD="it's-a-secret",
                     SB_WIN_SIGN_CERT="C:/it's.pfx")
         import base64
         log = self.log.read_text()
@@ -273,7 +278,7 @@ printf "$FAKE_APP" > "build/ddev/Build/Products/$2-iphoneos/Switchboard.app/Swit
         (kit / 'scripts/install').mkdir(parents=True)
         old = kit / 'scripts/install/install-server.sh'
         old.write_text('previous')
-        code, out = self.run_it('bash', ROOT / 'native/scripts/server-kit.sh', ROOT, kit,
+        code, out = self.run_it('bash', ROOT / 'native/scripts/server-kit.sh', ROOT, kit, '', '', '', '--no-vendor',
                                 SB_UPDATE_PUBKEY='invalid')
         self.assertNotEqual(code, 0, out)
         self.assertIn('Invalid update public key', out)
@@ -302,7 +307,7 @@ server_backup_step() {""" + function + "\n}\nserver_backup_step"
         self.assertNotEqual(code, 0, out)
         self.assertTrue((self.home / 'Documents/thesis.txt').exists())
         for _ in range(2):  # new, and then over the one it made
-            code, out = self.run_it('bash', ROOT / 'native/scripts/server-kit.sh', ROOT, self.tmp / 'kit')
+            code, out = self.run_it('bash', ROOT / 'native/scripts/server-kit.sh', ROOT, self.tmp / 'kit', '', '', '', '--no-vendor')
             self.assertEqual(code, 0, out)
 
     def sign(self, exit_code=0, start=0):
@@ -396,6 +401,10 @@ while [ $# -gt 1 ]; do case "$1" in *:*) cp "$FAKE_HOME/${1#*:}" "$last" ;; *) c
         self.assertNotEqual(code, 0, out)
         self.assertIn('the build Mac stopped answering', out)
         self.assertIn('launchctl bootout', out)
+        try:  # its job must not outlive the stand-in for launchctl
+            os.killpg(int(Path(f'{self.log}.job').read_text().split()[1]), signal.SIGKILL)
+        except (OSError, IndexError):
+            pass
 
 
 if __name__ == '__main__':

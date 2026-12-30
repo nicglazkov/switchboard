@@ -156,3 +156,16 @@ An app that can follow replies requests `after=<end>&follow=1` for that computer
 Use `scripts/checks/live.py --issue 232` with an explicit test computer, home origin and agent. Start with `--dry-run`. A live run needs approval and uses plan allowance. Repeat for Claude and Codex on Wi-Fi and through a confirmed relay. Record route, client, OS, CLI version, sample count, median, maximum and working_at_first_text. The timer includes dispatch, board reads and polling. It measures time to first readable text. It cannot establish when a word appeared on screen. For that, separately compare a recorded synthetic reply against the visible app. Drop the connection in the middle, then compare the whole reply with the final transcript.
 
 Run the adapter inventory check after changing a control. Repeat the same synthetic start, message, question, denial, stop, resume and history checks with one capability removed at a time. Recheck the client against the actual server response. Keep a disabled choice unavailable and explain the missing support without choosing a replacement account.
+
+## Client checks for 0.9.56
+
+Source review on 2026-12-29. The runtime table above describes the maximum controls. Check the actual reply again when the computer reconnects. Test with a missing row, an empty row and a row that lacks only the action under review. Keep the same account and model throughout each trial.
+
+| Surface | What the source establishes | What needs an independent check |
+|---|---|---|
+| Desktop | The action menu reads per-agent controls. A supported terminal can show the agent's own prompts. | Compare enabled actions to the helper reply, including after an upgrade. |
+| iPhone and Android | Both can change views for terminal-backed chats, submit messages and open supported question cards. Android can start a child with the selected agent's defaults. | Compare keyboard and touch, one-turn effort, file upload, spoken interruption and recovery after backgrounding. |
+| CLI | Each adapter launches or contacts its own runtime. A model's name alone does not select the runtime, sandbox or context size. | Record the actual CLI version, model, context report, permissions, plan class and the available tools. |
+| Managed deployment | A personal home configuration supplies no evidence of company policy support. | Verify user roles, audit records, retention, tool restrictions and denied operations in a separately approved environment. |
+
+For each browser case record the browser product and version, extension and connector versions, execution location, selected profile, allowed tab, denied site, login state, approval owner and observed fallback. Use disposable pages and record only synthetic results. Test the native ChatGPT experience separately from the Claude extension and the Codex bridge. A working bridge says nothing about native browser tools. Record the official source and date checked for each plan claim. All three live comparisons remain open.

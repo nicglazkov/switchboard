@@ -35,7 +35,7 @@ Claude keeps a ready copy of a recent chat, called the cache, for 5 minutes or 1
 - A cold chat's cache has run out. Your next message makes Claude read most of the chat again in full.
 
 On [the board](board.md), the app's main view of every chat, a warm chat sits in
-<span class="sb-pill warm">Warm now</span> and counts down. A cold chat of 150k tokens or more moves to
+<span class="sb-pill warm">Warm</span> and counts down. A cold chat of 150k tokens or more moves to
 <span class="sb-pill cold">Cache expired</span>.
 
 How much going cold matters depends on the size of the chat:

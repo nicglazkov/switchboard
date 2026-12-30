@@ -182,6 +182,16 @@ impl Drop for LinkGuard {
     }
 }
 
+// A plain Windows launch must also work during setup, before chat links
+// can be processed. This internal request is never a public session URL.
+#[cfg(any(windows, test))]
+pub static ACTIVATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(windows, test))]
+pub fn try_activate(port_file: &Path, args: &[String]) -> bool {
+    args.is_empty() && forward(port_file, "activate")
+}
+
 /// Forward a `switchboard://session/...` URL to an already-running desktop instance on loopback (#208).
 /// Returns true only when the running instance verified our token and acknowledged the handoff.
 #[cfg_attr(target_os = "macos", allow(dead_code))] // (macOS hands links to the app that runs already)
@@ -189,6 +199,10 @@ pub fn try_forward_link(port_file: &Path, url: &str) -> bool {
     if session_link(url).is_none() {
         return false;
     }
+    forward(port_file, url)
+}
+
+fn forward(port_file: &Path, url: &str) -> bool {
     let Ok(raw) = std::fs::read_to_string(port_file) else {
         return false;
     };
@@ -278,6 +292,12 @@ pub fn start_link_listener(port_file: PathBuf, tx: Sender<String>) -> Option<Lin
                 if tok != want {
                     continue;
                 }
+                #[cfg(any(windows, test))]
+                if url == "activate" {
+                    ACTIVATE.store(true, std::sync::atomic::Ordering::Release);
+                    let _ = reply.write_all(b"OK\n");
+                    continue;
+                }
                 let Some(key) = session_link(url) else {
                     continue;
                 };
@@ -331,6 +351,10 @@ fn link_listener_forwards_valid_session_links_and_rejects_bad_ones() {
     assert_eq!(rx.recv_timeout(Duration::from_secs(2)).ok().as_deref(), Some("studio:s1"));
     assert!(try_forward_link(&port_file, "switchboard://needs"));
     assert_eq!(rx.recv_timeout(Duration::from_secs(2)).ok().as_deref(), Some("needs"));
+    // Opening from Start raises the existing window without queuing a chat.
+    assert!(!try_forward_link(&port_file, "activate"));
+    assert!(try_activate(&port_file, &[]));
+    assert!(ACTIVATE.swap(false, std::sync::atomic::Ordering::Acquire));
     // Pairing links are rejected without forwarding
     assert!(!try_forward_link(&port_file, "switchboard://pair/1"));
     assert!(rx.try_recv().is_err());
@@ -479,4 +503,15 @@ mod tests {
         step(&mut al, &[], None, &["x", "young"]);
         assert_eq!(al.heard(), chats(&["x"]), "dismissed is told, answered is over");
     }
+}
+
+#[test]
+fn update_restart_bypasses_the_exiting_window() {
+    let dir = std::env::temp_dir().join(format!("sb-relaunch-{}", sb_core::talk::new_id()));
+    let port = dir.join("link-port");
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let guard = start_link_listener(port.clone(), tx).unwrap();
+    assert!(!try_activate(&port, &["--after-update".into()]));
+    drop(guard);
+    std::fs::remove_dir_all(dir).unwrap();
 }

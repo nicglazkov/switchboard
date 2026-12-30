@@ -22,7 +22,7 @@ Run `python3 scripts/check-platforms.py` locally before review. Use `--base COMM
 | GitHub Copilot | Done | Planned | Done | Done | Done | Code | Run on Mac or Linux. Both phones control remote chats. |
 | Star a chat | Done | Done | Done | Done | Done | Code | Android offers Star chat and Remove star in chat details and the chat menu. |
 | Text chats without a terminal | Done | Done | Done | Done | Done | Code | Antigravity, OpenCode and GitHub Copilot use a message queue. Availability depends on the remote helper. |
-| Chat and Terminal switch | Done | Done | Done | N/A | N/A | Code | Desktop Claude Code and Codex tabs require both controls. Phone apps use separate views. |
+| Chat and Terminal switch | Done | Done | Done | Done | Done | Code | Open a Claude Code or Codex chat with terminal support. Use Show the terminal on either phone. ACP chats have no terminal. |
 | Independent folder checks | Partial | Partial | Partial | Partial | Planned | Code | Desktop and iPhone run enabled Git checks from Review and pictures. Tests and untracked files are outside the check. |
 | Review imported pictures | Done | Done | Done | Done | Done | Code | Import PNG files for a job report. On Android compare two pictures or replace a set for the reviewed commit. |
 | Quick chat | Done | Done | Done | Done | Partial | Code | Press Command or Control with Shift and J on desktop or Android, or Command with Shift and J on iPhone. Android opens a sheet. Choose a computer to attach files. On a hardware keyboard Shift with Enter adds a line. |

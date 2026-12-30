@@ -32,7 +32,7 @@ The helper releases the request on battery, when power is unknown or when the se
 
 ## Use a Windows home computer
 
-Use the standard per-user installation with scheduled tasks. Sign in to Windows and leave that account signed in. **Settings > Server > Windows home computer** shows whether the server starts at sign-in. Turning this off leaves the running server alone. To start it yourself, run `switchboard.ps1 start` from the installation folder.
+Use the standard per-user installation with scheduled tasks. Sign in to Windows and leave that account signed in. **Settings > Server > Windows home computer** shows whether the server starts at sign-in. Turning this off leaves the running server alone. To start it yourself, run `powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Switchboard\switchboard.ps1" start` in PowerShell.
 
 Check the server version and use **Update server** or **Restart the server** when available. If the app cannot confirm the tasks, check Task Scheduler. A manual installation may need manual updates too.
 

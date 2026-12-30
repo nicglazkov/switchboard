@@ -27,16 +27,19 @@ echo "password ${SB_WIN_SIGN_PASSWORD:-none}"
 if [ -f "$FAIL" ] && [ "$(cat "$FAIL")" = "$(basename "$0")" ]; then echo "it broke"; exit 1; fi
 if [ -f "$FAIL" ] && [ "$(cat "$FAIL")" = gone ] && [ "${SB_SIGN_STEP:-}" = sign ]; then echo "SB_BUILT_GONE: gone"; exit 1; fi
 if [ -f "$FAIL" ] && [ "$(cat "$FAIL")" = "wait $(basename "$0") ${SB_SIGN_STEP:-}" ]; then sleep 300 & echo "$$ $!" > "$WAITS"; wait; fi
+export PYTHONPATH="$(git rev-parse --show-toplevel)/native/scripts"
 cd "$(git rev-parse --show-toplevel)/native"; mkdir -p dist; S=${SB_SIGN_IDENTITY:+ signed}
 '''
 KIT_TAR = r'''
 python3 - "$1" "$2" "$(cat "$FAIL" 2>/dev/null || true)" <<'PY'
 import io, sys, tarfile
+from mock_vendor import paths
 with tarfile.open(sys.argv[1], 'w:gz') as t:
     for name, text in (('switchboard-server-kit/VERSION', '1.2.3\n'), ('app/server-kit/python/python-x.tar.gz', sys.argv[2]),
                        *((f'switchboard-server-kit/python/python-{k}.tar.gz', 'x') for k in ('mac-arm64', 'mac-x86_64', 'linux-x86_64',
                          'linux-arm64', 'windows-x86_64') if (sys.argv[3], k) != ('python', 'linux-arm64')),
-                       ('switchboard-server-kit/server/' + ('' if sys.argv[3] == 'vendor' else 'vendor/') + 'z.py', 'x')):
+                       *(('app/server-kit/' + p, 'x') for p in paths),
+                       *(('switchboard-server-kit/' + p, 'x') for p in paths if sys.argv[3] != 'vendor')):
         i = tarfile.TarInfo(name); i.size = len(text); t.addfile(i, io.BytesIO(text.encode()))
 PY
 '''
@@ -49,23 +52,27 @@ set -- dist/Switchboard-linux-x86_64.tar.gz x''' + KIT_TAR,
 echo "easy: lowest priority, 5 cores"; echo "easy: waiting for the build Mac, its load is 31.20, over 15"
 echo "easy: the build Mac is free, going on"; echo "until ${SB_MAC_EASY_UNTIL:-none}."
 python3 -c "
-import zipfile
-with zipfile.ZipFile('dist/Switchboard-mac.zip', 'w') as z: z.writestr('S.app/server-kit/python/p', 'x')"
+import zipfile, mock_vendor
+with zipfile.ZipFile('dist/Switchboard-mac.zip', 'w') as z:
+    for p in mock_vendor.paths: z.writestr('S.app/server-kit/' + p, 'x')
+    z.writestr('S.app/server-kit/python/p', 'x')"
 printf %s "$SB_BUILD" > dist/Switchboard-mac.zip.build; echo node > dist/switchboard-node-mac; echo hub > dist/switchboard-hub-mac
 [ "${SB_SIGN_STEP:-}" = sign ] || echo "aa  app ${LEAK:-}" > dist/unsigned-mac.sha256
 for f in Switchboard-1.2.3.dmg switchboard-node-mac switchboard-hub-mac; do echo "$f$S" > dist/$f; done
 if [ -n "${SB_SIGN_IDENTITY:-}" ]; then
 python3 -c "
-import zipfile
-with zipfile.ZipFile('dist/Switchboard-mac.zip', 'w') as z: z.writestr('S.app/server-kit/python/p', 'signed')"
+import zipfile, mock_vendor
+with zipfile.ZipFile('dist/Switchboard-mac.zip', 'w') as z:
+    for p in mock_vendor.paths: z.writestr('S.app/server-kit/' + p, 'x')
+    z.writestr('S.app/server-kit/python/p', 'signed')"
 fi''',
     'native/scripts/build-windows.sh': NOTE + r'''
 [ "${SB_SIGN_STEP:-}" = sign ] || echo "aa  app ${LEAK:-}" > dist/unsigned-windows.sha256
 S=${SB_WIN_SIGN_CERT:+ signed}
 for f in Switchboard-Setup-1.2.3.exe switchboard-node.exe switchboard-hub.exe; do echo "$f$S" > dist/$f; done
 python3 -c "
-import zipfile
-with zipfile.ZipFile('dist/Switchboard-windows.zip', 'w') as z: z.writestr('Switchboard.exe', 'x')"
+import zipfile, mock_vendor
+with zipfile.ZipFile('dist/Switchboard-windows.zip', 'w') as z: z.writestr('Switchboard.exe', mock_vendor.embedded())"
 printf %s "$SB_BUILD" > dist/Switchboard-windows.zip.build''',
     'scripts/install/pack-server-kit.sh': NOTE + r'''
 mkdir -p ../dist/server-kit; cd ../dist/server-kit; echo get > get-server.sh; echo sum > switchboard-server-kit.tar.gz.sha256
@@ -177,8 +184,23 @@ class ReleaseTest(unittest.TestCase):
         (self.tmp / 'seed/CHANGELOG.md').write_text('old\n')
         self.commit(self.tmp / 'seed')
         self.git('push', '-q', 'origin', 'HEAD:main', cwd=self.tmp / 'seed')
-        for name in ('release.py', 'artifact_paths.py', 'publish_render.py', 'update-key.sh', 'hosts.sh'):
+        for name in ('release.py', 'kit_vendor.py', 'artifact_paths.py', 'publish_render.py', 'update-key.sh', 'hosts.sh'):
             self.put('native/scripts/' + name, (SCRIPTS / name).read_text())
+        self.put('native/scripts/mock_vendor.py', """
+import io, tarfile
+from kit_vendor import WHEELS
+paths = []
+for url, (_, license_name) in WHEELS.items():
+    package, version = url.split('/')[-1].split('-')[:2]
+    paths.extend(['server/vendor/' + package + '/__init__.py',
+                  f'server/vendor/{package}-{version}.dist-info/{license_name}'])
+def embedded():
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode='w:gz') as archive:
+        for name in paths + ['server/server.py']:
+            archive.addfile(tarfile.TarInfo(name))
+    return data.getvalue()
+""")
         # The release harness simulates a human review. The receipt itself has separate tests.
         self.put('native/scripts/public_review.py', "import sys\nassert len(sys.argv) == 4\n")
         for name, text in STUBS.items():
@@ -411,7 +433,7 @@ if '--snapshot' in sys.argv:
         self.assertIn('exactly as it was built', self.release('status', '--real'))
 
         self.fail.write_text('vendor')
-        self.assertIn('no python-zeroconf', self.release('--real', code=1))
+        self.assertIn('Missing kit file', self.release('--real', code=1))
         signed = [c for c in self.called() if not c.startswith('gh')]
         self.assertEqual([c.split()[0] for c in signed], ['build-dmg.sh', 'build-windows.sh', 'pack-server-kit.sh'])
         # Each script gets the keys it needs and no others.

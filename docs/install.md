@@ -4,33 +4,42 @@ description: How to install Switchboard on your home computer, check it, update 
 
 # Install Switchboard
 
-<p class="sb-meta">Last validated: Nov 22, 2026</p>
+One Mac or Windows PC is enough. Your chats run on the home computer itself.
 
-This page is for whoever sets up the home computer, the one of your computers that runs Switchboard itself and
-keeps the board, the list of every chat. One command installs it, for your account only and without an
-administrator password.
+Open the [latest release](https://github.com/nicglazkov/switchboard/releases/latest). Under **Assets**, download just one file. The version number is part of its name.
 
-Switchboard has three parts, and this page covers the first:
+- **Mac** (macOS 11 or later): Open `Switchboard-<version>.dmg` and double-click **Install Switchboard**.
+- **Windows** (64-bit): Open `Switchboard-Setup-<version>.exe`. The installer is unsigned. If you see **Windows protected your PC**, check that the file came from the release above. Only then click **More info**, then **Run anyway**.
+  If Edge says “isn't commonly downloaded” for the installer from this release, hover over it and choose **...**, **Keep**, the arrow beside **Delete**, then **Keep anyway**.
 
-- The home computer's software, installed once, on a computer that stays on.
-- The helper, a small program on each computer where you use Claude Code. It reports that computer's chats to
-  the home computer. See [Add your computers](machines.md).
-- The app, on each computer you look at the board from. See [The apps](apps.md).
+Click **Take the tour**, then **Skip the tour**. Click **Choose later**, then **Install**. When installation finishes, check **Open Switchboard when I finish** and click **Open Switchboard**.
 
-To go through all three in one sitting, see [Quickstart](quickstart.md).
+**Already have a home computer?** Stay on **Connect to your home computer**. On the home computer, open **Settings > Devices > Add a device** and click **Copy link**. Paste it on the second computer and click **Connect**. [Finish connecting](machines.md).
+
+## Set up your first computer
+
+1. Click **Set up this home computer**, then **Check this Mac** or **Check this PC**.
+2. Click **Review server setup**. Set **Start at login** to **On** so the board comes back when you sign in. Click **Install and start server**.
+3. If Windows asks for network access, allow private networks only on trusted Wi-Fi. Click **Choose how to connect**, then **Choose later**. Leave optional settings off and click **Next** until you can choose **Save with all settings off**.
+4. Beside Claude Code or Codex, click **Install** if needed. Follow the prompts in the tab that opens. Choose **Sign in** or **Add account and sign in** and finish signing in.
+5. Click **Continue to phones**, **Skip phones and tablets**, then **Skip other computers**. You can pair a phone after your first chat.
+6. Click **New chat**. Pick this computer, a folder and the agent you signed in to. Type “What files are in this folder?” and click **Start**. Choose **Review setup**, then **Open the board**. Open the chat to see the reply.
+7. If you have the [iPhone app](apps.md#iphone), put both devices on the same Wi-Fi. Open **Settings > Devices > Add a device** on the computer. Scan the QR code in Switchboard on your iPhone. You don't need to enter an address or set up a relay. [Pair a phone](features/pair-a-phone.md).
+
+The rest of this page covers manual installation and maintenance. For Windows startup and removal, see [A Windows home computer](#a-windows-server).
 
 ## What you need
 
 | Part | Runs on | Also needs |
 |---|---|---|
-| The home computer | macOS or Linux. Windows works [with less](#a-windows-server) | Ports 8130, 8131 and 8132 free. The installer checks, names the program that has one, and can [use another](#when-a-port-is-taken). It doesn't need Claude Code |
+| The home computer | macOS, Linux or [64-bit Windows](#a-windows-server) | Ports 8130, 8131 and 8132 free. The installer checks, names the program that has one, and can [use another](#when-a-port-is-taken). It doesn't need Claude Code |
 | Each computer with Claude Code | macOS, Linux or Windows | Claude Code, installed and signed in |
 | The app | macOS 11 or newer, 64-bit Windows, or Linux x86_64 | On Linux check the [graphics requirements](apps.md) |
 
 The installer brings Python 3.13 for Switchboard's own use, in `~/.local/share/switchboard/python`, for the home
 computer and for the computers you add. Where that build doesn't run, the computer needs its own Python 3.9 or
 newer. A Mac has Python once the command line tools are installed, which `xcode-select --install` does. Most
-Linux systems come with it. On Windows, run `winget install -e --id Python.Python.3.12`.
+Linux systems come with it. Windows Setup includes a private copy under `%LOCALAPPDATA%\Switchboard\python`.
 
 Pick a home computer that stays on, such as a desktop that never sleeps. If you have only one computer, it's
 the home computer too. On a laptop, the board is out of reach for every other device while the laptop sleeps.
@@ -40,7 +49,7 @@ the home computer too. On a laptop, the board is out of reach for every other de
     has no passwords, so anyone who can reach its ports can see and run your chats. Never
     forward the ports to the internet. See [Privacy and security](privacy.md#no-passwords-on-purpose).
 
-## Install the home computer
+## Manual installation on Mac or Linux
 
 ### Run the installer
 
@@ -66,20 +75,6 @@ the home computer too. On a laptop, the board is out of reach for every other de
     sudo loginctl enable-linger $USER
     ```
 
-=== "Windows"
-
-    There is no one-line install for Windows. In PowerShell, with git, Python 3.9 or newer and the OpenSSH client
-    installed, run these three lines one after another:
-
-    ```powershell
-    git clone https://github.com/nicglazkov/switchboard.git
-    cd switchboard
-    powershell -ExecutionPolicy Bypass -File scripts\install\install-server.ps1
-    ```
-
-    For details about sign-in tasks, terminals and pairing, see
-    [A Windows home computer](#a-windows-server).
-
 On macOS and Linux, the line downloads the server kit, one archive with everything the installer needs, from the
 newest release. It checks the kit's SHA-256 and runs the installer from it. `--kit` says where the kit is.
 The explicit address also works with copies of the script that have no default kit address.
@@ -91,13 +86,7 @@ shows a step's last lines when that step fails.
 On the first install, the installer also sets up the helper on the home computer and links it, so the home
 computer's own chats show on the board. `--no-link` skips this, and `switchboard link` does it at any time.
 
-You can also install from two other places:
-
-- From the desktop app, choose **Set up this home computer**. If the app includes the server, it installs
-  it under your account and connects to it. Otherwise it opens the setup guide. Review the optional settings,
-  sign in to your agents, pair your phone and add other computers. You can skip these steps.
-- From a copy of the repository. Clone it and run `scripts/install/install-server.sh`. Without a ready-made
-  hub, the installer builds one with [Rust](https://rustup.rs), or installs without it when Rust is missing.
+To build from source, see [Building](building.md).
 
 ### Answer setup's questions
 
@@ -110,8 +99,7 @@ The four numbered steps follow.
 1. The home computer's address, which the app and your other computers use to reach it. Setup lists the
    addresses it found: the computer's address on your network, its Tailscale name when Tailscale is running, and
    its own name. Pick one, or type another. The Tailscale name works away from home too.
-2. Your computers. Add each computer where you use Claude Code, with a one-time code or over ssh. See
-   [Add your computers](machines.md).
+2. Your computers. For another Mac or Windows PC, skip the manual options and [use a device invitation](machines.md).
 3. Each computer's Claude folder, the folder where new chats start. Setup lets you browse the computer's folders.
 4. The optional settings. They're all off, and pressing ++enter++ leaves them off. Type `c` to go through them one
    at a time. Each one says what it does, what it sends or changes, and whether it uses your Claude plan. `b` goes
@@ -128,14 +116,6 @@ switchboard setup
 ```
 
 It changes the address and keeps your other settings. If keys only is on, it stays on.
-
-### Open the app
-
-Install the app on the computers you look at the board from. On the same network as the home computer, the app
-finds it and connects. Otherwise it asks for the address you picked in setup. See [The apps](apps.md).
-
-Once connected, the app keeps every address the home computer has, so an app that connected once at home also
-connects over Tailscale.
 
 ## What the installer sets up
 
@@ -154,7 +134,7 @@ The installer changes nothing outside your own account. It sets up:
 | The hub | `~/.local/bin/switchboard-hub`, port 8132 | Carries chat terminals and the links from your computers |
 | The `switchboard` command | `~/.local/bin` | See [Commands](commands.md) |
 
-Starting the server at login is off by default on a new install. This is separate from opening the desktop
+On Mac and Linux, starting the server at login is off by default on a new install. This is separate from opening the desktop
 app at login. After a restart, run `~/.local/bin/switchboard start` in a terminal on the home computer.
 
 To start the server, downloads and hub when you sign in, turn on **Start at login** during server setup or
@@ -294,12 +274,19 @@ computers, settings and history. The helper on each computer updates with one co
 
 ## Uninstall {#uninstalling}
 
-To remove the home server and local helper on Mac or Linux, run the following command.
-On Windows use `.\switchboard.ps1 uninstall` from the installed command folder (normally `%LOCALAPPDATA%\Switchboard`) or
-`.\scripts\install\install-server.ps1 -Uninstall` from the kit. [Remove the desktop app](apps.md#remove-the-app) separately.
+On Windows, finish your chats. Open **Settings > Server > Remove home server**, then **Click again to remove**.
+This keeps settings and history. [Remove the desktop app](apps.md#remove-the-app) separately.
+
+Alternatively, to remove the home server **and the helper** but keep the desktop app, run this in PowerShell and confirm.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Switchboard\switchboard.ps1" uninstall
+```
+
+On Mac or Linux, open a terminal and run this command to remove the home server and local helper.
 
 ```sh
-switchboard uninstall
+~/.local/bin/switchboard uninstall
 ```
 
 It takes the helper out of Claude Code, removes `switchboard-node`, the home computer's software and
@@ -356,8 +343,7 @@ The helper on your other computers and the app stay until you remove them there.
 
 ## Away from home {#away-from-home}
 
-A device reaches your home computer from another network in one of two ways: over a VPN (virtual private
-network), or by device key. Never forward the ports to the internet.
+Use Tailscale or a relay away from home. Never forward ports to the internet.
 
 Device keys identify your devices and encrypt the connection.
 You also need a way to reach the home computer. Choose one in **Settings > Connections**.
@@ -377,7 +363,7 @@ Without device keys, use a VPN. With [Tailscale](https://tailscale.com):
    them. You can also type the name in **Settings**, **Server**, **Server addresses**.
 3. Away from home, turn Tailscale on on the device.
 
-A computer added with a code keeps the one address from the line you pasted. For a laptop that runs chats and
+A computer added with the command while keys were off keeps the one address from the line you pasted. For a laptop that runs chats and
 leaves home, pick the Tailscale name in `switchboard setup` before you add it.
 
 ## With device keys
@@ -386,7 +372,7 @@ leaves home, pick the Tailscale name in `switchboard setup` before you add it.
     The server installer turns on device keys after a fresh home computer links itself. Updates keep your choice. To skip this step, use `--no-keys` or `-NoKeys` on Windows.
 
 A device key is a key that a computer or phone makes for itself. With device keys, a computer joins your home
-computer with a pairing link. Without a relay, also enter the home IP address and port shown in **Settings > Devices**.
+computer with a pairing link. If the app asks for an address, enter the IP address and port shown in **Settings > Devices**.
 A short code needs a relay both devices can reach. Turn keys on at install, as below, or
 later, from the desktop app or with `switchboard keys on`. See
 [Pair a computer](features/pair-a-computer.md#turn-keys-on).
@@ -424,7 +410,9 @@ link each work once, for ten minutes. For another, run:
 switchboard code
 ```
 
-### Add a computer with a code or a link
+### Manual pairing from a kit {#add-a-computer-with-a-code-or-a-link}
+
+The [desktop app](machines.md) already includes the helper on Mac and Windows. These steps are for a manual install.
 
 On the computer you are adding, unpack the full server kit from the [latest release](https://github.com/nicglazkov/switchboard/releases/latest).
 In the folder containing `agent` and `scripts`, use the command for your system. These examples use the programs in the kit, which a plain source checkout lacks.
@@ -457,6 +445,18 @@ Replace `K7PM-2XQ9` with your code, or with the whole link in quotes.
 
 ## A Windows home computer {#a-windows-server}
 
+Windows Setup includes the server, hub, helper and link program. Review the ports and leave **Start at login**
+on to reconnect after a restart. If a port is busy, let Switchboard choose another. If setup stops, open
+Switchboard and try again. Leave this PC awake and signed in when using your phone.
+
+On your home Wi-Fi, allow private network access if Windows Firewall asks. Setup adds no firewall rule. For [direct pairing](troubleshooting/app-cant-find-home.md#check-the-firewall), check the UDP port in **Settings > Devices**. The default TCP ports are 8130 for the board, 8131 for downloads and 8132 for the hub (computer links and terminals). If setup chose different ports, use those instead. Keep access private. If access is blocked, the PC can still run locally. See [Pair a phone](features/pair-a-phone.md).
+
+Use **Settings > Server** to check for updates. On the PC connected to its local server, choose **Remove home
+server** and confirm to disconnect devices and remove the server and its sign-in tasks. The app, helper,
+settings and history stay on the PC.
+
+### Installing from source or a server kit
+
 What a Windows home computer can do depends on the copy you install from. The hub is the part that carries
 terminals and adding a computer with a code. On Windows the installer installs the hub only when the copy
 carries `native\dist\switchboard-hub.exe`. The full server kit carries it. With the hub installed, OpenSSH is optional for code linking. A plain copy of the repository doesn't, and
@@ -469,12 +469,12 @@ place, it says "The hub is here (terminals, and linking computers with a code)".
 | Adding computers | Over ssh only, this PC included, so each one needs an ssh server. On Windows that is the OpenSSH Server feature. See [Add your computers](machines.md#over-ssh) | With a code, and no ssh server. This PC links itself to its own server, so its chats show on the board |
 | Device keys | No | A fresh standard install turns keys on after linking this PC. Use `keys on` to enable them later. Other computers and phones can pair with it |
 | Logon tasks | Two: the server on port 8130 and the downloads on port 8131 | Three: `SwitchboardHub` on port 8132 as well |
-| Firewall rule the installer prints, to run as administrator | Ports 8130 and 8131 | Ports 8130, 8131 and 8132. Computers that joined with a key need no rule |
+| Firewall rule the installer prints, to run as administrator | Ports 8130 and 8131 | Ports 8130, 8131 and 8132. Use the ports chosen during setup |
 
 Either way:
 
 - Choose sign-in startup in **Settings** under **Server**. The tasks run when you sign in. With startup off,
-  use `switchboard.ps1 start` after a restart.
+  use `powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Switchboard\switchboard.ps1" start` after a restart.
 - A standard installation with scheduled tasks supports restarts and [updates from the app](updates.md#the-server).
   The tasks can stay installed with their sign-in triggers off.
 - If you installed with `-NoTasks`, use the PowerShell script for server controls. See [Commands](commands.md).

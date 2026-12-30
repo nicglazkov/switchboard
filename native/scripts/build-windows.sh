@@ -26,13 +26,21 @@ trap 'rm -rf "${TMP:?}"' EXIT
 STEP=${SB_SIGN_STEP:-}
 # Plain files only: no AppleDouble or xattrs in the tarball.
 COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata --exclude ./target --exclude ./dist -czf "$TMP/src.tar.gz" . -C .. branding.toml
+if [ "$STEP" != sign ]; then
+  SB_UPDATE_PUBKEY="$SB_UPDATE_PUBKEY" bash scripts/server-kit.sh .. "$TMP/kit" "" "" windows
+  bash ../scripts/install/fetch-python.sh "$TMP/kit/python" windows-x86_64
+  COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -czf "$TMP/kit.tar.gz" -C "$TMP" kit
+fi
 # The build account's home as scp wants it (C:/Users/<name>); its ssh shell is PowerShell.
 W=$(ssh -q $H 'Write-Output $env:USERPROFILE' | tr -d '\r' | tr '\\' /)
 [ -n "$W" ] || { echo "build-windows: $H did not say its home folder" >&2; exit 1; }
 D=$W/$REMOTE
 ssh -q $H "New-Item -ItemType Directory -Force -Path '$(dirname "$D")' | Out-Null"
 if [ "$STEP" = sign ]; then scp -q dist/unsigned-windows.sha256 "$H:$D/dist/approved.sha256"
-else scp -q "$TMP/src.tar.gz" "$H:$D.tar.gz"; fi
+else
+  scp -q "$TMP/src.tar.gz" "$H:$D.tar.gz"
+  scp -q "$TMP/kit.tar.gz" "$H:$D-kit.tar.gz"
+fi
 scp -q scripts/remote/windows-build.ps1 "$H:$D-build.ps1"
 # ---- Signing: passed on only when set (windows-build.ps1 signs only when SB_WIN_SIGN_CERT is set) ----
 # The password goes over ssh's input, in base64 so any character survives, and never on a command line: other programs

@@ -64,7 +64,7 @@ the key sealed behind a recovery code. Both are done from the command line. See
 A backup doesn't hold the text of your chats. That stays in Claude Code's own files on each computer. Anyone who
 has both a backup file and its recovery code can restore your home computer, so keep them apart.
 
-A paired phone keeps these in the app. The phone apps that pair are not released yet.
+A paired phone keeps these in the app. See [iPhone availability](apps.md#iphone).
 
 | What | Where it is kept |
 |---|---|

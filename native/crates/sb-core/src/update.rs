@@ -1119,9 +1119,7 @@ impl ComputerUpdate {
             text.push_str(". Updating");
         } else if self.state == "failed" {
             text.push_str(". Update failed. Check Server settings before trying again");
-        } else if self.kind == "server" {
-            text.push_str(". See server settings");
-        } else {
+        } else if self.kind != "server" {
             text.push_str(". Open Update instructions and follow the steps on that computer");
             if self.needs_code == Some(true) {
                 text.push_str(". Get a new code from the home computer to update the link too");

@@ -317,6 +317,7 @@ class SubChats:
         # Upward delivery outbox (subup.json): events waiting to be sent to a parent, delivered/read ids, and loop counters
         self.up_lock, self.up_delivering = threading.Lock(), threading.Lock()
         self.up_pending, self.up_done, self.up_hist, self.up_parent_hist, self.up_recent = [], {}, {}, {}, {}
+        self.up_stopped = {}
         self.up_baseline, self._up_absent, self._up_submitting = 0.0, False, set()
         self._up_timer = None
         self._up_logged_broken = False
@@ -1241,6 +1242,8 @@ class SubChats:
                 _, target_row = self.app._session(name, sid, look=False)
             except self.HttpError:
                 target_row = None
+            if self._reports_held(ck(name, sid), target_row or {}):
+                raise self.HttpError(409, 'The parent chat was stopped. Its updates will wait.')
             if target_row and target_row.get('status') == 'waiting':
                 raise self.HttpError(409, 'That chat waits at a prompt, so the automatic update was held back.')
             return
@@ -2151,6 +2154,7 @@ class SubChats:
     def _take_up(self, d, status):
         self._up_absent = status == durable.ABSENT
         d = d if isinstance(d, dict) else {}
+        self.up_stopped = {k: t for k, t in (d.get('stopped') or {}).items() if isinstance(t, (int, float))}
         self.up_pending = [dict(x) for x in d.get('pending') or [] if isinstance(x, dict) and isinstance(x.get('eid'), str)
                            and isinstance(x.get('parent'), dict) and isinstance(x.get('child'), dict)]
         self.up_done = {k: v for k, v in (d.get('done') or {}).items() if isinstance(k, str) and isinstance(v, (int, float))}
@@ -2197,7 +2201,7 @@ class SubChats:
         self.up_parent_hist = {k: [t for t in v if now - t < UP_WINDOW_S] for k, v in self.up_parent_hist.items()}
         self.up_parent_hist = {k: v for k, v in self.up_parent_hist.items() if v}
         self.up_recent = {k: v for k, v in self.up_recent.items() if now - v < SAY_SAME}
-        return {'pending': self.up_pending, 'done': self.up_done, 'hist': self.up_hist,
+        return {'pending': self.up_pending, 'done': self.up_done, 'hist': self.up_hist, 'stopped': self.up_stopped,
                 'parent_hist': self.up_parent_hist, 'recent': self.up_recent, 'baseline': self.up_baseline}
 
     def _save_up(self, strict=False):  # caller holds up_lock
@@ -2608,9 +2612,39 @@ class SubChats:
         if delivered:
             self._mark_task_delivered(delivered)
 
+    def hold_reports(self, name, sid, hold=True, created=None):
+        # Unlike the board's short stop overlay, this survives polls and hub restarts.
+        key = ck(name, sid)
+        with self.up_lock:
+            if not self._up_open():
+                return False
+            previous = self.up_stopped.get(key)
+            if hold:
+                stamp = self.app.clock()
+                self.up_stopped[key] = stamp
+            elif previous is not None and (created is None or created >= previous):
+                del self.up_stopped[key]
+            else:
+                return False
+            self._save_up()
+            return stamp if hold and previous is None else None
+
+    def _reports_held(self, key, row):
+        with self.up_lock:
+            if key in self.up_stopped:
+                return True
+        # Claude can be stopped directly, outside the hub. A sleeping chat
+        # also has status stopped, but normally ends in state done.
+        return (row.get('agent', 'claude') == 'claude' and row.get('status') == 'stopped'
+                and (row.get('state') == 'stopped' or row.get('user_stopped')) and not row.get('auto_sleep'))
+
     def up_job_done(self, jid, job):
         """Called from Features.job_done: reconcile any upward delivery tied to jid, and catch failed sub-chat launches."""
         try:
+            req = (job.get('plan') or {}).get('req') or {}
+            if job.get('state') == 'done' and req.get('sid') and not req.get('fork'):
+                if job.get('kind') == 'stop' or job.get('kind') in WAKES:
+                    self.hold_reports(job['machine'], req['sid'], job['kind'] == 'stop', job.get('created', 0))
             self._reconcile_up()
             if job.get('kind') == 'start' and (job.get('plan') or {}).get('sub') and job.get('state') == 'error':
                 self.collect_up()
@@ -2621,13 +2655,19 @@ class SubChats:
 
     def _active_wake_lines(self, parents):
         """Set of chat keys whose thread currently has a non-finished wake/message/relaunch job."""
-        active = set()
+        active, replaced = set(), set()
         with self.app.jobs_lock:
             for j in self.app.jobs.values():
-                if j.get('kind') in WAKES and j.get('state') not in ('done', 'error') and not j.get('cancel'):
-                    k = ck(*self.app._chat_of(j.get('kind'), j.get('machine'), j.get('plan')))
-                    active.update(self._line(k, parents))
-        return active
+                if j.get('kind') not in WAKES + ('stop',) or j.get('cancel'):
+                    continue
+                name, sid = self.app._chat_of(j.get('kind'), j.get('machine'), j.get('plan'))
+                if j.get('state') not in ('done', 'error'):
+                    active.update(self._line(ck(name, sid), parents))
+                elif (j.get('state') == 'done' and j.get('sid') and j['sid'] != sid
+                      and not (j['plan'].get('req') or {}).get('fork') and self.app.clock() - (j.get('finished') or 0) < SWITCH_SLACK):
+                    # Job completion drains the next batch before the first poll sees the replacement.
+                    replaced.add(ck(name, sid))
+        return active, replaced
 
     def _format_one_up(self, it, max_len):
         """Format a single upward item. tell_parent messages are never capped at 4k; only items that alone exceed max_len clip."""
@@ -2740,7 +2780,7 @@ class SubChats:
                     if not pending:
                         return
             rows, heads, parents = self._up_rows_heads()
-            active_wakes = self._active_wake_lines(parents)
+            active_wakes, replaced = self._active_wake_lines(parents)
             now = self.app.clock()
             by_head, inflight, resolved = {}, set(), {}
             for it in pending:
@@ -2761,12 +2801,14 @@ class SubChats:
                 elif (it.get('next_at') or 0) <= now:
                     by_head.setdefault(head, []).append(it)
             for head, items in by_head.items():
-                if head in inflight or (set(self._line(head, parents)) & active_wakes):
+                if head in replaced or head in inflight or (set(self._line(head, parents)) & active_wakes):
                     continue
                 m, row, _ = rows.get(head, (None, None, None))
                 if m is None or not m.get('online') or m.get('agents_ok') is False or row is None:
                     continue
                 status = row.get('status')
+                if self._reports_held(head, row):
+                    continue
                 if status in ('busy', 'waiting'):
                     continue  # working parent gets it when reply ends; waiting parent is never interrupted
                 if row.get('kind') == 'interactive' and status in RUNS:

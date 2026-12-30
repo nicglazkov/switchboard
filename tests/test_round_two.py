@@ -40,7 +40,7 @@ class Views(unittest.TestCase):
     @unittest.skipUnless((IOS / 'Model/OpenTab.swift').is_file(), 'iOS sources are absent from this export')
     def test_new_target_drops_the_previous_account_and_diff(self):
         tab = (IOS / 'Model/OpenTab.swift').read_text(encoding='utf-8')
-        self.assertEqual(tab.count('moved(model, from: old)'), 3)
+        self.assertEqual(tab.count('moved(model, from: old'), 3)
         move = tab.split('private func moved(', 1)[1].split('model.moveUploads', 1)[0]
         for reset in ('target.runs = nil', 'changes = ChatChanges()'):
             self.assertLess(move.index('guard old != id'), move.index(reset))

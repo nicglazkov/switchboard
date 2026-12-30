@@ -100,7 +100,9 @@ class Homes(unittest.TestCase):
                 patch.object(Path, 'exists', return_value=True), patch.dict(os.environ, SWITCHBOARD_NO_SCOPE='1'):
             self.assertEqual(sb.scoped_launch('claude', argv), argv)
             del os.environ['SWITCHBOARD_NO_SCOPE']
-            self.assertEqual(sb.scoped_launch('claude', argv)[2:], ['scope-exec', 'claude'] + argv)
+            launch = sb.scoped_launch('claude', argv)
+            self.assertEqual(launch[1:4], ['-I', '-c', sb.FAST_BOOT])
+            self.assertEqual(launch[5:], ['scope-exec', 'claude'] + argv)
 
     def test_scope_attaches_only_self_and_failure_is_quiet(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp, PATH=tmp), \
@@ -173,12 +175,42 @@ class Homes(unittest.TestCase):
             (base / 'by-hand.txt').touch()
             self.assertIsNone(winhome.installed(here, env))
 
+    def test_slow_task_check(self):
+        import winhome
+        for answer in (True, False, None):
+            with patch.object(winhome, '_probe', None), patch.object(winhome, '_known', None), \
+                    patch.object(winhome, 'login', return_value=answer), \
+                    patch.object(winhome.threading, 'Thread') as thread:
+                self.assertEqual(winhome.login_status(), (None, True))
+                self.assertEqual(winhome.login_status(), (None, True))
+                thread.assert_called_once()
+                thread.call_args.kwargs['target']()
+                self.assertEqual(winhome.login_status(), (answer, False))
+                # The next check keeps the last good answer on show.
+                with patch.object(winhome.time, 'monotonic', return_value=float('inf')):
+                    self.assertEqual(winhome.login_status(), (answer, answer is None))
+
+    def test_windows_info_blocks_pending_and_mismatched_tasks(self):
+        import serverctl
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            for name, answer in dict(mode='windows', version=('0.9.58', ''), version_note='', why_not=None,
+                                     update_state=None, hub={}, downloads={}, disk={}).items():
+                stack.enter_context(patch.object(serverctl, name, return_value=answer))
+            status = stack.enter_context(patch.object(serverctl.winhome, 'login_status'))
+            for value, pending, allowed in [(None, True, False), (None, False, False), (False, False, True)]:
+                status.return_value = (value, pending)
+                info = serverctl.info(None)
+                self.assertIs(info['can_manage'], allowed)
+                self.assertEqual(info['why_not'] == 'Checking the sign-in tasks...', pending)
+
     def test_login_read_failure_is_unknown(self):
         import winhome
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp, PATH=tmp, SystemRoot=tmp), \
                 patch.object(winhome.subprocess, 'run') as launch:
             launch.return_value.returncode = 1
             self.assertIsNone(winhome.login())
+            self.assertEqual(launch.call_args.kwargs["timeout"], 30)
             launch.return_value.returncode = 0
             launch.return_value.stdout = 'off\n'
             self.assertIs(winhome.login(False), False)

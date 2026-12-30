@@ -8,6 +8,7 @@ which passes the release's file on, Range requests included, and only for a file
 
 SWITCHBOARD_RELEASES names another repository ("owner/name"); "off" turns the GitHub look off.
 """
+from pathlib import Path
 import json, os, re, ssl, subprocess, sys, urllib.request
 
 REPO = 'nicglazkov/switchboard'
@@ -42,6 +43,8 @@ def context():
     global _CTX
     if _CTX is None:
         c = ssl.create_default_context()
+        if sys.platform == 'win32':
+            c.load_verify_locations(str(Path(__file__).with_name('cacert.pem')))
         p = ssl.get_default_verify_paths()
         if sys.platform == 'darwin' and not p.cafile and not p.capath:
             try:

@@ -227,7 +227,7 @@ one for the hub, and its HTTP and WebSocket code points at them. Each connection
 home. Other apps on the phone can connect to `127.0.0.1` too, so the ports ask for a secret first.
 
 The crate keeps no secrets. The app stores the phone's key, in the iOS Keychain or an Android Keystore-wrapped
-file, and remembers which home it paired with. The phone apps that use it are not released yet.
+file, and remembers which home it paired with. See [iPhone availability](apps.md#iphone).
 
 ### The hub's tunnel listener
 

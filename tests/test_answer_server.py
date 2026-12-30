@@ -69,6 +69,22 @@ class AnswerServerTest(unittest.TestCase):
         self.assertEqual(app.reported(), (server.models_mod.reported_names(app.fleet.snapshot()['machines']),
                                          server.models_mod.reported_efforts(app.fleet.snapshot()['machines'])))
 
+    def test_phone_retries_during_first_poll_after_restart(self):
+        app = self.chat(agent='codex')
+        ready = app.fleet.state['desk']
+        app.fleet.state['desk'] = app.fleet._blank()
+        body = dict(machine='desk', sid=SID, text='Next', id='first-poll', wake=True)
+        with self.assertRaises(server.HttpError) as offline:
+            app.post('/api/message', body, APP)
+        self.assertEqual(offline.exception.code, 503)
+        self.assertEqual(offline.exception.extra, dict(before_send=True, kind='computer_offline'))
+        self.assertFalse(self.m.got('resume'))
+        app.fleet.state['desk'] = ready
+        job = app.post('/api/message', body, APP)['job']
+        self.assertEqual(app.post('/api/message', body, APP)['job'], job)
+        self.wait(app, job)
+        self.assertEqual(len(self.m.got('resume')), 1)
+
     def test_an_answer_goes_on_with_its_id_and_who_sent_it(self):
         app = self.chat(status='waiting', asks=[{'id': QID}])
         row = next(s for m in app.sessions()['machines'] for s in m['sessions'] if s['sid'] == SID)
@@ -106,6 +122,61 @@ class AnswerServerTest(unittest.TestCase):
         sent = next(json.dumps(c) for c in self.m.calls if 'three' in json.dumps(c))
         self.assertIn(json.dumps('one\ntwo\nthree\tx[201~!pwd'), sent)
         self.fails(400, app, '/api/message', {'machine': 'desk', 'sid': SID, 'text': '\x1b'})
+
+    def test_a_message_for_a_chats_old_id_goes_to_the_chat_that_took_its_place(self):
+        app = self.chat(status='stopped')
+        old, older = 'aaaaaaaa-0000-4000-8000-000000000001', 'aaaaaaaa-0000-4000-8000-000000000002'
+        app.fleet.state['desk']['replaced'] = [sess(old, by={'machine': 'desk', 'sid': SID}), sess(older, by={'machine': 'desk', 'sid': old})]
+        self.assertEqual(app._goes_on('desk', older), ('desk', SID))
+        body = {'machine': 'desk', 'sid': older, 'text': 'For the old id', 'id': 'message-old'}
+        r = app.post('/api/message', body, APP)
+        self.wait(app, r['job'])
+        self.assertEqual([c['sid'] for c in self.m.got('resume')], [SID])
+        for sid in (older, SID):  # sent again, under either id: still one message
+            self.assertEqual(app.post('/api/message', dict(body, sid=sid), APP)['job'], r['job'])
+            self.assertEqual(app.post('/api/message_receipt', {'machine': 'desk', 'sid': sid, 'id': 'message-old'}, APP)['job'], r['job'])
+        app.fleet.state['desk']['replaced'] = [sess(old, by={'machine': 'desk', 'sid': older}), sess(older, by={'machine': 'desk', 'sid': old})]
+        self.assertIn(app._goes_on('desk', old)[1], (old, older))  # a circle ends
+        self.assertEqual(app._goes_on('gone', old), ('gone', old))
+
+    def moved(self, new):
+        """A chat whose computer has already resumed it under `new`, before the server's next list says so."""
+        app = self.chat(status='idle')
+        m, call = self.m, type(self.m).__call__
+
+        def moves(target, req, timeout):
+            r = call(m, target, req, timeout)
+            resumed = [c['sid'] for c in m.got('resume')]
+            if req['verb'] == 'list' and resumed:
+                r['sessions'] = [dict(r['sessions'][0], sid=new, launch={'flags': [], 'model': 'opus'})]
+                r['replaced'] = [sess(SID, by={'machine': 'desk', 'sid': new})]
+            if req['verb'] == 'job' and resumed[-1:] == [SID]:
+                return {'ok': True, 'state': 'error', 'unstarted': True, 'before_send': True, 'moved': {'machine': 'desk', 'sid': new},
+                        'error': 'This chat has moved. Open its latest copy.'}
+            return r
+        app.fleet.transport = moves
+        return app
+
+    def test_a_message_to_an_id_the_server_does_not_know_is_old_goes_on_to_the_new_chat(self):
+        new = 'bbbbbbbb-0000-4000-8000-000000000001'
+        app = self.moved(new)
+        body = {'machine': 'desk', 'sid': SID, 'text': 'Right after the restart', 'id': 'message-moved'}
+        self.assertEqual(app._goes_on('desk', SID), ('desk', SID))  # the list the server has is from before
+        r = app.post('/api/message', body, APP)
+        job = self.wait(app, r['job'])
+        self.assertEqual(job['state'], 'done', job)
+        self.assertEqual([(c['sid'], c['prompt']) for c in self.m.got('resume')], [(SID, body['text']), (new, body['text'])])
+        app.fleet.state['desk']['replaced'] = []  # sent again under either id, also with no row left for the old one
+        for sid in (SID, new):
+            self.assertEqual(app.post('/api/message', dict(body, sid=sid), APP)['job'], r['job'])
+            self.assertEqual(app.post('/api/message_receipt', {'machine': 'desk', 'sid': sid, 'id': body['id']}, APP)['job'], r['job'])
+        self.assertEqual(len(self.m.got('resume')), 2)
+
+    def test_what_switchboard_sends_by_itself_does_not_follow_a_moved_chat(self):
+        app = self.moved('bbbbbbbb-0000-4000-8000-000000000001')
+        r = app.message({'machine': 'desk', 'sid': SID, 'text': 'A report', 'when': 'idle'}, 'subchat', '')
+        self.assertIn('This chat has moved', self.wait(app, r['job'])['error'])
+        self.assertEqual([c['sid'] for c in self.m.got('resume')], [SID])
 
     def test_an_older_helper_or_a_codex_chat_is_refused(self):
         app = self.chat(agent='codex')
@@ -394,6 +465,81 @@ class AnswerServerTest(unittest.TestCase):
         self.assertEqual(self.wait(app, job)['state'], 'done')
         self.assertEqual(len(self.m.got('busy_send')), 1)
         self.assertFalse(self.m.got('resume') or self.m.got('stop'))
+
+    def idle_chat(self, delivery):
+        app = self.chat(status='idle')
+        self.m.features += ['busy_send', 'idle_send']
+        app.fleet.poll()
+        self.m.said['busy'] = dict(status='idle', replying=False, live=False)
+        self.m.said['busy_send'] = dict(delivery=delivery)
+        return app
+
+    def test_messages_to_an_awake_idle_chat_never_restart_it(self):
+        app = self.idle_chat('sent')
+        for n in ('1', '2', '3'):
+            job = app.post('/api/message', dict(machine='desk', sid=SID, text='Turn ' + n, id='message-' + n, wake=True), APP)['job']
+            done = self.wait(app, job)
+            self.assertEqual((done['state'], done['sid']), ('done', SID))
+        self.assertEqual([r['text'] for r in self.m.got('busy_send')], ['Turn 1', 'Turn 2', 'Turn 3'])
+        self.assertFalse(self.m.got('resume') or self.m.got('stop'))
+
+    def test_a_spoken_message_stays_in_the_same_running_chat(self):
+        app = self.idle_chat('sent')
+        job = app.post('/api/message', dict(machine='desk', sid=SID, text='Next', id='message-a', wake=True, voice=True), APP)['job']
+        done = self.wait(app, job)
+        self.assertEqual((done['state'], done['sid']), ('done', SID))
+        sent, = self.m.got('busy_send')
+        self.assertEqual((sent['text'], sent['voice_mid']), ('Next', 'message-a'))
+        self.assertFalse(self.m.got('resume') or self.m.got('stop'))
+
+    def test_an_idle_chat_that_cannot_take_the_text_still_gets_the_message(self):
+        for refused in ('later', 'queue'):
+            app = self.idle_chat(refused)
+            job = app.post('/api/message', dict(machine='desk', sid=SID, text='Next', id='message-a', wake=True), APP)['job']
+            self.assertEqual(self.wait(app, job)['state'], 'done')
+            self.assertEqual((len(self.m.got('busy_send')), len(self.m.got('resume'))), (1, 1))
+
+    def test_a_refused_message_says_why_and_is_tried_again_soon(self):
+        for why, words in (('draft', "Waiting for a draft in the chat's terminal to be sent or cleared."),
+                           ('menu', "Waiting for a menu or question in the chat's terminal to be closed."),
+                           (None, 'Waiting for the terminal input to be clear.'), ('new word', 'Waiting for the terminal input to be clear.')):
+            with self.subTest(why=why):
+                app = self.busy_chat()
+                self.m.said['busy_send'] = dict(delivery='later', **({'why': why} if why else {}))
+                waits = []
+
+                def again(jid, *args):
+                    job = app.jobs[jid]
+                    waits.append(job['attach_at'] - app.clock())
+                    if len(waits) == 1:
+                        self.assertEqual(job['note'], words)
+                    if len(waits) == 3:
+                        self.m.said['busy_send'] = dict(delivery='sent')
+                    job['attach_at'] = 0
+                app._wait_on = again
+                job = app.post('/api/message', dict(machine='desk', sid=SID, text='Next', id='message-a', wake=True), APP)['job']
+                self.assertEqual(self.wait(app, job)['state'], 'done')
+                self.assertLess(sum(waits), 6)
+
+    def test_a_change_in_the_chat_tries_a_refused_message_at_once(self):
+        app = self.busy_chat()
+        app.jobs['m'] = dict(kind='message', plan={}, attach_at=app.clock() + 1000)
+        app._ended[('desk', SID)] = app.clock()
+        app._wait_on('m', 'desk', SID, app.clock(), None, 'busy')
+        self.assertLessEqual(app.jobs['m']['attach_at'], app.clock())
+
+    def test_an_unconfirmed_idle_send_is_never_sent_twice(self):
+        app = self.idle_chat('unclear')
+        job = app.post('/api/message', dict(machine='desk', sid=SID, text='Next', id='message-a', wake=True), APP)['job']
+        self.assertTrue(self.wait(app, job)['unclear'])
+        self.assertEqual((len(self.m.got('busy_send')), len(self.m.got('resume'))), (1, 0))
+
+    def test_a_sleeping_chat_is_started(self):
+        app = self.idle_chat('sent')
+        self.m.said['busy'] = dict(status='stopped', replying=False, live=False)
+        job = app.post('/api/message', dict(machine='desk', sid=SID, text='Next', id='message-a', wake=True), APP)['job']
+        self.assertEqual(self.wait(app, job)['state'], 'done')
+        self.assertEqual((len(self.m.got('busy_send')), len(self.m.got('resume'))), (0, 1))
 
     def test_a_message_that_was_refused_once_gets_another_chance_after_a_restart(self):
         app = self.busy_chat()

@@ -29,7 +29,8 @@ def direct_open(req, timeout=None):
     the environment, and with no no_proxy beside it a call to 127.0.0.1 went to the proxy, which cannot reach it."""
     global _direct
     if _direct is None:
-        _direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        _direct = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                               urllib.request.HTTPSHandler(context=releases_mod.context()))
     return _direct.open(req, timeout=timeout)
 
 

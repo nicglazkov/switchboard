@@ -17,8 +17,8 @@ pub const AWAY: &str = "Home is away.";
 pub const NO_ANSWER_FIX: &str = "Check that your home computer is on and online. This phone keeps trying.";
 pub const NEEDS_LINK: &str = "A short code finds your home computer through a relay, and this phone has none set. \
                               Scan the QR code or paste the link instead.";
-pub const NEEDS_ADDRESS: &str = "That link has no relay in it, so it can't find your home computer from here. Set a \
-                                 relay on the home computer and get a new link, or connect by address.";
+pub const NEEDS_ADDRESS: &str =
+    "This link needs your home computer's IP address and port. Find them in Settings > Devices on that computer.";
 
 /// The one line the app shows where it shows its connection, and what to do about it when there is something
 /// to do.

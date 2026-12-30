@@ -14,6 +14,23 @@ use super::*;
 use crate::settings::Section;
 use crate::state::{AppState, SignInState, Told, UNFINISHED};
 
+fn home_notice(os: Os) -> &'static str {
+    if os == Os::Windows {
+        "The server is running on this PC. If you chose Cancel, Windows Firewall may block other devices. Only at home, go to Settings > Network & internet > your network > Private network. Then open Windows Security > Firewall & network protection > Allow an app through firewall. Allow Switchboard, its hub, node and bundled Python on Private only as they appear."
+    } else {
+        "The server is running on this computer. Try connecting your other computers and phones."
+    }
+}
+
+#[test]
+fn home_notice_does_not_assume_firewall_access() {
+    let notice = home_notice(Os::Windows);
+    assert!(notice.contains("Cancel") && notice.contains("Allow an app") && notice.contains("Private only"));
+    assert!(!notice.contains("can now connect"));
+    assert!(notice.contains("Only at home"));
+    assert!(notice.find("Private network").unwrap() < notice.find("Allow an app").unwrap());
+}
+
 pub(super) fn device_notice(read: Option<bool>, had_list: bool) -> Option<&'static str> {
     match read {
         None => Some("Checking devices…"),
@@ -597,7 +614,7 @@ impl BoardView {
             .on_click(c.cx.listener(|this, _: &ClickEvent, _, cx| this.setup_page(Page::Connections, cx)));
         Strip {
             title: "This is your home computer".into(),
-            sub: "The server is running. Your other computers and phones can now connect to it.".into(),
+            sub: home_notice(s.os).into(),
             body: Some(body),
             buttons: vec![next.into_any_element()],
             ..Default::default()
@@ -1443,8 +1460,8 @@ fn paired_phone(name: &str) -> String {
 }
 
 fn computer_tip() -> &'static str {
-    "To run chats on another computer, choose Add a computer and run the command there. To open the app there, \
-     get an invitation from Settings > Devices > Add a device."
+    "Install Switchboard on the other Mac or PC. Open it and connect with a code or link \
+     from Settings > Devices > Add a device."
 }
 
 #[cfg(test)]
@@ -1452,9 +1469,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pairing_is_separate_from_installing_the_helper() {
+    fn invite_the_other_desktop() {
         assert_eq!(paired_phone("Personal"), "Personal is paired");
-        assert!(computer_tip().contains("Add a computer and run the command"));
+        assert!(computer_tip().contains("Install Switchboard"));
         assert!(computer_tip().contains("Settings > Devices > Add a device"));
     }
 

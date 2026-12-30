@@ -5,9 +5,9 @@
 # link links this PC to the server it runs, so its own chats show on the board. keys says how the other computers
 # reach this one (server\keys.py); code, pair, devices and forget are switchboard-node's own, passed on.
 # uninstall removes Switchboard from this PC: the helper's changes to Claude Code, switchboard-node, the server and
-# its logon tasks, Switchboard's own Python, and the app when its uninstaller is here. Settings, history and keys
+# its logon tasks, Switchboard's own Python, keeping the desktop app. Settings, history and keys
 # stay unless --purge is given. It says what it removed and what it left.
-param([string]$Verb = 'status', [Parameter(ValueFromRemainingArguments = $true)] $Rest)
+param([string]$Verb = 'status', [Parameter(ValueFromRemainingArguments = $true)] $Rest = @())
 $ErrorActionPreference = 'Stop'
 
 # (SWITCHBOARD_BASE and the ports below are for this script's own tests, and for a server run on other ports beside
@@ -266,7 +266,11 @@ function Link {
         if ($first) { exit 3 }
         Write-Host 'This server has no hub, so computers are added over ssh. Run: switchboard.ps1 setup'; exit 1
     }
-    if ((Test-Path $NodeCfg) -and (Test-Path $NodeExe)) {
+    # Only resume a partially installed link to this exact local hub. Never replace a pairing.
+    $resume = $first -and ($Rest -contains '--resume-home') -and (Test-Path $NodeCfg) -and
+        ((Test-Path (Join-Path $Base 'first-home.pending')) -or (Test-Path (Join-Path $Base 'restore-home.link'))) -and
+        ((Get-Content -Raw -LiteralPath $NodeCfg | ConvertFrom-Json).hub -eq "127.0.0.1:$HubPort")
+    if (-not $resume -and (Test-Path $NodeCfg) -and (Test-Path $NodeExe)) {
         if (-not $first) { Write-Host "This computer is linked already. To link it again, first run: `"$NodeExe`" uninstall" }
         exit 3
     }
@@ -283,7 +287,7 @@ function Link {
         foreach ($i in 1..$HubWait) { $n = Ask 'nodes'; if ($null -ne $n) { break }; Start-Sleep 1 }
         if ($null -eq $n) { Write-Host 'The hub on this computer did not answer.'; exit 1 }
         if ($first -and -not ($n -eq '0' -and (Ask 'fleet') -eq '0')) { exit 3 }
-    } elseif ($first) { exit 3 }  # linked by an earlier run whose last step failed: only `link` finishes it
+    } elseif ($first -and -not $resume) { exit 3 }
     if (-not (Test-Path $node) -or (Get-Item $node).Length -eq 0) { Write-Host 'This server has no switchboard-node for this kind of computer.'; exit 1 }
     if (-not (Test-Path $sb)) {
         New-Item -ItemType Directory -Force (Split-Path $sb) | Out-Null
@@ -407,8 +411,12 @@ function Uninstall {
     # that was stopped halfway finds it again.
     $Tool = @((Join-Path $App 'server\leftovers.py'), (Join-Path $Base 'uninstall\leftovers.py')) | Where-Object { Test-Path $_ } | Select-Object -First 1
     $keys = $yes
-    if (-not $yes -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
-        $q = if ($beside) { "Remove only the Switchboard server in ${Base}? [y/N]" } elseif ($purge) { 'Remove Switchboard from this PC, with its settings, history and keys? [y/N]' } else { 'Remove Switchboard from this PC? Settings and history are kept. [y/N]' }
+    if (-not $yes) {
+        if (-not [Environment]::UserInteractive -or [Console]::IsInputRedirected) {
+            Write-Host "Run uninstall in an interactive PowerShell window to confirm. Nothing was removed."
+            exit 1
+        }
+        $q = if ($beside) { "Remove only the Switchboard server in ${Base}? [y/N]" } elseif ($purge) { 'Remove the home server and helper, with its settings, history and keys? [y/N]' } else { 'Remove the home server and helper? Settings and history are kept. [y/N]' }
         if ((Read-Host $q) -notmatch '^(y|yes)$') { Write-Host 'Nothing was removed.'; exit 1 }
         if ($purge -and -not $beside -and $Tool -and $Py) {
             $here = @(Run-Out $Py @($Tool, 'keys', '--os', 'windows'))
@@ -469,13 +477,6 @@ function Uninstall {
     }
     if ($gone.Count) { $removed += "the logon tasks $($gone -join ', '), which started them" }
 
-    # 4. the app, through its own uninstaller when it is here
-    $AppUn = Join-Path $env:LOCALAPPDATA 'Programs\Switchboard\Uninstall Switchboard.exe'
-    if (Test-Path $AppUn) {
-        $a = @('--uninstall', '--quiet'); if ($purge) { $a += '--remove-data' }
-        try { $p = Start-Process -FilePath $AppUn -ArgumentList $a -Wait -PassThru; $ok = ($p.ExitCode -eq 0) } catch { $ok = $false }
-        if ($ok) { $removed += 'the Switchboard app' } else { $left += "$(Split-Path $AppUn)  the app. Remove it in Settings, Apps." }
-    }
 
     # 5. settings, history, logs, copies, keys, and what stays whatever is asked for
     $swept = $false

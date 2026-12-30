@@ -306,6 +306,7 @@ impl AppState {
                 result
             },
             move |s, res, cx| {
+                s.track_start_draft(&w.id, &res);
                 s.settle_work(&w.id, matches!(talk::outcome(&res), Outcome::Unsure), cx);
                 if w.home != s.chat_home() {
                     return;

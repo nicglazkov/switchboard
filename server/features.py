@@ -4818,7 +4818,7 @@ class Features:
         try:
             self._refresh_inventory()
         except Exception:
-            log('machine inventory failed: ' + traceback.format_exc())
+            log('computer inventory failed: ' + traceback.format_exc())
         try:
             self.browse.refresh_all()
         except Exception:

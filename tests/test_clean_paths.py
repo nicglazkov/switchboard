@@ -87,7 +87,7 @@ class EveryReleaseBuildTest(unittest.TestCase):
         self.assertIn("CARGO_PROFILE_RELEASE_LTO = 'thin'", windows)
         self.assertIn("CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '8'", windows)
         builds = re.findall(r'^\s*cargo build --config \$cleanPaths --release --locked -q (.+)$', windows, re.M)
-        self.assertEqual(builds, ['-p sb-node -p sb-hub -p sb-desktop', '-p sb-install'])
+        self.assertEqual(builds, ['-p sb-node -p sb-hub', '-p sb-desktop', '-p sb-install'])
         self.assertIn('CARGO_TARGET_DIR="$PWD/target"', (SCRIPTS / 'remote/linux-build.sh').read_text())
         dmg = (SCRIPTS / 'build-dmg.sh').read_text()
         self.assertIn('Switchboard-mac.zip.build', dmg)

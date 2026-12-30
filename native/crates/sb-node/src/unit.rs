@@ -158,16 +158,21 @@ pub fn service_context(proc: &Path, pid: u32) -> Option<(String, u32)> {
     Some((group, parent))
 }
 
+fn request_commands(python: &str, sb: &str) -> [String; 2] {
+    let boot = crate::link::RPC_BOOT;
+    [format!("{python}\0{sb}\0rpc\0"), format!("{python}\0-I\0-c\0{boot}\0{sb}\0rpc\0")]
+}
+
 /// Requests (`sb.py rpc`) in `group` whose parent is `parent` (and not `skip`).
 pub fn requests_in(proc: &Path, group: &str, parent: u32, skip: u32, python: &str, sb: &str) -> Vec<Left> {
     let read = |pid: u32, what: &str| std::fs::read_to_string(proc.join(pid.to_string()).join(what)).ok();
-    let asked = format!("{python}\0{sb}\0rpc\0");
+    let asked = request_commands(python, sb);
     let mut out: Vec<Left> = std::fs::read_dir(proc)
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|&pid| pid != skip && read(pid, "cmdline").as_deref() == Some(asked.as_str()))
+        .filter(|&pid| pid != skip && read(pid, "cmdline").is_some_and(|cmd| asked.contains(&cmd)))
         .filter(|&pid| read(pid, "cgroup").as_deref() == Some(group))
         .filter_map(|pid| {
             let (p, started) = parent_and_start(&read(pid, "stat")?)?;
@@ -195,14 +200,14 @@ fn is_reaper(proc: &Path, pid: u32) -> bool {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn orphaned_service_requests(proc: &Path, service: &str, python: &str, sb: &str) -> Vec<Left> {
     let read = |pid: u32, what: &str| std::fs::read_to_string(proc.join(pid.to_string()).join(what)).ok();
-    let asked = format!("{python}\0{sb}\0rpc\0");
+    let asked = request_commands(python, sb);
     let suffix = format!("/{service}");
     let mut out: Vec<Left> = std::fs::read_dir(proc)
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|&pid| read(pid, "cmdline").as_deref() == Some(asked.as_str()))
+        .filter(|&pid| read(pid, "cmdline").is_some_and(|cmd| asked.contains(&cmd)))
         .filter(|&pid| read(pid, "cgroup").is_some_and(|g| g.trim_end().ends_with(&suffix)))
         .filter_map(|pid| {
             let (p, started) = parent_and_start(&read(pid, "stat")?)?;
@@ -518,6 +523,7 @@ mod tests {
             std::fs::write(p.join("cmdline"), argv.iter().map(|a| format!("{a}\0")).collect::<String>()).unwrap();
         };
         let rpc = ["python3", "/h/sb.py", "rpc"];
+        let cached = ["python3", "-I", "-c", crate::link::RPC_BOOT, "/h/sb.py", "rpc"];
         put(100, 9, "node.service", &["/h/switchboard-node", "run"]);
         put(101, 9, "node.service", &rpc); // left by the run before
         put(102, 100, "node.service", &rpc); // this run's own
@@ -525,9 +531,11 @@ mod tests {
         put(104, 50, "node.service", &rpc); // somebody's, in a chat
         put(105, 9, "node.service", &["tmux", "new-session"]);
         put(106, 9, "node.service", &["python3", "/h/sb.py", "launcher"]);
+        put(107, 9, "node.service", &cached);
+        put(108, 9, "node.service", &["python3", "-I", "-c", "other", "/h/sb.py", "rpc"]);
         std::fs::create_dir_all(d.join("self")).unwrap();
         let found = leftover_requests(&d, 100, "python3", "/h/sb.py");
-        assert_eq!(found, [Left { pid: 101, started: "10177".into() }]);
+        assert_eq!(found, [Left { pid: 101, started: "10177".into() }, Left { pid: 107, started: "10777".into() }]);
         put(100, 9, "session-3.scope", &["/h/switchboard-node", "run"]);
         assert_eq!(leftover_requests(&d, 100, "python3", "/h/sb.py"), [], "not run by a service");
         let _ = std::fs::remove_dir_all(&d);
@@ -549,10 +557,11 @@ mod tests {
             std::fs::write(p.join("cmdline"), argv.iter().map(|a| format!("{a}\0")).collect::<String>()).unwrap();
         };
         let rpc = ["python3", "/h/sb.py", "rpc"];
+        let cached = ["python3", "-I", "-c", crate::link::RPC_BOOT, "/h/sb.py", "rpc"];
         put(9, 1, "init.scope", &["/lib/systemd/systemd", "--user"]);
         put(10, 9, "switchboard-node.service", &["/h/switchboard-node", "run"]);
         put(20, 9, "switchboard-node.service", &["tar", "-cf", "state.tar"]); // hanging home step
-        put(21, 9, "switchboard-node.service", &rpc); // hanging request
+        put(21, 9, "switchboard-node.service", &cached); // hanging request
         put(22, 9, "switchboard-node.service", &rpc); // request that finishes in time
         put(23, 50, "switchboard-node.service", &rpc); // user's sb.py in a chat
         put(24, 9, "switchboard-node.service", &["tmux", "new-session"]);

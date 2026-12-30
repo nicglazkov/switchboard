@@ -4,6 +4,12 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-check-cfg=cfg(windows_kit)");
+    println!("cargo:rerun-if-env-changed=SB_WINDOWS_KIT");
+    if let Ok(file) = std::env::var("SB_WINDOWS_KIT") {
+        println!("cargo:rerun-if-changed={file}");
+        println!("cargo:rustc-cfg=windows_kit");
+    }
     // The build id ("Restart to update" compares it with the download page); set by the build scripts.
     println!("cargo:rerun-if-env-changed=SB_BUILD");
     println!("cargo:rerun-if-changed=../../packaging/windows/app.ico");

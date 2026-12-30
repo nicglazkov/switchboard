@@ -623,7 +623,8 @@ fn quick_path(path: &str) -> bool {
         "/api/groups",
         "/api/budget",
     ];
-    OWN.contains(&p) || p == "/api/server" || p.starts_with("/api/server/")
+    // Login, restart and update can spend 30 seconds verifying Windows tasks.
+    OWN.contains(&p) || matches!(p, "/api/server" | "/api/server/logs")
 }
 
 /// The most an answer to a GET may be, as it comes and unpacked.
@@ -3635,6 +3636,9 @@ mod tests {
             "/api/new",
             "/api/folders/studio",
             "/api/serverless",
+            "/api/server/login",
+            "/api/server/restart",
+            "/api/server/update",
         ] {
             assert!(!quick_path(p), "{p}");
         }

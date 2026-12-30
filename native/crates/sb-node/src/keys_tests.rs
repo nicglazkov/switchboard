@@ -633,15 +633,16 @@ async fn a_computer_pairs_with_a_link_reaches_home_and_is_cut_off_when_removed()
     assert_eq!(status, 200, "{v}");
     assert!(v["code"].is_null() && v["expires"].as_u64().unwrap() > 0, "{v}");
     let link = v["link"].as_str().unwrap().to_string();
-    assert!(link.starts_with("switchboard://pair/1?"), "{link}");
+    assert!(link.starts_with("switchboard://pair/1?"));
 
     // the other computer joins with it
     let member = computer(&md, hub_addr, server).await;
-    let no_address = member.join(&link, None, vec![], false).await.unwrap_err();
+    let old = link.split("&n=").next().unwrap();
+    let no_address = member.join(old, None, vec![], false).await.unwrap_err();
     assert!(no_address.contains("--addr"), "{no_address}");
     // a pairing that failed leaves no key behind on a computer that had none
     assert!(!md.join("device.key").exists() && !md.join("device.key.bak").exists(), "{:?}", std::fs::read_dir(&md));
-    let welcome = member.join(&link, Some("Laptop".into()), home.addrs(), false).await.unwrap();
+    let welcome = member.join(&link, Some("Laptop".into()), vec![], false).await.unwrap();
     assert_eq!((welcome.machine.as_deref(), welcome.token.as_deref()), (Some("laptop"), Some("tok-laptop")));
     assert_eq!(*hub.machines.lock().unwrap(), vec!["laptop".to_string()]);
     let cfg = crate::load_from(&md.join("node.json")).unwrap();
@@ -781,7 +782,7 @@ async fn a_computer_with_keys_off_joins_through_its_helper_and_every_refusal_has
     let (status, v) = join(json!({"input": "ABCD-EFGH"})).await;
     assert_eq!((status, said(&v)), (409, (Some(false), Some("no_relay".into()), true)), "{v}");
     let link = home.pair_new().await.unwrap().link;
-    let (status, v) = join(json!({"input": link})).await;
+    let (status, v) = join(json!({"input": link.split("&n=").next().unwrap()})).await;
     assert_eq!((status, said(&v)), (409, (Some(false), Some("link_no_relay".into()), true)), "{v}");
     // a home computer nobody answers at
     let (status, v) = join(json!({"input": link, "addrs": ["127.0.0.1:9"]})).await;

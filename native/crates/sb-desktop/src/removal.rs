@@ -255,10 +255,12 @@ pub fn review() -> Result<Review, String> {
     inventory.desktop(&extras);
     Ok(Review {
         extras,
-        helpers: if inventory.protect_home() || std::env::var_os("HOME").as_deref() != Some(home.as_os_str()) {
+        helpers: if std::env::var_os("HOME").as_deref() != Some(home.as_os_str()) {
             None
         } else {
-            helpers(&home)
+            helpers(&home).filter(|parts| {
+                !inventory.protect_home() || (inventory.verified_server() && parts.home_command(&home).is_some())
+            })
         },
         inventory,
         files: plan,
@@ -628,6 +630,65 @@ fn matching(path: &Path, original: &Path) -> Option<(u64, u64)> {
     }
 }
 
+impl Helpers {
+    fn home_command(&self, home: &Path) -> Option<PathBuf> {
+        self.agent?;
+        self.node?;
+        let cmd = home.join(".local/bin/switchboard");
+        if cmd.canonicalize().ok()? != cmd || !sb_core::hostsetup::server_installed(sb_core::hostsetup::Os::this()) {
+            return None;
+        }
+        matching(&cmd, &self.kit.join("scripts/install/switchboard"))?;
+        Some(cmd)
+    }
+}
+
+pub fn local_home(server: Option<String>, node: Option<&sb_core::keys::NodeStatus>) -> bool {
+    server.as_deref().is_some_and(crate::state::installed_home) && home_node(node)
+}
+
+fn home_node(node: Option<&sb_core::keys::NodeStatus>) -> bool {
+    node.is_some_and(|n| n.role == sb_core::keys::Role::Home && n.id.is_some() && n.home.is_none())
+}
+
+#[test]
+fn home_removal_rejects_another_link_or_server() {
+    use sb_core::keys::{NodeStatus, Role};
+    let mut node = NodeStatus { role: Role::Home, id: Some("here".into()), ..Default::default() };
+    assert!(home_node(Some(&node)));
+    assert!(!local_home(None, Some(&node)));
+    node.role = Role::Member;
+    assert!(!home_node(Some(&node)));
+    assert!(!home_node(None));
+}
+
+pub fn remove_home(
+    plan: Review,
+    settings: String,
+    node: &dyn sb_core::keys::NodeControl,
+    id: Option<String>,
+) -> Result<(), String> {
+    let changed = "Check the home computer and review removal again.";
+    let home = login_home().ok_or(changed)?;
+    let cmd = plan.helpers.as_ref().and_then(|p| p.home_command(&home)).ok_or(changed)?;
+    if check_helpers(&plan)?.1 != settings {
+        return Err(changed.into());
+    }
+    let current = node.status().map_err(|_| changed)?;
+    if current.id != id || current.role != sb_core::keys::Role::Home || current.home.is_some() {
+        return Err(changed.into());
+    }
+    if !quiet(sb_core::quiet::command(cmd).args(["uninstall", "--yes"]))
+        || sb_core::hostsetup::server_installed(sb_core::hostsetup::Os::this())
+        || [".local/bin/switchboard-node", ".claude/switchboard/sb.py", ".local/bin/switchboard-hub"]
+            .iter()
+            .any(|p| home.join(p).try_exists().unwrap_or(true))
+    {
+        return Err("Home removal did not finish. The app stayed here.".into());
+    }
+    run(plan)
+}
+
 fn node_name() -> &'static str {
     if cfg!(target_os = "macos") { "native/dist/switchboard-node-mac" } else { "native/dist/switchboard-node-linux" }
 }
@@ -720,7 +781,12 @@ pub fn check_helpers(plan: &Review) -> Result<(PathBuf, String), String> {
         return Err(changed.into());
     }
     let failed = "Check running chats and waiting work before reviewing removal again.";
-    let Python::Found { path, .. } = find_python(Os::this()) else {
+    let bundled = login_home().map(|h| h.join(".local/share/switchboard/python/bin/python3"));
+    let path = if let Some(path) = bundled.filter(|p| p.is_file()) {
+        path
+    } else if let Python::Found { path, .. } = find_python(Os::this()) {
+        path
+    } else {
         return Err("Couldn’t find Python to check for active chats. The helpers stay here.".into());
     };
     let check = sb_core::quiet::command(&path)

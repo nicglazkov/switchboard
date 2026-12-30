@@ -155,7 +155,8 @@ def why_not(m=None):
 def _probe(url, timeout=1.5):
     try:
         # this computer's own hub and download page: never through a proxy (see nodes.direct_open)
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=timeout) as r:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                               urllib.request.HTTPSHandler(context=releases_mod.context())).open(url, timeout=timeout) as r:
             return r.read(4000)
     except Exception:
         return None
@@ -243,8 +244,10 @@ def info(state, latest=None, now=None, keys=None):
                         f'/releases/latest/download/get-server.sh | bash',
     }
     if m == 'windows' and not why:
-        out['start_at_login'] = winhome.login()
-        if out['start_at_login'] is None:
+        out['start_at_login'], checking = winhome.login_status()
+        if checking:
+            out.update(can_manage=False, why_not='Checking the sign-in tasks...')
+        elif out['start_at_login'] is None:
             out.update(can_manage=False, why_not='Could not verify the Windows sign-in tasks. Check Task Scheduler.')
     if latest:
         out['latest'] = latest
@@ -300,10 +303,20 @@ def logs(part, lines=200):
 def detach(argv, name, log_to=None):
     """Runs argv apart from this server, so stopping the server's service does not stop it too."""
     if sys.platform == 'win32':
-        # Do not inherit the task's process group, pipes, or working directory.
-        with open(log_to or os.devnull, 'ab') as out:
-            subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                             cwd=str(HOME), close_fds=True, creationflags=0x01000208)
+        # A sign-in job may deny CREATE_BREAKAWAY_FROM_JOB. A plain retry
+        # would die with that job. Ask Task Scheduler to launch
+        # under the caller's identity, outside the task, with no window.
+        try:
+            with open(log_to or os.devnull, 'ab') as out:
+                subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                 cwd=str(HOME), close_fds=True, creationflags=0x01000208)
+        except PermissionError as e:
+            if e.winerror != 5:
+                raise
+            try:
+                winhome.launch(argv, HOME, log_to)
+            except subprocess.CalledProcessError as exc:
+                raise OSError(exc.stderr) from exc
         return
     env = dict(os.environ, PATH=f"{BIN}:{os.environ.get('PATH') or '/usr/bin:/bin'}")
     if mode() == 'systemd' and shutil.which('systemd-run'):
@@ -399,7 +412,7 @@ def start_update(state, want, sha, busy_ok=False, now=None):
             durable.put(d / 'state.json', json.dumps(first))
             # The updater runs from a copy: the installer replaces the folder this one is in.
             tool = d / 'selfupdate.py'
-            for f in ('ed25519.py', 'selfupdate.py'):
+            for f in ('ed25519.py', 'selfupdate.py') + (('cacert.pem',) if sys.platform == 'win32' else ()):
                 shutil.copyfile(HERE / f, d / f)
             argv = [sys.executable or 'python3', '-I', str(tool), '--version', want, '--sha256', sha, '--repo', r,
                     '--dir', str(d), '--url', releases_mod.asset(r, want, KIT), '--list', releases_mod.asset(r, want, 'latest.json')]

@@ -1,7 +1,7 @@
 """Announcing the server on the local network as _switchboard._tcp, so the iPhone app finds it without an address
-typed in. The TXT record carries url=<the address to use>. Best effort, with what the machine has: python-zeroconf
-when installed (the server kit carries a copy in server/vendor, used only when the machine has none), else the system's
-own tool (dns-sd on a Mac, avahi-publish on Linux), else nothing (logged)."""
+typed in. The TXT record carries url=<the address to use>. Best effort, with what the machine has: a Mac's own dns-sd,
+else python-zeroconf when installed (the server kit carries a copy in server/vendor, used only when the machine has
+none), else avahi-publish on Linux, else nothing (logged)."""
 import ipaddress, os, shutil, socket, subprocess, sys, threading
 from urllib.parse import urlsplit
 
@@ -115,7 +115,9 @@ def _end_with_us(child):
 def announce(port, cfg, log, which=shutil.which, popen=subprocess.Popen, zeroconf=_zeroconf):
     """Starts announcing and returns how ('zeroconf', 'dns-sd', 'avahi'), or None when nothing on this machine can."""
     url = _url(port, cfg)
-    ServiceInfo, Zeroconf = zeroconf()
+    # On a Mac the system announces for dns-sd. zeroconf would do it from this program, and macOS then asks whether
+    # "python3.13" may find devices on local networks.
+    ServiceInfo, Zeroconf = (None, None) if sys.platform == 'darwin' and which('dns-sd') else zeroconf()
     if Zeroconf:
         zc = None
         try:

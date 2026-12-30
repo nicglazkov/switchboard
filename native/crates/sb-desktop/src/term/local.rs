@@ -376,6 +376,13 @@ fn home() -> Option<String> {
 pub fn spawn(p: &Profile, cols: u16, rows: u16) -> std::io::Result<(Conn, Pty)> {
     let pair = native_pty_system().openpty(size(cols, rows)).map_err(io_err)?;
     let mut cmd = CommandBuilder::new(&p.program);
+    #[cfg(windows)]
+    if let Some(profile) = home() {
+        let bin = std::path::Path::new(&profile).join(".local/bin");
+        if ["claude.exe", "codex.exe"].iter().any(|name| bin.join(name).is_file()) {
+            add_agent_bin(&mut cmd, bin);
+        }
+    }
     cmd.args(&p.args);
     let lang = std::env::var("LANG").ok();
     for (k, v) in shells::env(lang.as_deref()) {
@@ -390,6 +397,12 @@ pub fn spawn(p: &Profile, cols: u16, rows: u16) -> std::io::Result<(Conn, Pty)> 
     }
     let mut reader = pair.master.try_clone_reader().map_err(io_err)?;
     let mut writer = pair.master.take_writer().map_err(io_err)?;
+    // Windows hands "ignore Ctrl+C" down to every child, and what started this app (an updater, ssh) may have it set.
+    #[cfg(windows)]
+    // SAFETY: no handler is passed; this only clears that setting for this process and its children.
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
+    }
     let mut child = pair.slave.spawn_command(cmd).map_err(io_err)?;
     drop(pair.slave); // the shell holds the only slave side, so its exit ends our reads
     let pid = child.process_id();
@@ -712,8 +725,14 @@ fn interrupt_console(killer: &Killer, pid: Option<u32>) -> Option<bool> {
     if shell.is_none() {
         return Some(false);
     }
+    // The test program has no main of the app: there a test of this name does the same.
+    let args: &[&str] = if cfg!(test) {
+        &["--ignored", "--exact", "term::local::interrupts_the_console_it_is_told"]
+    } else {
+        &["--interrupt-local-console"]
+    };
     let Ok(mut helper) = sb_core::quiet::command(exe)
-        .arg("--interrupt-local-console")
+        .args(args)
         .stdin(std::process::Stdio::piped())
         .creation_flags(DETACHED_PROCESS)
         .spawn()
@@ -791,14 +810,30 @@ fn same_desktop(pid: u32) -> bool {
 
 #[cfg(windows)]
 pub(crate) fn interrupt_helper() {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::Console::*;
     let mut args = std::env::args_os().skip(1);
     if !args.next().is_some_and(|a| a == "--interrupt-local-console") {
         return;
     }
+    if args.next().is_some() {
+        std::process::exit(1);
+    }
+    interrupt_told();
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "interrupt_console starts it"]
+fn interrupts_the_console_it_is_told() {
+    interrupt_told();
+}
+
+/// Ctrl+C to the console of the process whose number comes in on stdin.
+#[cfg(windows)]
+fn interrupt_told() -> ! {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Console::*;
     let mut bytes = [0; 4];
-    if args.next().is_some() || std::io::stdin().read_exact(&mut bytes).is_err() {
+    if std::io::stdin().read_exact(&mut bytes).is_err() {
         std::process::exit(1);
     }
     let pid = u32::from_le_bytes(bytes);
@@ -895,6 +930,126 @@ fn full_output_queue_keeps_an_interrupt_failure_without_blocking_close() {
     assert!(keys.lock().interrupt_notice.is_none());
 }
 
+/// A shell in the empty home folder that criteria.py made, never in the person's own.
+#[cfg(all(test, windows))]
+fn scratch_shell(program: &str, args: &[&str]) -> (std::path::PathBuf, Conn, Pty) {
+    let root = std::env::current_dir().unwrap();
+    assert_eq!(root, std::path::PathBuf::from(std::env::var_os("SB_TRIES_HOME").unwrap()));
+    assert_eq!(root, std::path::PathBuf::from(home().unwrap()));
+    let args = args.iter().map(|a| a.to_string()).collect();
+    let (conn, pty) =
+        spawn(&Profile { id: "try".into(), name: "try".into(), program: program.into(), args }, 80, 24).unwrap();
+    // The console starts nothing until its question about the cursor is answered. In the app the terminal does that.
+    conn.tx.try_send(ToHub::Input(b"\x1b[1;1R".to_vec())).unwrap();
+    (root, conn, pty)
+}
+
+/// What the terminal got so far, for a failed check.
+#[cfg(all(test, windows))]
+fn shown(conn: &Conn) -> String {
+    let mut all = Vec::new();
+    while let Ok(m) = conn.rx.try_recv() {
+        if let FromHub::Data(b) = m {
+            all.extend(b);
+        }
+    }
+    String::from_utf8_lossy(&all).escape_debug().to_string()
+}
+
+/// The text of a file that a shell wrote, whatever its encoding, once it is there and says something.
+#[cfg(all(test, windows))]
+fn written(file: &std::path::Path, seconds: u64) -> Option<String> {
+    let end = Instant::now() + Duration::from_secs(seconds);
+    while Instant::now() < end {
+        let bytes = std::fs::read(file).unwrap_or_default();
+        let text: String = bytes.iter().filter(|b| b.is_ascii_graphic()).map(|b| *b as char).collect();
+        if !text.is_empty() {
+            return Some(text);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    None
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires the isolated criteria.py environment"]
+fn windows_shells_move_with_home_end_and_ctrl_arrows() {
+    use sb_core::term::keys::{Mods, edit_key, encode};
+    // Nothing goes into the person's own PowerShell history.
+    let quiet = ["-NoLogo", "-NoProfile", "-NoExit", "-Command", "Set-PSReadLineOption -HistorySaveStyle SaveNothing"];
+    for (n, program, args) in
+        [(1, std::env::var("COMSPEC").unwrap(), &["/D", "/Q"][..]), (2, "powershell.exe".into(), &quiet[..])]
+    {
+        let (root, conn, pty) = scratch_shell(&program, args);
+        let send = |b: &[u8]| conn.tx.try_send(ToHub::Input(b.to_vec())).unwrap();
+        let ready = root.join(format!("ready{n}"));
+        send(format!("echo yes >ready{n}\r").as_bytes());
+        assert!(written(&ready, 30).is_some(), "{program} never answered: {}", shown(&conn));
+        let press = |key: &str, ctrl: bool| {
+            let mods = Mods { ctrl, ..Mods::NONE };
+            assert_eq!(edit_key(key, mods, false, false, true), None);
+            send(&encode(key, mods, false).unwrap());
+            std::thread::sleep(Duration::from_millis(150));
+        };
+        send(b"cho ab cd");
+        press("home", false);
+        send(b"e");
+        press("end", false);
+        send(b" f");
+        press("left", true);
+        send(b"X");
+        press("home", false);
+        press("right", true);
+        send(b"Y");
+        press("end", false);
+        send(format!(" >keys{n}\r").as_bytes());
+        assert_eq!(
+            written(&root.join(format!("keys{n}")), 10).as_deref(),
+            Some("YabcdXf"),
+            "{program}: {}",
+            shown(&conn)
+        );
+        conn.tx.try_send(ToHub::Close).unwrap();
+        drop((conn, pty));
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires the isolated criteria.py environment"]
+fn ctrl_c_ends_a_windows_program_that_does_not_read() {
+    let (root, conn, pty) = scratch_shell(&std::env::var("COMSPEC").unwrap(), &["/D", "/Q"]);
+    let send = |b: &[u8]| conn.tx.try_send(ToHub::Input(b.to_vec())).unwrap();
+    let line = b"echo ran>marker\r";
+    for (n, stuck) in [(1, false), (2, true)] {
+        send(
+            format!("\"%SB_TRY_PYTHON%\" -I -B -c \"import time;open('ready{n}','w').write('yes');time.sleep(60)\"\r")
+                .as_bytes(),
+        );
+        assert!(written(&root.join(format!("ready{n}")), 20).is_some(), "the program never started");
+        if stuck {
+            assert!(pty.paste(&conn.tx, line.repeat(256 * 1024 / line.len() + 1)));
+            let end = Instant::now() + Duration::from_secs(5);
+            while !pty.keys.lock().writing || pty.keys.sent(Duration::from_millis(300)) {
+                assert!(Instant::now() < end, "the paste never blocked");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        send(&[CTRL_C]);
+        std::thread::sleep(Duration::from_millis(1500));
+        send(format!("echo yes>after{n}\r").as_bytes());
+        assert!(
+            written(&root.join(format!("after{n}")), 10).is_some(),
+            "no shell again, stuck paste: {stuck}: {}",
+            shown(&conn)
+        );
+    }
+    conn.tx.try_send(ToHub::Close).unwrap();
+    drop((conn, pty));
+    assert!(!root.join("marker").exists(), "the paste ran after Ctrl+C");
+}
+
 #[cfg(all(test, windows))]
 #[test]
 #[ignore = "requires the isolated criteria.py environment"]
@@ -909,16 +1064,7 @@ fn close_blocked_windows_shell_in_scratch_home() {
         unsafe { OwnedHandle::from_raw_handle(raw) }
     }
 
-    let root = std::env::current_dir().unwrap();
-    assert_eq!(root, std::path::PathBuf::from(std::env::var_os("SB_TRIES_HOME").unwrap()));
-    assert_eq!(root, std::path::PathBuf::from(home().unwrap()));
-    let shell = Profile {
-        id: "cmd".into(),
-        name: "cmd".into(),
-        program: std::env::var("COMSPEC").unwrap(),
-        args: vec!["/D".into(), "/Q".into()],
-    };
-    let (conn, pty) = spawn(&shell, 80, 24).unwrap();
+    let (root, conn, pty) = scratch_shell(&std::env::var("COMSPEC").unwrap(), &["/D", "/Q"]);
     let parent = watch(pty.pid.unwrap());
     let command = b"\"%SB_TRY_PYTHON%\" -I -B -c \"import os,time,pathlib;pathlib.Path('ready').write_text(str(os.getpid()));time.sleep(30)\"\r";
     conn.tx.try_send(ToHub::Input(command.to_vec())).unwrap();
@@ -944,4 +1090,28 @@ fn close_blocked_windows_shell_in_scratch_home() {
         assert_eq!(unsafe { WaitForSingleObject(process.as_raw_handle(), 5000) }, 0);
     }
     assert!(!root.join("marker").exists());
+}
+
+// The native installer can leave its bin directory out of both registry PATHs.
+// Preserve the PTY's search order and extend only this new shell's environment.
+#[cfg(any(windows, test))]
+fn add_agent_bin(cmd: &mut CommandBuilder, bin: std::path::PathBuf) {
+    let mut paths: Vec<_> = cmd.get_env("PATH").into_iter().flat_map(std::env::split_paths).collect();
+    if bin.is_absolute() && !paths.contains(&bin) {
+        paths.push(bin);
+        if let Ok(path) = std::env::join_paths(paths) {
+            cmd.env("PATH", path);
+        }
+    }
+}
+
+#[test]
+fn first_terminal_adds_native_agent_bin_once_and_last() {
+    let mut cmd = CommandBuilder::new("shell");
+    let root = std::env::temp_dir();
+    let bin = root.join("profile with spaces/.local/bin");
+    cmd.env("PATH", &root);
+    add_agent_bin(&mut cmd, bin.clone());
+    add_agent_bin(&mut cmd, bin.clone());
+    assert_eq!(std::env::split_paths(cmd.get_env("PATH").unwrap()).collect::<Vec<_>>(), [root, bin]);
 }

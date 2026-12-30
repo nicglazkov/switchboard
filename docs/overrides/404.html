@@ -1,8 +1,8 @@
 {% extends "main.html" %}
 {% block content %}
-  <h1>This page isn't here</h1>
-  <p>
-    The page may have moved when the documentation was reorganized. Try the search at the top, or start from the
-    <a href="{{ config.site_url }}">home page</a>.
-  </p>
+  <p class="sb-meta">404</p>
+  <h1>Page not found</h1>
+  <p>Try searching for a few words from the page, or pick up here.</p>
+  <a class="md-button md-button--primary" href="{{ config.site_url }}">Home</a>
+  <a class="md-button" href="{{ config.site_url }}troubleshooting/">Troubleshooting</a>
 {% endblock %}

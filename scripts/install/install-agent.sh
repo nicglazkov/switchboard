@@ -25,6 +25,7 @@
 # one does not run here.
 set -euo pipefail
 
+BUNDLED=0
 SERVER="" CODE="" SSHKEY="" NAME="" LABEL="" SB_SRC="" NODE_SRC="" UPDATE=0 PAIR="" RELAY="" DL_PORT=8131 HUB_PORT=8132
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -43,6 +44,7 @@ while [ $# -gt 0 ]; do
     --label) LABEL="$2"; shift ;;
     --sb) SB_SRC="$2"; shift ;;
     --node) NODE_SRC="$2"; shift ;;
+    --bundled) BUNDLED=1 ;;
     --update) UPDATE=1 ;;
     -h|--help) sed -n '2,/^set -e/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
     *) echo "install-agent.sh: unknown option $1 (see --help)" >&2; exit 2 ;;
@@ -112,6 +114,19 @@ case "$(uname -m)" in arm64|aarch64) ARCH=arm64 ;; x86_64|amd64) ARCH=x86_64 ;; 
 PY_OWN="$HOME/.local/share/switchboard/python"
 py_runs() { "$1" -c 'import sys, ssl, hashlib; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; }
 PY=""
+publish_python() {
+  mkdir "$PY_OWN.installing" || die "Another Python install may still be running. Check $PY_OWN.installing"
+  swap_lock="$PY_OWN.installing"
+  if [ -e "$PY_OWN" ] || [ -L "$PY_OWN" ]; then
+    mv "$PY_OWN" "$stage/previous" || die "Could not move $PY_OWN"
+  fi
+  mv "$stage/new" "$PY_OWN" || die "Could not install $PY_OWN"
+  rm -rf "$stage"
+  stage=""
+  rmdir "$swap_lock"
+  swap_lock=""
+  say "Python: Switchboard's own, in $PY_OWN"
+}
 own_python() {  # downloads and unpacks the server's Python for this kind of computer; 1 when there is none to use
   local name="python-$OSN-$ARCH.tar.gz" base="http://$SERVER:$DL_PORT/python" want
   [ -n "$SERVER" ] && [ -n "$ARCH" ] || return 1
@@ -124,17 +139,7 @@ own_python() {  # downloads and unpacks the server's Python for this kind of com
   stage=$(mktemp -d "$PY_OWN.stage.XXXXXX") || return 1
   if mkdir "$stage/new" && tar -xzf "$TMP/$name" -C "$stage/new" --strip-components 1 2>/dev/null &&
      py_runs "$stage/new/bin/python3" && printf '%s\n' "$want" > "$stage/new/.pin"; then
-    mkdir "$PY_OWN.installing" || die "Another Python install may still be running. Check $PY_OWN.installing"
-    swap_lock="$PY_OWN.installing"
-    if [ -e "$PY_OWN" ] || [ -L "$PY_OWN" ]; then
-      mv "$PY_OWN" "$stage/previous" || die "Could not move $PY_OWN"
-    fi
-    mv "$stage/new" "$PY_OWN" || die "Could not install $PY_OWN"
-    rm -rf "$stage"
-    stage=""
-    rmdir "$swap_lock"
-    swap_lock=""
-    say "Python: Switchboard's own, in $PY_OWN"
+    publish_python
     return 0
   fi
   rm -rf "$stage"
@@ -143,6 +148,15 @@ own_python() {  # downloads and unpacks the server's Python for this kind of com
   return 1
 }
 if [ -x "$PY_OWN/bin/python3" ] && py_runs "$PY_OWN/bin/python3"; then PY="$PY_OWN/bin/python3"
+elif [ "$BUNDLED" = 1 ]; then
+  tree="$(dirname "$0")/../../python/mac-$ARCH"
+  py_runs "$tree/bin/python3" || die "Reinstall Switchboard to get Python for this Mac."
+  mkdir -p "$(dirname "$PY_OWN")"
+  stage=$(mktemp -d "$PY_OWN.stage.XXXXXX")
+  cp -R "$tree" "$stage/new"
+  py_runs "$stage/new/bin/python3" || die "Switchboard's Python could not start."
+  publish_python
+  PY="$PY_OWN/bin/python3"
 elif own_python; then PY="$PY_OWN/bin/python3"
 else PY=$(command -v python3 || true)
 fi

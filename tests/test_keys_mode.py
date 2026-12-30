@@ -651,7 +651,8 @@ class AnnouncementTest(unittest.TestCase):
             def close(self):
                 self.closed = True
         cfg = mock.Mock(origins=['http://10.0.0.5:8130'])
-        how = self.bonjour.announce(8130, cfg, lambda line: None, zeroconf=lambda: (lambda *a, **kw: object(), Zc))
+        how = self.bonjour.announce(8130, cfg, lambda line: None, which=lambda t: None,
+                                    zeroconf=lambda: (lambda *a, **kw: object(), Zc))
         self.assertEqual(how, 'zeroconf')
         self.assertEqual(self.bonjour.stop(), 1)
         self.assertTrue(made[0].closed)

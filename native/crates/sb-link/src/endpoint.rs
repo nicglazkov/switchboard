@@ -418,6 +418,10 @@ pub struct PairOutgoing {
 }
 
 impl PairOutgoing {
+    pub fn remote(&self) -> Option<SocketAddr> {
+        path_of(&self.conn).2
+    }
+
     pub fn finish(self) {
         self.conn.close(CLOSE_DONE.into(), b"done");
     }
@@ -449,6 +453,12 @@ pub struct Peer {
     pub id: DeviceId,
     pub relay: Option<String>,
     pub addrs: Vec<SocketAddr>,
+}
+
+impl Peer {
+    fn pair_timeout(&self, dial: Duration) -> Duration {
+        if self.relay.is_some() { dial } else { dial.min(Duration::from_secs(7)) }
+    }
 }
 
 /// Validate with both the pairing link rules and the transport before saving a setting.
@@ -887,14 +897,16 @@ impl LinkEndpoint {
 
     /// Connects to `peer` to pair with it and opens the one stream the exchange runs on.
     pub async fn pair_dial(&self, peer: &Peer) -> io::Result<PairOutgoing> {
-        let addr = addr_of(peer, self.relay.as_deref())?;
-        let conn = match self.direct_first(peer, ALPN_PAIR).await {
-            Some(conn) => conn,
-            None => tokio::time::timeout(self.clocks.dial, self.ep.connect(addr, ALPN_PAIR))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the other computer did not answer"))?
-                .map_err(|e| other(format!("{e:#}")))?,
-        };
+        // One authenticated QUIC dial with all paths, including on macOS.
+        let mut addr = addr_of(peer, self.relay.as_deref())?;
+        for a in &peer.addrs {
+            addr = addr.with_ip_addr(*a);
+        }
+        let wait = peer.pair_timeout(self.clocks.dial);
+        let conn = tokio::time::timeout(wait, self.ep.connect(addr, ALPN_PAIR))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the other computer did not answer"))?
+            .map_err(|e| other(format!("{e:#}")))?;
         let (send, recv) = conn.open_bi().await.map_err(other)?;
         let channel = channel_of(&conn)?;
         Ok(PairOutgoing { stream: LinkStream::new(send, recv), host: peer.id, joiner: self.id, channel, conn })

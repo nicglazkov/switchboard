@@ -234,6 +234,10 @@ fn preview_covers(cache: Option<&(bool, uninstall::Plan)>, remove_data: bool, fr
     })
 }
 
+fn open_on_finish(uninstall: bool) -> bool {
+    !uninstall
+}
+
 impl Installer {
     fn new(args: &Args, window: &mut Window, cx: &mut Context<Self>) -> Installer {
         window.observe_window_appearance(|window, _| window.refresh()).detach();
@@ -269,7 +273,7 @@ impl Installer {
             stuck: false,
             closing: false,
             notes: vec![],
-            open_after: false,
+            open_after: open_on_finish(args.uninstall),
             // On by default: the disk image isn't needed once the app is installed.
             eject_after: true,
             force_tx: None,
@@ -412,6 +416,12 @@ impl Installer {
         self.closing = false;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_too = stop.clone();
+        let platform = self.p.clone();
+        let app = if self.uninstalling {
+            self.installed.as_ref().map(|(_, path, _)| path.clone())
+        } else {
+            self.setup.as_ref().ok().map(|s| s.dest.clone())
+        };
         let thread = std::thread::spawn(move || {
             let stop = || stop_too.load(Ordering::Relaxed);
             let ev_tx = tx.clone();
@@ -419,13 +429,7 @@ impl Installer {
                 let _ = ev_tx.send(Msg::Event(e));
             };
             let mut ask = || {
-                loop {
-                    match force_rx.recv_timeout(Duration::from_millis(100)) {
-                        Ok(yes) => return yes,
-                        Err(mpsc::RecvTimeoutError::Timeout) if !stop() => {}
-                        Err(_) => return false,
-                    }
-                }
+                wait_for_choice(&force_rx, stop, || app.as_ref().is_some_and(|path| platform.running(path).is_empty()))
             };
             let res = work(&stop, &mut ask, &mut ev);
             let _ = tx.send(Msg::Finished(res));
@@ -631,7 +635,7 @@ impl Installer {
             stuck: false,
             closing: false,
             notes: vec![],
-            open_after: false,
+            open_after: open_on_finish(shot.starts_with("uninstall")),
             eject_after: false,
             force_tx: None,
             theme_override,
@@ -793,6 +797,15 @@ fn only_a_new_install_asks_how_to_connect() {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "shots")]
+    #[test]
+    fn finishing_opens_once_without_login_or_dock_changes() {
+        let v = Installer::sample("done", None);
+        assert!(v.open_after);
+        assert!(!v.choices.open_at_login && !v.choices.add_to_dock);
+        assert!(!Installer::sample("uninstall-done", None).open_after);
+    }
+
     #[test]
     fn new_removals_need_a_new_preview() {
         let layout = uninstall::Layout { node: Some("helper".into()), ..Default::default() };
@@ -852,4 +865,30 @@ mod tests {
         assert!(!closes_after(&Ok(Outcome { notes: vec!["The old copy couldn't be removed.".into()] })));
         assert!(!closes_after(&Err("Couldn't copy the app (disk full). Nothing was changed.".into())));
     }
+}
+
+// While the question is up the user can still quit in the app itself.
+fn wait_for_choice(rx: &mpsc::Receiver<bool>, stop: impl Fn() -> bool, closed: impl Fn() -> bool) -> bool {
+    loop {
+        match rx.recv_timeout(Duration::from_millis(400)) {
+            Ok(yes) => return yes,
+            Err(mpsc::RecvTimeoutError::Timeout) if !stop() && !closed() => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+#[test]
+fn late_quit_ends_the_prompt_without_force() {
+    let (_tx, rx) = mpsc::channel();
+    let checks = std::cell::Cell::new(0);
+    assert!(!wait_for_choice(
+        &rx,
+        || false,
+        || {
+            checks.set(checks.get() + 1);
+            checks.get() == 2
+        }
+    ));
+    assert_eq!(checks.get(), 2);
 }

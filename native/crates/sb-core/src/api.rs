@@ -2333,6 +2333,9 @@ pub struct ApiPostReply {
 /// GET /api/job/server/<id>
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ApiJob {
+    /// A card answer need not appear as a user turn in the transcript.
+    #[serde(default, deserialize_with = "lenient_opt")]
+    pub answered: Option<bool>,
     #[serde(default, deserialize_with = "lenient_opt")]
     pub unchecked: Option<bool>,
     #[serde(default, deserialize_with = "lenient_opt")]

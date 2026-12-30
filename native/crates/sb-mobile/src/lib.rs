@@ -529,7 +529,8 @@ impl HomeLink {
         let result = self.rt().block_on(async {
             let _turn = self.turn.lock().await;
             self.halt().await; // one endpoint with this key at a time
-            let home = self.join(input, name, addrs.clone(), choice).await?;
+            let (home, remote) = self.join(input, name, addrs.clone(), choice).await?;
+            let addrs = if addrs.is_empty() { remote.into_iter().collect() } else { addrs };
             if !addrs.is_empty() {
                 store::save(&self.dir, &home.id, &addrs);
             }
@@ -552,11 +553,16 @@ impl HomeLink {
         name: &str,
         addrs: Vec<SocketAddr>,
         choice: Option<Option<String>>,
-    ) -> Result<HomeInfo, LinkError> {
+    ) -> Result<(HomeInfo, Option<SocketAddr>), LinkError> {
         let own = choice.clone().unwrap_or_else(|| self.selected_relay(None));
         let (peer, secret) = match input {
             PairInput::Link(link) => {
                 let relay = choice.clone().unwrap_or_else(|| self.selected_relay(link.relay.as_deref()));
+                let addrs = if addrs.is_empty() && choice.is_none() {
+                    sb_core::keys::invitation_addresses(&link.name)
+                } else {
+                    addrs
+                };
                 (Peer { id: link.home, relay, addrs }, Secret::from(&link))
             }
             PairInput::Code(code) => {
@@ -572,7 +578,7 @@ impl HomeLink {
             }
         };
         if peer.relay.is_none() && peer.addrs.is_empty() {
-            return Err(LinkError::other(words::NEEDS_ADDRESS));
+            return Err(LinkError::Unreachable { text: words::NEEDS_ADDRESS.into() });
         }
         let ep = LinkEndpoint::bind(&self.key, self.options(&peer.relay), Arc::new(Nobody))
             .await
@@ -585,22 +591,36 @@ impl HomeLink {
             stays_with: None,
         };
         let result = async {
-            let mut out = ep.pair_dial(&peer).await.map_err(|_| words::unreachable())?;
+            let mut out = ep.pair_dial(&peer).await.map_err(|_| {
+                if !peer.addrs.is_empty() {
+                    LinkError::Unreachable {
+                        text: "Can't reach your home computer. Check the network or enter its IP address and port."
+                            .into(),
+                    }
+                } else {
+                    words::unreachable()
+                }
+            })?;
             let channel = out.channel;
             let binding = Binding { host: out.host.0, joiner: out.joiner.0, channel: &channel };
             let r = pairing::join(&mut out.stream, &secret, &binding, &about).await.map_err(|e| words::pair_error(&e));
+            let remote = out.remote();
             out.finish();
-            r
+            r.map(|welcome| (welcome, remote))
         }
         .await;
         ep.close().await;
         drop(ep);
-        let welcome = result?;
-        Ok(HomeInfo {
-            id: welcome.home_id.to_string(),
-            name: welcome.home_name.clone(),
-            relay: choice.unwrap_or_else(|| self.selected_relay(welcome.relay.as_deref().or(peer.relay.as_deref()))),
-        })
+        let (welcome, remote) = result?;
+        Ok((
+            HomeInfo {
+                id: welcome.home_id.to_string(),
+                name: welcome.home_name.clone(),
+                relay: choice
+                    .unwrap_or_else(|| self.selected_relay(welcome.relay.as_deref().or(peer.relay.as_deref()))),
+            },
+            remote,
+        ))
     }
 
     fn options(&self, relay: &Option<String>) -> Options {

@@ -1814,7 +1814,13 @@ impl Shared {
         }
         let now = unix_now();
         let (secret, expires) = home.offers.mint_link(now);
-        let link = PairLink { home: rt.id, relay: rt.relay.0.clone(), secret, name: home.name.clone() }.to_string();
+        let link = PairLink {
+            home: rt.id,
+            relay: rt.relay.0.clone(),
+            secret,
+            name: sb_core::keys::invitation_label(rt.ep.addrs()),
+        }
+        .to_string();
         let mut code = None;
         if rt.relay.0.is_some() {
             let (c, until) = home.offers.mint_code(now);
@@ -2762,7 +2768,9 @@ impl Shared {
         let (peer, secret) = match input {
             PairInput::Link(link) => {
                 let relay = if cfg.relay.is_some() || self.env_relay.is_some() { own } else { link.relay.clone() };
-                (Peer { id: link.home, relay, addrs: addrs.clone() }, Secret::from(&link))
+                let routes =
+                    if addrs.is_empty() { sb_core::keys::invitation_addresses(&link.name) } else { addrs.clone() };
+                (Peer { id: link.home, relay, addrs: routes }, Secret::from(&link))
             }
             PairInput::Code(code) => {
                 let Some(relay) = own else {
@@ -2812,6 +2820,8 @@ impl Shared {
             let mut out = ep.pair_dial(&peer).await.map_err(|e| {
                 if local_network_off(std::env::consts::OS, &e.to_string()) {
                     Refusal::new("local_network", LOCAL_NETWORK)
+                } else if addrs.is_empty() && !peer.addrs.is_empty() {
+                    Refusal::new("link_no_relay", "Couldn’t reach home. Enter its current IP address and port.")
                 } else {
                     Refusal::new("unreachable", format!("Can't reach the home computer ({e})."))
                 }
@@ -2824,13 +2834,15 @@ impl Shared {
                 (PairError::OtherHome, Some(old)) => other_home(old),
                 _ => Refusal::new(e.kind(), e.message()),
             });
+            let remote = out.remote();
             out.finish();
-            r
+            r.map(|welcome| (welcome, remote))
         }
         .await;
         ep.close().await;
         drop(ep);
-        let welcome = result?;
+        let (welcome, remote) = result?;
+        let addrs = if addrs.is_empty() { remote.into_iter().collect() } else { addrs };
         let moved = old.as_ref().is_some_and(|o| o.id != welcome.home_id);
         if let (true, false, Some(old)) = (moved, replace, &old) {
             // (only a home computer too old to look at `stays_with` gets this far: nothing is saved here, and

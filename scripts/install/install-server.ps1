@@ -50,9 +50,9 @@
 #                     SWITCHBOARD_ ports set, this is a second server beside the real one (they are kept in
 #                     env.txt there); the helper for Claude Code and the settings still go under USERPROFILE.
 #   -Uninstall        stop and remove everything this put in place (settings and history are kept)
-param([switch]$NoStart, [switch]$NoSetup, [switch]$Uninstall, [string]$HubBinary = '', [string]$NodeDir = '',
+param([switch]$NoStart, [switch]$NoSetup, [switch]$Uninstall, [switch]$DesktopRemoval, [string]$HubBinary = '', [string]$NodeDir = '',
       [switch]$NoHub, [switch]$NoLink, [switch]$Keys, [switch]$NoKeys, [switch]$NoTasks, [switch]$Standby, [string[]]$Set = @(),
-      [switch]$OtherPorts, [switch]$KeepPython, [switch]$NoLogon, [switch]$Logon, [string[]]$Ports = @())
+      [switch]$OtherPorts, [switch]$KeepPython, [switch]$VerifyTasks, [switch]$NoLogon, [switch]$Logon, [string[]]$Ports = @())
 if ($Standby) { $NoStart = $true; $NoTasks = $true; $NoLink = $true; $NoSetup = $true }
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -127,6 +127,7 @@ if (-not $Uninstall -and -not $Logon -and -not $NoTasks) {
         $NoLogon = $true
         if (-not $NoSetup -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
             $NoLogon = (Read-Host 'Start the server at sign-in so other devices can reach it? [y/N]') -notmatch '^\s*(y|yes)\s*$'
+            $Logon = -not $NoLogon
         }
     }
 }
@@ -231,6 +232,14 @@ function StopServer {
 }
 
 if ($Uninstall) {
+    if ($DesktopRemoval) {
+        if (-not $InstallLock -or $env:SWITCHBOARD_BASE -or $ByHandHere -or
+            -not (Test-Path -LiteralPath (Join-Path $App 'server\server.py')) -or
+            ((Get-Item -LiteralPath $Base).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Die 'Could not confirm this installation. Close any other setup and try again.'
+        }
+        $RemovalFailed = $false
+    }
     StopServer
     # A server in a folder of its own, that no logon task starts, may have the real one beside it: only its folder
     # goes, and this copy's switchboard.ps1 knows how (the one in that folder may be older).
@@ -255,11 +264,11 @@ if ($Uninstall) {
         $x = Task-Runs $t
         if ($x.IndexOf($Base.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) -lt 0) {
             if ($x) { $Stays += "the logon task $t, which starts something else than this server." }
-            elseif (HasTask $t) { $Stays += "the logon task $t, which could not be read. Look in Task Scheduler." }
+            elseif (HasTask $t) { $RemovalFailed = $true; $Stays += "the logon task $t, which could not be read. Look in Task Scheduler." }
             continue
         }
         Quietly { schtasks /Delete /TN $t /F 2>$null | Out-Null }
-        if ($LASTEXITCODE -ne 0) { $Stays += "the logon task $t, which could not be removed. Remove it in Task Scheduler." }
+        if ($LASTEXITCODE -ne 0) { $RemovalFailed = $true; $Stays += "the logon task $t, which could not be removed. Remove it in Task Scheduler." }
     }
     # A switchboard-node on this PC lives in the folder the server is in, but this installer did not put it there:
     # it is what links a computer to a server, and that server may be another one. It goes with the server only
@@ -281,7 +290,25 @@ if ($Uninstall) {
                 ForEach-Object { $_.GetIPProperties().UnicastAddresses } | ForEach-Object { ($_.Address.ToString() -split '%')[0] }
             $Here = $h -and (($h -like '127.*') -or (($mine | Where-Object { $_ } | ForEach-Object { $_.ToLower() }) -contains $h))
         } catch { $Here = $false }
-        if ($Here) {
+        if ($DesktopRemoval -and $Here -and $hub -eq "127.0.0.1:$HubPort") {
+            # Keep node.json with the other settings. The hub remembers this PC, so a fresh
+            # pairing would leave the old registration offline. Stop only this installation.
+            $launcher = Join-Path $Base 'switchboard-node.vbs'
+            $action = Task-Runs 'SwitchboardNode'
+            if ($action -and $action -eq ('wscript.exe"' + $launcher + '"')) {
+                Quietly { schtasks /End /TN SwitchboardNode 2>$null | Out-Null }
+                schtasks /Delete /TN SwitchboardNode /F | Out-Null
+                if ($LASTEXITCODE -ne 0) { Die 'Could not remove the link program sign-in task.' }
+            } elseif ($action -or (HasTask 'SwitchboardNode')) {
+                Die 'The link program sign-in task could not be verified. It was left alone.'
+            }
+            Set-Content -LiteralPath (Join-Path $Base 'restore-home.link') -Value 'local' -Encoding unicode
+            Get-CimInstance Win32_Process -Filter "Name = 'switchboard-node.exe'" |
+                Where-Object { $_.ExecutablePath -eq $NodeExe } |
+                ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath $launcher, $NodeExe -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $NodeExe) { $RemovalFailed = $true }
+        } elseif ($Here -and -not $DesktopRemoval) {
             $out = @()
             try { $out = @(Quietly { & $NodeExe uninstall 2>&1 | ForEach-Object { "$_" } }) } catch { $out += "$_" }
             $NodeNote += 'This PC was linked to its own server with switchboard-node, which took itself out too:'
@@ -295,7 +322,11 @@ if ($Uninstall) {
     # Switchboard's own Python stays while the helper for Claude Code is still here and runs with it.
     $KeepPy = (Test-Path (Join-Path $HOME '.claude\switchboard\sb.py')) -and (Test-Path (Join-Path $Base 'python'))
     # A folder named in SWITCHBOARD_BASE may have been there before: only what an install puts in one goes.
-    $Names = if ($env:SWITCHBOARD_BASE) {
+    $Names = if ($DesktopRemoval) {
+        # Keep unrelated files, logs, backups and the helper's runtime.
+        @('app', 'downloads', 'python', 'python.txt', 'first-home.pending', 'switchboard.ps1',
+          'SwitchboardServer.vbs', 'SwitchboardHub.vbs', 'SwitchboardDownloads.vbs', 'switchboard-hub.exe')
+    } elseif ($env:SWITCHBOARD_BASE) {
         @('app', 'app.old', 'app.new', 'downloads', 'logs', 'python', 'python.old', 'python.new', 'python.bad', 'python.txt', 'old', 'new', 'bad', 'by-hand.txt',
           'env.txt', 'update', 'uninstall', 'Switchboard*.vbs', 'switchboard.ps1', 'switchboard-hub.exe*', 'switchboard-node.exe',
           'switchboard-node.*.old', 'switchboard-node.vbs', 'switchboard-node-task.xml')
@@ -305,6 +336,9 @@ if ($Uninstall) {
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     if (-not (Get-ChildItem -Force $Base -ErrorAction SilentlyContinue)) { Remove-Item -Force $Base -ErrorAction SilentlyContinue }
     if ($KeepPy) { $Stays += "$(Join-Path $Base 'python')  Switchboard's own Python, which the helper still uses" }
+    if ($DesktopRemoval -and ($RemovalFailed -or (Test-Path -LiteralPath $App) -or (Test-Path -LiteralPath $HubExe))) {
+        Die 'Some home computer files or tasks are still in use. Restart this PC and check Settings.'
+    }
     Say 'Switchboard is removed from this PC.'
     if ($Stays.Count) {
         Say 'Left on this PC:'
@@ -448,6 +482,9 @@ if (-not $KeepPython -and (Test-Path $KitPy) -and [Environment]::Is64BitOperatin
         $Py = OwnPython $KitPy $pin
     }
 } elseif ((Test-Path (Join-Path $OwnPy 'python.exe')) -and (PyRuns (Join-Path $OwnPy 'python.exe'))) { $Py = Join-Path $OwnPy 'python.exe' }
+if (-not $Py -and $env:SB_GUIDED_HOME -eq '1') {
+    Die 'The included Python could not start. Check free space and Windows Security, then retry setup.'
+}
 foreach ($c in @('python', 'py')) {
     if ($Py) { break }
     $cmd = Get-Command $c -ErrorAction SilentlyContinue
@@ -468,6 +505,14 @@ if (-not $Py) {
     exit 1
 }
 Say "Python at $(if ($NewPy) { Join-Path $OwnPy 'python.exe' } else { $Py })"
+# The app may have displayed a cached status. Verify ownership and the requested
+# startup state again before replacing any files or tasks.
+if ($VerifyTasks) {
+    $expected = if ($NoLogon) { 'False' } else { 'True' }
+    $check = 'import runpy,sys; sys.exit(str(runpy.run_path(sys.argv[1])[''login'']()) != sys.argv[2])'
+    & $Py -I -B -c $check (Join-Path $Repo 'server\winhome.py') $expected
+    if ($LASTEXITCODE -ne 0) { Die 'Could not verify the Windows sign-in tasks. Check Task Scheduler.' }
+}
 $Tz = try { [TimeZoneInfo]::Local.Id } catch { 'UTC' }
 # Windows names its zones its own way; Python wants IANA names. .NET 6+ converts, Windows PowerShell 5 does not.
 $Iana = $null
@@ -511,6 +556,12 @@ $NewKeys = -not ($HereBefore -or $Keys -or $NoKeys -or $env:SWITCHBOARD_BASE -or
 foreach ($file in 'server.json', 'server.json.bak', 'node.json', 'device.key') {
     if (Test-Path -LiteralPath (Join-Path $ConfigHome $file)) { $NewKeys = $false }
 }
+# A failed first link must not turn the next wizard attempt into an ordinary update.
+$PendingHome = Join-Path $Base 'first-home.pending'
+$Guided = $env:SB_GUIDED_HOME -eq '1' -and -not ($env:SWITCHBOARD_BASE -or $NoLink -or $NoStart -or $NoKeys -or $NoTasks)
+$env:SB_GUIDED_HOME = $null
+if ($Guided -and (Test-Path -LiteralPath $PendingHome)) { $NewKeys = $true }
+$RestoreLink = $Guided -and (Test-Path -LiteralPath (Join-Path $Base 'restore-home.link'))
 $LinkedHere = $false
 $WasPort = $Port
 $WasPorts = "$Port,$DlPort,$HubPort"
@@ -564,11 +615,18 @@ $NewDl = Join-Path $New 'downloads'
 $NewHub = Join-Path $New 'switchboard-hub.exe'
 try {
     New-Item -ItemType Directory -Force $Base, $Logs | Out-Null
+    if ($Guided -and $NewKeys) { Set-Content -LiteralPath $PendingHome -Value 'link' -Encoding unicode }
     if (Test-Path $New) { Remove-Item -Recurse -Force $New }
     New-Item -ItemType Directory -Force (Join-Path $NewApp 'agent'), (Join-Path $NewApp 'install'), (Join-Path $NewDl 'node') | Out-Null
     Copy-Item -Recurse (Join-Path $Repo 'server') (Join-Path $NewApp 'server')
     Get-ChildItem -Recurse -Directory -Filter __pycache__ (Join-Path $NewApp 'server') | Remove-Item -Recurse -Force
     Copy-Item (Join-Path $Repo 'agent\sb.py') (Join-Path $NewApp 'agent\sb.py')
+    # server.py validates saved terminal colors against this catalog.
+    $Schemes = 'native\crates\sb-core\src\term\schemes.json'
+    if (Test-Path (Join-Path $Repo $Schemes)) {
+        New-Item -ItemType Directory -Force (Split-Path (Join-Path $NewApp $Schemes)) | Out-Null
+        Copy-Item (Join-Path $Repo $Schemes) (Join-Path $NewApp $Schemes)
+    }
     Copy-Item (Join-Path $Here 'setup.py') (Join-Path $NewApp 'install\setup.py')
     # (which version this is, for Settings > Server and for what this script says at the end)
     if (Test-Path (Join-Path $Repo 'VERSION')) { Copy-Item (Join-Path $Repo 'VERSION') (Join-Path $NewApp 'VERSION') }
@@ -628,7 +686,7 @@ if (HasTask 'SwitchboardServer') {
 if (-not ($NoTasks -or $Logon -or $NoLogon)) {
     $NoLogon = $PrevNoLogon
 }
-$LoginWords = if ($NoLogon) { @('Sign-in startup stays off.', "After a restart, run: powershell -File `"$Ctl`" start") } elseif ($NoTasks) { @("The server doesn't start by itself. After a restart, run: powershell -File `"$Ctl`" start") } else {
+$LoginWords = if ($NoLogon) { @('Sign-in startup stays off.', "After a restart, run: powershell -NoProfile -ExecutionPolicy Bypass -File `"$Ctl`" start") } elseif ($NoTasks) { @("The server doesn't start by itself. After a restart, run: powershell -NoProfile -ExecutionPolicy Bypass -File `"$Ctl`" start") } else {
     @('The server starts when you sign in, because your other computers and phones need it.', 'To turn that off, open Settings > Server in Switchboard.') }
 # A small script that runs one part with no window. As UTF-16, which Windows Script Host reads whatever the PC's own
 # code page is: the paths in it have the user's name in them. (What Python prints goes to the log as UTF-8.)
@@ -864,7 +922,7 @@ if ($NoStart) {
         Say 'On the home computer, run: switchboard-node home move <this computer>'; exit 0
     }
     if ($NewPorts -and $HereBefore) { Ports-Changed }
-    Say "Installed. Start it with: powershell -File `"$Ctl`" start"; exit 0
+    Say "Installed. Start it with: powershell -NoProfile -ExecutionPolicy Bypass -File `"$Ctl`" start"; exit 0
 }
 $v = VersionOf $App
 if ($v) { Say "Switchboard $v is running now." }
@@ -882,7 +940,13 @@ if ($NewPorts) {
 # ---------------------------------------------------------------- this PC, linked to its own server
 if ($HasHub -and -not $NoLink) {
     Step 'Linking this PC'
-    $said = @(Ctl-Out @('link', '--first'))
+    $linkArgs = @('link', '--first')
+    if ($RestoreLink -or ($Guided -and $NewKeys)) { $linkArgs += '--resume-home' }
+    $said = @(Ctl-Out $linkArgs)
+    if (($RestoreLink -or ($Guided -and $NewKeys)) -and $script:Rc -ne 0) {
+        Die 'The server started but this PC could not connect. Check that Windows allowed the link program, then retry setup.'
+    }
+    if ($RestoreLink) { Remove-Item -LiteralPath (Join-Path $Base 'restore-home.link') -ErrorAction SilentlyContinue }
     if ($script:Rc -eq 0) { $LinkedHere = $true; Say 'This computer is linked to its own server, so its chats show on the board.' }
     elseif ($script:Rc -eq 3) { Say "This server has other computers already, so this one was not linked. To link it too, run: powershell -File `"$Ctl`" link" }
     else {
@@ -904,6 +968,7 @@ if ($Keys -or ($NewKeys -and $LinkedHere -and (Test-Path (Join-Path $App 'server
     # ('keys on' would open the ports again, which -Keys on an update was not asked to do)
     if (-not $only) { $said = @(Ctl-Out @('keys', 'on')) }
     if ($script:Rc -ne 0) {
+        if ($Guided -and $NewKeys) { Die 'This PC linked, but device keys are not ready. Retry setup before pairing a phone.' }
         Say 'Keys could not be turned on:'
         $said | ForEach-Object { Say "  $_" }
         Say "The server is installed and running. To turn keys on, run: powershell -File `"$Ctl`" keys on"
@@ -912,6 +977,7 @@ if ($Keys -or ($NewKeys -and $LinkedHere -and (Test-Path (Join-Path $App 'server
             Say 'Keys only is on here and stays on. -Keys would have opened the ports to the network again.'
             Say "To open them, run: powershell -File `"$Ctl`" keys on"
         } else { Say 'Keys are on: use a pairing link, or a short code if a relay is set.' }
+        if ($Guided -and $NewKeys) { Remove-Item -LiteralPath $PendingHome -ErrorAction SilentlyContinue }
         $OfferAfterSetup = [bool]$Keys
     }
 }

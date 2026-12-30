@@ -2091,6 +2091,20 @@ impl PairView {
                  network or Tailscale. You don't need SSH.",
             ));
         let err = self.error.clone().map(|e| div().text_size(crate::ui::font(12.5)).text_color(t.bad).child(e));
+        if self.app.read(cx).keys.on() {
+            return col
+                .child(ui::wrap("Install Switchboard on the other Mac or Windows PC and open it."))
+                .child(ui::wrap("Here, open Devices and choose Add a device. Copy the link or code."))
+                .child(ui::wrap("On the new computer, paste it and choose Connect. If asked, enter the address shown with the link."))
+                .child(
+                    ui::primary_btn(&t, "pair-invite", 36.)
+                        .child("Open Devices")
+                        .on_click(|_: &ClickEvent, _, cx| {
+                            crate::settings::open_at(crate::settings::Section::Devices, cx)
+                        }),
+                )
+                .into_any_element();
+        }
         let Some(r) = self.r.clone() else {
             let steps = [
                 "Get a code. You can use it once within 10 minutes.",

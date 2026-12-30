@@ -1,5 +1,5 @@
 ---
-description: The app or your phone connects at home and not from another network. Why, and how to reach your home computer with Tailscale or with device keys.
+description: The app or your phone connects at home and not from another network. Why, and how to reach your home computer with Tailscale or a relay.
 ---
 
 # The board is out of reach away from home
@@ -32,6 +32,4 @@ added with.
 
 ## With device keys
 
-With device keys you don't need a VPN. A device key lets a paired computer or phone find the home computer
-from any network. The phone apps that pair aren't released yet. See
-[Pair a computer](../features/pair-a-computer.md) and [Pair a phone](../features/pair-a-phone.md).
+A key identifies your device. It still needs a way to reach home. Use Tailscale or [configure a relay](../install.md#away-from-home) for a [paired phone](../features/pair-a-phone.md) or [computer](../features/pair-a-computer.md).

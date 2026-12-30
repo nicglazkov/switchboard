@@ -11,7 +11,7 @@ and how Switchboard knows. Read it when a chat is in a column you didn't expect.
 
 A chat's state answers two questions at once: is the chat doing something, and what would a reply to it cost
 right now. There are five states, and each is a column on the board, the app's main view of every chat:
-**Needs you**, **Working**, **Warm now**, **Gone cold** and **Quiet**.
+**Needs you**, **Working**, **Warm**, **Cold** and **Quiet**.
 
 ## Needs you
 
@@ -27,7 +27,7 @@ Going cold doesn't change that. It means Claude no longer keeps a ready copy of 
 whole chat again. The row says **cold** next to the question, and for a big chat what the answer costs, such as
 "re-reads 200k".
 
-A chat that has waited more than a day is parked. It leaves **Needs you** for **Quiet**, or for **Gone cold** when
+A chat that has waited more than a day is parked. It leaves **Needs you** for **Quiet**, or for **Cold** when
 it is big and cold, and isn't counted or announced. Its row says how long it has waited, such as "Waiting 2 days",
 with the question. You can still answer it as usual.
 
@@ -49,25 +49,25 @@ whose reply has ended still counts as working while its subagents or background 
 A chat that says it is working but has made no progress for 6 hours is stalled. It stays in the column and its
 card says **Stalled**.
 
-## Warm now
+## Warm {#warm-now}
 
-When a reply ends, the chat is <span class="sb-pill warm">Warm now</span>. Claude keeps a recently read chat
+When a reply ends, the chat is <span class="sb-pill warm">Warm</span>. Claude keeps a recently read chat
 ready for a short time, and while that lasts a reply reads only what is new. The card counts the time down, for
 example "Cache good for 4:12".
 
 See [Warm and cold](warm-and-cold.md).
 
-## Gone cold
+## Cold {#gone-cold}
 
 When the time runs out, a reply has to read the whole chat again. A chat of 150k tokens or more then moves to
-<span class="sb-pill cold">Gone cold</span>, because that reply is expensive. Its card shows what carrying on
+<span class="sb-pill cold">Cold</span>, because that reply is expensive. Its card shows what carrying on
 would cost next to what a fresh start would cost.
 
 ## Quiet
 
 Everything else is <span class="sb-pill">Quiet</span>. That covers three kinds of chat:
 
-- Small chats that have gone cold. Reading a small chat again is cheap, so it doesn't need the **Gone cold**
+- Small chats that have gone cold. Reading a small chat again is cheap, so it doesn't need the **Cold**
   column.
 - Chats whose cost isn't known yet. Switchboard shows `cache ?` instead of guessing.
 - Chats that aren't running, because their process has ended. They look like any other quiet chat.
@@ -99,7 +99,7 @@ Two things move a chat to the right without anyone doing anything: a reply ends,
 Where the chat lands after that depends only on its size.
 
 When Claude asks something, the chat moves to **Needs you**. Your answer or reply moves it back to **Working**,
-and after a day without one the chat is parked. A message to a chat in **Gone cold** moves the chat to **Needs
+and after a day without one the chat is parked. A message to a chat in **Cold** moves the chat to **Needs
 you** first, and to **Working** only once you send the message anyway.
 
 A chat leaves the board when it has gone unused long enough: 2 days for a chat that nothing has open, or 7 days
@@ -123,7 +123,7 @@ waiting for the next round.
 
 The home computer then decides the state in a fixed order. A held message comes first, then waiting, then
 working, and a chat that is none of these is quiet. For a quiet or parked chat, the cache and the size choose between
-**Warm now**, **Gone cold** and **Quiet**. Because one computer decides, the board, the terminal tabs and the
+**Warm**, **Cold** and **Quiet**. Because one computer decides, the board, the terminal tabs and the
 phone apps all show the same state for a chat.
 
 !!! note ""

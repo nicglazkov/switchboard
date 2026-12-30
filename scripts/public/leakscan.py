@@ -32,6 +32,8 @@ import re
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ProcessPoolExecutor
+from itertools import repeat
 from pathlib import Path
 
 TEXT_LIMIT = 20 * 1024 * 1024
@@ -242,6 +244,45 @@ def remember(path, rules, clean):
                 pass
 
 
+def objects(root, shas):
+    """Kind, size and bytes of each object, all from one git. Two gits for each file made a long history take over ten minutes."""
+    if not shas:
+        return
+    with subprocess.Popen(['git', '-C', root, 'cat-file', '--batch'], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
+        for sha in shas:  # one at a time, so neither side can fill a pipe while the other waits
+            p.stdin.write(sha.encode() + b'\n')
+            p.stdin.flush()
+            head = p.stdout.readline().split()
+            if len(head) != 3 or head[0] != sha.encode():
+                raise ValueError(f'git could not read {sha}')
+            data = p.stdout.read(int(head[2]))
+            if len(data) != int(head[2]) or p.stdout.read(1) != b'\n':
+                raise ValueError(f'git stopped while reading {sha}')
+            yield head[1], int(head[2]), data
+        p.stdin.close()
+    if p.returncode:
+        raise ValueError('git could not read the history')
+
+
+def scan_objects(root, todo, deny):
+    """The clean, found and skipped of these objects. A failure ends the whole scan."""
+    clean, found, skipped = [], [], []
+    for (key, sha, path), (kind, size, data) in zip(todo, objects(root, [sha for _, sha, _ in todo])):
+        if kind != b'blob':
+            clean.append(key)
+            continue
+        if size > TEXT_LIMIT:
+            skipped.append(f'history {sha[:10]} {path}: {too_big(size)}')
+            continue
+        text, is_text = decode(data)
+        before = len(found)
+        check_text(f'history {sha[:10]} {path}', text, deny, is_text and path.endswith(PROSE_SUFFIXES), found,
+                   not is_text, os.path.basename(path) in THIRD_PARTY)
+        if len(found) == before:
+            clean.append(key)
+    return clean, found, skipped
+
+
 def scan_history(root, deny, found, skipped, cache=None, rules=None):
     # Enumerate all refs every time, including after a force push. Retain only clean
     # entries still reachable. Findings (even known ones) and skips are always replayed.
@@ -270,7 +311,7 @@ def scan_history(root, deny, found, skipped, cache=None, rules=None):
     for name in sorted({n.strip('\n') for n in names.decode('utf-8', 'replace').split('\0')} - {''}):
         check_name(f'history {name}', name, deny, found)
     blobs = git(root, 'rev-list', '--all', '--objects').decode().split('\n')
-    seen = set()
+    seen, todo = set(), []
     for line in blobs:
         if ' ' not in line:
             continue
@@ -283,20 +324,18 @@ def scan_history(root, deny, found, skipped, cache=None, rules=None):
         if key in previous:
             clean.add(key)
             continue
-        kind = git(root, 'cat-file', '-t', sha).strip()
-        if kind != b'blob':
-            clean.add(key)
-            continue
-        data = git(root, 'cat-file', 'blob', sha)
-        if len(data) > TEXT_LIMIT:
-            skipped.append(f'history {sha[:10]} {path}: {too_big(len(data))}')
-            continue
-        text, is_text = decode(data)
-        before = len(found)
-        check_text(f'history {sha[:10]} {path}', text, deny, is_text and path.endswith(PROSE_SUFFIXES), found,
-                   not is_text, os.path.basename(path) in THIRD_PARTY)
-        if len(found) == before:
-            clean.add(key)
+        todo.append((key, sha, path))
+    if len(todo) > 500:  # the patterns take ten minutes on one core for the whole history
+        n = min(8, os.cpu_count() or 1)
+        parts = [todo[i:i + 100] for i in range(0, len(todo), 100)]
+        with ProcessPoolExecutor(n) as pool:
+            results = list(pool.map(scan_objects, repeat(root), parts, repeat(deny)))
+    else:
+        results = [scan_objects(root, todo, deny)]
+    for more_clean, more_found, more_skipped in results:  # (map keeps the order)
+        clean.update(more_clean)
+        found.extend(more_found)
+        skipped.extend(more_skipped)
     remember(cache, rules, clean)
 
 

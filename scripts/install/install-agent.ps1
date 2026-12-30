@@ -33,6 +33,7 @@ param(
     [string]$Relay = '',
     [ValidateRange(1, 65535)][int]$DownloadsPort = 8131,
     [ValidateRange(1, 65535)][int]$HubPort = 8132,
+    [switch]$Bundled,
     [switch]$Update
 )
 $ErrorActionPreference = 'Stop'
@@ -115,6 +116,14 @@ function PinOf($sums, [string]$name) {
 }
 $Py = $null
 if ((Test-Path (Join-Path $OwnPy 'python.exe')) -and (PyRuns (Join-Path $OwnPy 'python.exe'))) { $Py = Join-Path $OwnPy 'python.exe' }
+elseif ($Bundled) {
+    $dir = Join-Path $PSScriptRoot '..\..\python'
+    $pyName = 'python-windows-x86_64.tar.gz'
+    $pin = PinOf (Get-Content -Raw (Join-Path $dir 'SHA256SUMS')) $pyName
+    if ($pin -notmatch '^[0-9a-f]{64}$') { Die 'Missing Python checksum. Reinstall Switchboard.' }
+    $Py = OwnPython (Join-Path $dir $pyName) $pin
+    if (-not $Py) { Die 'Switchboard Python could not start. Reinstall Switchboard.' }
+}
 elseif ($Server -and [Environment]::Is64BitOperatingSystem) {
     try {
         $pyName = 'python-windows-x86_64.tar.gz'

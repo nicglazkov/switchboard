@@ -604,7 +604,8 @@ class CmdShimTest(AgentCase):
         self.assertEqual(self.sb.launch_argv({'prompt': 'x" & calc & "'}, exe='C:\\bin\\claude.exe')[-1], 'x" & calc & "')
 
     def test_the_native_exe_wins_on_windows(self):
-        with mock.patch.object(self.sb.os, 'name', 'nt'), \
+        home = Path.home()  # made now: no Windows path can be made on this system
+        with mock.patch.object(self.sb.os, 'name', 'nt'), mock.patch.object(self.sb.Path, 'home', return_value=home), \
                 mock.patch.object(self.sb.shutil, 'which', lambda n: {'claude.exe': 'C:\\bin\\claude.exe', 'claude': 'C:\\npm\\claude.CMD'}.get(n)):
             self.assertEqual(self.sb._claude_exe(), 'C:\\bin\\claude.exe')
 
@@ -673,10 +674,10 @@ class HookCommandQuotingTest(AgentCase):
         # PowerShell takes a line that starts with a quote as text, so on Windows the quote comes after the drive.
         exe = 'C:/"Program Files/Python313/python.exe"' if self.sb.IS_WIN else '"C:/Program Files/Python313/python.exe"'
         run = exe, '"C:/Users/you two/.claude/switchboard/sb.py"'
-        self.assertEqual(cmd, f'{run[0]} -c "{self.sb.HOOK_BOOT}" {run[1]} hook' if self.sb.IS_WIN else f'[ ! -f {run[1]} ] || exec {run[0]} {run[1]} hook')
+        self.assertEqual(cmd, f'{run[0]} -I -c "{self.sb.FAST_BOOT}" {run[1]} hook')
         again = self.sb.merge_settings(s, sb_path, 'C:/Program Files/Python313/python.exe')
         self.assertEqual(len(again['hooks']['Stop']), 1, 'installing again replaces it')
-        self.assertEqual(self.sb.merge_settings({}, '/h/sb.py', 'python3')['statusLine']['command'], 'python3 /h/sb.py statusline')
+        self.assertEqual(self.sb.merge_settings({}, '/h/sb.py', 'python3')['statusLine']['command'], self.sb._fast_cmd("python3", "/h/sb.py", "statusline"))
 
 
 

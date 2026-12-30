@@ -4,126 +4,51 @@ description: How to get, connect, update and remove the Switchboard desktop app 
 
 # The apps
 
-<p class="sb-meta">Last validated: Nov 22, 2026</p>
+One Mac or Windows PC is enough. Your chats run on the home computer itself.
 
-!!! note ""
-    The desktop app is available for macOS, Windows and Linux. There is no phone app to download today.
+Open the [latest release](https://github.com/nicglazkov/switchboard/releases/latest). Under **Assets**, download just one file. The version number is part of its name.
 
-This page covers getting, connecting, updating and removing the desktop app, and where the phone apps stand. The
-app shows the board, the view of every chat that your home computer keeps. The home computer is the one of your
-computers that runs Switchboard itself.
+- **Mac** (macOS 11 or later): Open `Switchboard-<version>.dmg` and double-click **Install Switchboard**.
+- **Windows** (64-bit): Open `Switchboard-Setup-<version>.exe`. The installer is unsigned. If you see **Windows protected your PC**, check that the file came from the release above. Only then click **More info**, then **Run anyway**.
 
-## What each app can do today
+Click **Take the tour**, then **Skip the tour**. Click **Choose later**, then **Install**. When installation finishes, check **Open Switchboard when I finish** and click **Open Switchboard**.
 
-[Compare features across all five platforms](platforms.md).
-
-| App | Where it stands | How you get it |
-|---|---|---|
-| macOS | Available | `Switchboard-<version>.dmg` |
-| Windows | Available | `Switchboard-Setup-<version>.exe` |
-| Linux | Available | `Switchboard-linux-x86_64.tar.gz`, or the plain `Switchboard-linux-x86_64` program |
-| iPhone | Exists, but you can't get it | Not on the App Store or TestFlight |
-| Android | Being written | Nothing to install |
-
-The desktop apps share the board, History, Files, Library and Settings. Chat terminals require the hub on the home computer. See
-[Terminals](terminals.md).
+- On your first computer, click **Set up this home computer**. Follow the [Quickstart](quickstart.md) to install an agent, start a chat and pair your phone.
+- On a second computer, stay on **Connect to your home computer** and [use an invitation](#connect-it-to-your-home-computer).
 
 ## Get the desktop app
 
-### Prerequisites
+### Linux
 
-- A home computer, or this computer if you are ready to make it the home computer. See
-  [Install Switchboard](install.md).
-- One of these: macOS 11 or later on Apple silicon or Intel, 64-bit Windows, or x86_64 Linux with a Vulkan
-  driver, libxkbcommon, and X11 or Wayland.
+Use x86_64 Linux with a Vulkan driver, libxkbcommon and X11 or Wayland.
 
-### Download the app
+Unpack `Switchboard-linux-x86_64.tar.gz` and run `Switchboard` from the folder. The archive also holds a
+`.desktop` file and an icon for your launcher, the license notices and the server kit.
 
-Download the file for your system from the
-[latest release](https://github.com/nicglazkov/switchboard/releases/latest).
+The plain `Switchboard-linux-x86_64` download is the app alone. Make it runnable first:
 
-### Install it
+```sh
+chmod +x Switchboard-linux-x86_64
+```
 
-=== "macOS"
+Nothing is installed outside the folder you unpacked. The `.desktop` file starts the app as `switchboard-app`. To
+use it, run these in that folder:
 
-    1. Open the disk image.
-    2. Double-click **Install Switchboard**.
-    3. Choose whether Switchboard opens at login and whether it's added to the Dock. Both are off until you turn
-       them on.
-
-    The installer copies the app to Applications. If Applications needs an administrator password, it uses the
-    Applications folder in your home folder instead and never asks for the password.
-
-=== "Windows"
-
-    1. Run `Switchboard-Setup-<version>.exe`.
-    2. Choose whether Switchboard opens at login and whether it gets a desktop shortcut. Both are off until you
-       turn them on.
-
-    The installer needs no administrator rights. It puts the app in `%LOCALAPPDATA%\Programs\Switchboard`, with a
-    Start menu shortcut and an entry in Windows Settings under Apps. To install from a script, see
-    [Commands](commands.md#the-desktop-installer).
-
-=== "Linux"
-
-    Unpack `Switchboard-linux-x86_64.tar.gz` and run `Switchboard` from the folder. The archive also holds a
-    `.desktop` file and an icon for your launcher, the license notices and the server kit.
-
-    The plain download is the app alone. Make it runnable first:
-
-    ```sh
-    chmod +x Switchboard-linux-x86_64
-    ```
-
-    Nothing is installed outside the folder you unpacked. The `.desktop` file starts the app as `switchboard-app`. To
-    use it, run these in that folder:
-
-    ```sh
-    mkdir -p ~/.local/bin ~/.local/share/applications ~/.local/share/icons
-    ln -s "$PWD/Switchboard" ~/.local/bin/switchboard-app
-    cp switchboard.desktop ~/.local/share/applications/
-    cp switchboard.png ~/.local/share/icons/
-    ```
+```sh
+mkdir -p ~/.local/bin ~/.local/share/applications ~/.local/share/icons
+ln -s "$PWD/Switchboard" ~/.local/bin/switchboard-app
+cp switchboard.desktop ~/.local/share/applications/
+cp switchboard.png ~/.local/share/icons/
+```
 
 ### Connect it to your home computer
 
-To join an existing home, open **Settings > Devices > Add a device** on the home computer.
-Paste the invitation link into Switchboard on the new computer and choose **Connect**.
-If a short code is available, you can type it instead.
+On the home computer, open **Settings > Devices > Add a device** and click **Copy link**.
+On the second computer, paste the link into **Connect to your home computer** and click **Connect**.
+Switchboard installs the chat helper. If asked, copy **This computer's address** from the invitation, paste it into **Home computer's address** and click **Connect** again.
+See [Add a second computer](machines.md) for short codes and sign-in.
 
-If the app searches your network, it connects when it finds one home computer. If it finds several,
-choose yours. To enter an address instead, choose **Connect by address**. On the pairing screen,
-open **More ways to connect** to see this option.
-
-To run the server here, choose **Set up this home computer**. You can skip optional settings,
-accounts, phones and other computers. See [Install Switchboard](install.md).
-
-While setup is open you can:
-
-- Name things right in their row: this computer, each account and each other computer. A name is saved when you
-  press Enter or leave the field.
-- Add as many Claude Code and Codex accounts as you use. A sign-in opens the agent's own window.
-  If an agent isn't on this computer yet, **Install** shows the command and runs it in a window you see.
-- Go back a page with **Back**.
-- Choose **Stop or undo** to review changes. You can undo some of them there.
-- Quit while the server installs. It asks first. **Continue setup** keeps it running. **Stop setup and quit** ends the install. On Windows
-  it can't be stopped halfway, so the app quits when it's done.
-
-If you stop an update of the server, the one that was here before is put back, or the new one stays if it already runs. If
-you stop a first install, setup stops and removes what it put in place, leaving any settings, data, keys or other files
-that were already there untouched. If something could not be removed, it names what stayed and how to remove it. Run setup
-again any time to start over.
-
-To go through these questions later, open **Settings**, then **Server**, and choose **Run setup again**. What you
-already set up stays as it is.
-
-The harbor in setup shows what's done so far. Lighthouses are computers, sailboats are phones and tablets, houses are
-accounts, flags are optional settings, and the ship is your first chat. If your system is set to reduce motion, or the
-computer has no graphics chip that can draw it, you see still pictures instead.
-
-Drag the picture to turn it. Drag with the right button, or hold Shift, to slide it, and scroll or pinch to zoom. After a
-click on it the arrow keys turn it too, and plus and minus zoom. **Normal view**, a double click or the Home key puts it
-back, and so does the next page.
+To review or undo changes during setup, choose **Stop or undo**. To revisit setup later, open **Settings > Server > Run setup again**.
 
 ## Update the app
 
@@ -135,11 +60,11 @@ the window. If it can't look, it tries again after five minutes, then less often
 === "macOS"
 
     Open the disk image again and double-click **Install Switchboard**. When the app is installed, the first
-    screen has **Uninstall**, which lists what it removes and what it keeps before it does anything.
+    screen has **Review uninstall options**, which lists what it removes and what it keeps before it does anything.
 
 === "Windows"
 
-    Uninstall Switchboard in Windows Settings under Apps, like any other app.
+    If this PC runs your home server and you want to remove it too, first use **Settings > Server > Remove home server** in Switchboard. Then uninstall Switchboard in Windows Settings under Apps.
 
 === "Linux"
 
@@ -151,12 +76,9 @@ Removing the app doesn't remove the home computer's software or the helper on yo
 
 ## iPhone {#iphone}
 
-An iPhone app exists, with the board, terminals, History, Files, Library, usage and widgets. You can't get it
-today. It isn't on the App Store or TestFlight, there is no download, and its source isn't in the public
-repository. Where these docs mention the iPhone, they apply once you have the app.
+There is no public iPhone download yet. The pairing steps apply if you already have the app.
 
-The iPhone app pairs with the home computer by a device key, a key the phone makes for itself. You scan a code
-once. For access away from home, choose a connection that works on both networks. See
+The iPhone app pairs with the home computer by a device key, a key the phone makes for itself. For access away from home, choose a connection that works on both networks. See
 [Pair a phone](features/pair-a-phone.md).
 
 **Connect by address** stays in the app, and the widgets use addresses. By address, the iPhone reaches the home
@@ -208,15 +130,13 @@ For what the notifications are and what they carry, see [Notifications](features
 There is no Android app to install: nothing on Google Play and no download. A native app is being written, and its
 source isn't in the public repository.
 
-The app being written pairs with the home computer the same way as the iPhone app, by scanning a code, typing it
-or opening a link. See [Pair a phone](features/pair-a-phone.md).
+See [Pair a phone](features/pair-a-phone.md) for Android connection options.
 
 ## Limitations
 
 - The standalone Linux download is for x86_64. Debian packages also support ARM64.
 - The app shows nothing until it's connected to a home computer.
-- By address, the app reaches the home computer only on your own network or over a VPN. A paired computer or
-  phone has no such limit. See [Pair a computer](features/pair-a-computer.md).
+- Away from home, use [Tailscale or a relay](install.md#away-from-home).
 - On a Linux desktop without `xdg-desktop-portal`, a terminal can't open a file picker, so drag files in
   instead.
 
@@ -231,10 +151,4 @@ SmartScreen can stop an installer it hasn't seen often.
 
 ### The app says "No Switchboard server on this network"
 
-The app searched your network and found no home computer.
-
-1. Check that the home computer is on and on the same network. Run `switchboard status` on it.
-2. Click **Search again**.
-3. Click **Type an address** and enter the home computer's address.
-
-If it still doesn't connect, see [Troubleshooting](troubleshooting.md).
+For a first install, choose **Set up this home computer**. For an existing home, see [The app cannot find home](troubleshooting/app-cant-find-home.md).

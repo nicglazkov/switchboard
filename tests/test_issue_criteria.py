@@ -12,6 +12,8 @@ import unittest
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parents[1] / 'scripts/checks/tries'
+if not (HERE / "run.py").is_file():
+    raise unittest.SkipTest("The acceptance runner is absent from the public export")
 
 
 def module(name):

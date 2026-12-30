@@ -714,6 +714,7 @@ impl NewSheet {
             )
             .child(
                 ui::wrap(match account {
+                    _ if self.first_agent(cx).is_some() => place,
                     Some(a) => format!("{a}, {place}"),
                     None => format!("{}, {place}", self.selected_agent(cx).name()),
                 })
@@ -749,7 +750,7 @@ impl NewSheet {
                     .when(self.extra.is_none(), |d| d.children(agy.or_else(|| self.switcher(&t, &menu, cx))))
                     .child(more)
                     .child(div().flex_1())
-                    .child(start),
+                    .child(self.first_button(&t, start.into_any_element(), cx)),
             )
             .into_any_element()
     }
@@ -1192,5 +1193,30 @@ mod tests {
         cx.run_until_parked();
         crate::save::wait(Duration::from_secs(20));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[gpui::test]
+fn first_chat_offers_install_then_sign_in(cx: &mut gpui::TestAppContext) {
+    let app = cx.update(crate::state::init_for_test);
+    let w = cx.add_window(|window, cx| NewSheet::quick(app.clone(), window, cx));
+    for (installed, expected) in [(false, "Install"), (true, "Sign in")] {
+        let setup = if installed {
+            serde_json::json!({"version": "1.0"})
+        } else {
+            serde_json::json!({"action": "install", "command": "installer"})
+        };
+        let raw = serde_json::json!({"machines": [{
+            "name": "desk", "label": "Desk", "online": true, "sessions": [],
+            "agent_setup": {"claude": setup},
+            "accounts": [{"id":"default","name":"Default","agent":"claude","signed_in":false,"installed":installed}]
+        }]});
+        app.update(cx, |a, _| a.snap = sb_core::model::normalize(&serde_json::from_value(raw).unwrap(), 1791782400.));
+        w.update(cx, |s, _, cx| {
+            s.machine = "desk".into();
+            assert_eq!(s.first_agent(cx).map(|(_, action)| action), Some(expected));
+            assert!(!s.can_start(cx));
+        })
+        .unwrap();
     }
 }

@@ -1,0 +1,27 @@
+<svg class="network" viewBox="0 0 420 226" role="img" aria-label="Studio, Laptop and Tower send chat updates to one board on your home computer" xmlns="http://www.w3.org/2000/svg">
+  <g fill="none" stroke="var(--sb-accent)" stroke-width="2">
+    <path opacity=".6" d="M74 94v11q0 12 12 12h248q12 0 12-12V94M210 94v50"/>
+    <path d="m204 138 6 6 6-6"/>
+  </g>
+  <g fill="var(--sb-panel)" stroke="var(--sb-line-2)">
+    <rect x="13" y="8" width="122" height="86" rx="14"/>
+    <rect x="149" y="8" width="122" height="86" rx="14"/>
+    <rect x="285" y="8" width="122" height="86" rx="14"/>
+    <rect x="79" y="151" width="262" height="68" rx="15" stroke="var(--sb-accent)" fill="var(--sb-accent-soft)"/>
+  </g>
+  <g fill="none" stroke="var(--sb-accent)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="56" y="25" width="36" height="23" rx="3"/>
+    <path d="M74 48v6m-8 0h16"/>
+    <rect x="194" y="26" width="32" height="21" rx="3"/>
+    <path d="M194 47l-5 5h42l-5-5"/>
+    <rect x="335" y="21" width="22" height="34" rx="4"/>
+    <path d="M341 28h10m-10 5h10m-5 15h.1"/>
+  </g>
+  <g text-anchor="middle" font-size="18" font-weight="600" fill="var(--sb-ink)">
+    <text x="74" y="79">Studio</text>
+    <text x="210" y="79">Laptop</text>
+    <text x="346" y="79">Tower</text>
+    <text x="210" y="179">Your board</text>
+    <text x="210" y="201" font-size="16" font-weight="400" fill="var(--sb-muted)">On your home computer</text>
+  </g>
+</svg>

@@ -711,8 +711,15 @@ fn utf16(s: &str) -> Vec<u8> {
 }
 
 /// `install`: copy this binary to a fixed place, run it at login as a user service, and start it now.
-fn install() -> i32 {
-    if load().is_err() {
+fn install(prepare_join: bool) -> i32 {
+    // The desktop can start an empty helper before presenting an invitation to /pair/join.
+    // It has no hub access until the ordinary device pairing succeeds.
+    if prepare_join {
+        let p = config_path();
+        if [p.clone(), p.with_extension("json.bak")].iter().any(|f| f.try_exists().unwrap_or(true)) {
+            return fail("This computer already has link settings. Restart Switchboard and try again.", 2);
+        }
+    } else if load().is_err() {
         return fail("Pair this computer first: switchboard-node pair <hub> <code>", 2);
     }
     let dest = install_path();
@@ -1366,7 +1373,8 @@ async fn main() {
             None => usage(),
         },
         Some("home") => control::home_cmd(&args[1..]).await,
-        Some("install") => install(),
+        Some("install") => install(false),
+        Some("prepare-join") => install(true),
         Some("uninstall") => uninstall(&args[1..]),
         Some("--version" | "version") => {
             say!("switchboard-node {VERSION}");

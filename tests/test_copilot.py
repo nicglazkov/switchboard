@@ -69,6 +69,8 @@ class StartTest(Base):
     def refused(self, why, started=False):
         sid = self.begin()
         self.quiet(sid)
+        # On startup failure the keeper records idle before it marks queued mail as not sent.
+        until(lambda: not self.sb.acp_running(sid), "the refused keeper has finished", 30)
         self.assertIn(why, ' '.join(self.notes(sid)))
         self.assertEqual((bool(self.got('initialize')), self.got('session/prompt')), (started, []), 'nothing was sent')
         self.assertIn('hello', ' '.join(self.lines(sid)), 'and the message is not lost')

@@ -240,6 +240,22 @@ class ServerLiveTest(unittest.TestCase):
         self.app.ping({'machine': 'desk', 'session_id': SID_A, 'why': 'wait', 'kind': 'permission_prompt'})
         self.assertEqual(self.row()[2]['activity'], 'needs')
 
+    def test_a_finished_turn_stays_finished_while_claudes_hooks_run(self):
+        # Claude Code still says busy for a few seconds after the Stop hook
+        self.f.rows = [s(status='busy')]
+        self.app.fleet.poll()
+        self.now[0] = NOW + 5
+        self.app.ping({'machine': 'desk', 'session_id': SID_A, 'why': 'stop'})
+        self.now[0] = NOW + 7
+        self.app.fleet.poll()
+        self.assertEqual(self.row()[2]['activity'], 'quiet')
+        self.app.ping({'machine': 'desk', 'session_id': SID_A, 'why': 'prompt'})
+        self.assertEqual(self.row()[2]['activity'], 'working', 'a new message counts at once')
+        self.app.ping({'machine': 'desk', 'session_id': SID_A, 'why': 'stop'})
+        self.now[0] = NOW + 7 + server.STOP_HOLDS
+        self.app.fleet.poll()
+        self.assertEqual(self.row()[2]['activity'], 'working', 'a hook kept it going: its computer is right')
+
     def test_a_failed_chat_stops_saying_so_once_it_works_again(self):
         self.f.rows = [s(state='failed', turn_error='Usage limit reached.')]
         self.app.fleet.poll()

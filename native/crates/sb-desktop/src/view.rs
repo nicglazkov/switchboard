@@ -577,6 +577,7 @@ pub struct BoardView {
     pub joining: Option<sb_core::firstrun::Found>,
     /// `shots`: the empty board shows a fixed search state and nothing is searched.
     pub find_shot: bool,
+    pub quiet_search: bool,
     /// Setup, in the board's place while it's open (serversetup.rs).
     pub setup: Option<crate::serversetup::Setup>,
     /// The picture over setup and the first run's screens, while one of them shows (setupscene.rs).
@@ -871,7 +872,14 @@ impl BoardView {
                 AppEvent::Flags(_) => {}
                 AppEvent::Setup if this.solo.is_none() => {
                     this.main = Main::Board;
-                    this.open_setup_again(cx);
+                    if this.app.read(cx).settings.home_removed {
+                        this.drop_setup();
+                        this.tab = 0;
+                        this.join.reset();
+                        cx.notify();
+                    } else {
+                        this.open_setup_again(cx);
+                    }
                     window.activate_window();
                 }
                 AppEvent::Setup => {}
@@ -1161,6 +1169,7 @@ impl BoardView {
             type_open: false,
             joining: None,
             find_shot: false,
+            quiet_search: false,
             setup: None,
             picture: None,
             pending_rename: None,
@@ -5233,86 +5242,102 @@ impl BoardView {
                                             .text_color(t.dim),
                                     ),
                             )
-                            .child(
-                                if let (true, sb_core::JobKind::Stop, Some((m, s))) =
-                                    (done, j.kind, j.key.as_deref().and_then(|k| k.split_once(':')))
-                                {
-                                    // Stopped: one click brings it back.
-                                    let jid = j.id.clone();
-                                    let (m, s, from) = (m.to_string(), s.to_string(), j.from.clone());
-                                    ui::line_btn(&t, SharedString::from(format!("job-resume-{}", j.id)), 28.)
-                                        .px(px(10.))
-                                        .text_size(crate::ui::font(12.5))
-                                        .child(ui::icon("resume", 13., t.dim))
-                                        .aria_label("Resume")
-                                        .child("Resume")
-                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            let (id, m, s, f) = (jid.clone(), m.clone(), s.clone(), from.clone());
-                                            this.app.update(cx, |st, cx| {
-                                                st.drop_job(&id, false, cx);
-                                                st.resume_chat(&m, &s, f, cx);
-                                            });
-                                        }))
-                                        .into_any_element()
-                                } else if let (true, Some(nk)) = (
-                                    done,
-                                    j.new_machine
-                                        .as_ref()
-                                        .zip(j.new_sid.as_ref())
-                                        .map(|(m, s)| format!("{m}:{s}"))
-                                        .filter(|_| j.kind != sb_core::JobKind::Handoff),
-                                ) {
-                                    // A fresh start, a resume or a new session is ready: its terminal, one click away.
-                                    let jid = j.id.clone();
-                                    let (icon, label) = if c.app.talk_job(&j.id).is_some() {
-                                        ("reply", "Open chat")
-                                    } else {
-                                        ("term", "Open terminal")
-                                    };
-                                    ui::line_btn(&t, SharedString::from(format!("job-term-{}", j.id)), 28.)
-                                        .px(px(10.))
-                                        .text_size(crate::ui::font(12.5))
-                                        .child(ui::icon(icon, 13., t.dim))
-                                        .child(label)
-                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            let id = jid.clone();
-                                            this.app.update(cx, |s, cx| s.drop_job(&id, false, cx));
-                                            this.open_terminal(nk.clone(), false, cx);
-                                        }))
-                                        .into_any_element()
-                                } else if let Some((m, s)) = j.stopped.as_deref().and_then(|k| k.split_once(':')) {
-                                    // The switch stopped the old chat's reply and then failed.
-                                    let (jid, m, s, from) =
-                                        (j.id.clone(), m.to_string(), s.to_string(), j.from.clone());
-                                    ui::line_btn(&t, SharedString::from(format!("job-back-{}", j.id)), 28.)
-                                        .px(px(10.))
-                                        .text_size(crate::ui::font(12.5))
-                                        .aria_label("Carry on there")
-                                        .child("Carry on there")
-                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            let (id, m, s, f) = (jid.clone(), m.clone(), s.clone(), from.clone());
-                                            this.app.update(cx, |st, cx| {
-                                                st.drop_job(&id, false, cx);
-                                                st.resume_chat(&m, &s, f, cx);
-                                            });
-                                        }))
-                                        .into_any_element()
-                                } else if done && j.url.is_some() {
-                                    div()
-                                        .text_size(crate::ui::font(12.))
-                                        .text_color(t.accent)
-                                        .child("Open")
-                                        .into_any_element()
-                                } else if ended {
-                                    div().into_any_element()
+                            .child(if bad && crate::sheet::account_prompt(j.error.as_deref()) {
+                                let default =
+                                    j.error.as_deref().is_some_and(|e| e.contains("Default") && e.contains("Claude"));
+                                let machine = match c.app.snap.machines.as_slice() {
+                                    [m] if default && !m.is_offline() => Some(m.name.clone()),
+                                    _ => None,
+                                };
+                                ui::line_btn(&t, SharedString::from(format!("job-login-{}", j.id)), 28.)
+                                    .child(if machine.is_some() { "Sign in" } else { "Accounts" })
+                                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(m) = machine.clone() {
+                                            let account = crate::accounts::blank(sb_core::accounts::DEFAULT_ID);
+                                            v.app.update(cx, |s, cx| s.start_sign_in(m, &account, None, cx));
+                                        } else {
+                                            cx.defer(|cx| crate::accounts::open(None, cx));
+                                        }
+                                    }))
+                                    .into_any_element()
+                            } else if let (true, sb_core::JobKind::Stop, Some((m, s))) =
+                                (done, j.kind, j.key.as_deref().and_then(|k| k.split_once(':')))
+                            {
+                                // Stopped: one click brings it back.
+                                let jid = j.id.clone();
+                                let (m, s, from) = (m.to_string(), s.to_string(), j.from.clone());
+                                ui::line_btn(&t, SharedString::from(format!("job-resume-{}", j.id)), 28.)
+                                    .px(px(10.))
+                                    .text_size(crate::ui::font(12.5))
+                                    .child(ui::icon("resume", 13., t.dim))
+                                    .aria_label("Resume")
+                                    .child("Resume")
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        let (id, m, s, f) = (jid.clone(), m.clone(), s.clone(), from.clone());
+                                        this.app.update(cx, |st, cx| {
+                                            st.drop_job(&id, false, cx);
+                                            st.resume_chat(&m, &s, f, cx);
+                                        });
+                                    }))
+                                    .into_any_element()
+                            } else if let (true, Some(nk)) = (
+                                done,
+                                j.new_machine
+                                    .as_ref()
+                                    .zip(j.new_sid.as_ref())
+                                    .map(|(m, s)| format!("{m}:{s}"))
+                                    .filter(|_| j.kind != sb_core::JobKind::Handoff),
+                            ) {
+                                // A fresh start, a resume or a new session is ready: its terminal, one click away.
+                                let jid = j.id.clone();
+                                let (icon, label) = if c.app.talk_job(&j.id).is_some() {
+                                    ("reply", "Open chat")
                                 } else {
-                                    // How long it has been at it (or, queued, how long it has waited).
-                                    ui::num(fmt::clock(el), 12., t.faint).into_any_element()
-                                },
-                            )
+                                    ("term", "Open terminal")
+                                };
+                                ui::line_btn(&t, SharedString::from(format!("job-term-{}", j.id)), 28.)
+                                    .px(px(10.))
+                                    .text_size(crate::ui::font(12.5))
+                                    .child(ui::icon(icon, 13., t.dim))
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        let id = jid.clone();
+                                        this.app.update(cx, |s, cx| s.drop_job(&id, false, cx));
+                                        this.open_terminal(nk.clone(), false, cx);
+                                    }))
+                                    .into_any_element()
+                            } else if let Some((m, s)) = j.stopped.as_deref().and_then(|k| k.split_once(':')) {
+                                // The switch stopped the old chat's reply and then failed.
+                                let (jid, m, s, from) = (j.id.clone(), m.to_string(), s.to_string(), j.from.clone());
+                                ui::line_btn(&t, SharedString::from(format!("job-back-{}", j.id)), 28.)
+                                    .px(px(10.))
+                                    .text_size(crate::ui::font(12.5))
+                                    .aria_label("Carry on there")
+                                    .child("Carry on there")
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        let (id, m, s, f) = (jid.clone(), m.clone(), s.clone(), from.clone());
+                                        this.app.update(cx, |st, cx| {
+                                            st.drop_job(&id, false, cx);
+                                            st.resume_chat(&m, &s, f, cx);
+                                        });
+                                    }))
+                                    .into_any_element()
+                            } else if done && j.url.is_some() {
+                                div()
+                                    .text_size(crate::ui::font(12.))
+                                    .text_color(t.accent)
+                                    .child("Open")
+                                    .into_any_element()
+                            } else if ended {
+                                div().into_any_element()
+                            } else {
+                                // How long it has been at it (or, queued, how long it has waited).
+                                ui::num(fmt::clock(el), 12., t.faint).into_any_element()
+                            })
                             .when(ended, |d| {
                                 // A finished card says plainly how it goes away (a click anywhere on it does too).
                                 let jid = j.id.clone();

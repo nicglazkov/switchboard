@@ -279,6 +279,131 @@ os.read(0, 1)
         view.feed(b'\x1b[?2026l\r\n  Enter to confirm')
         self.assertIsNone(view.box())
 
+    def test_running_agents_under_the_box_do_not_hold_a_message(self):
+        # (a real screen of 2.1.358: a message from the phone waited for as long as an agent ran)
+        top = ('\x1b[?2004h\x1b[H\x1b[2J──────────── Photos ─\r\n❯ \r\n\r\n──────────────\r\n   warm 60m  Opus\r\n'
+               '   fresh → /clear\r\n  ⏵⏵ auto mode on · 3 background tasks\r\n\r\n')
+        for agents, expected in (('', ''), ('  ⏺ main', ''), ('  ⏺ main\r\n  ◯ general-purpose  Reading  21m 35s', ''),
+                                 ('  ● main\r\n  ○ Explore', ''), ('  ⏺ main\r\n  ◯ Explore\r\n  ◯ Plan\r\n  ◯ fork', ''),
+                                 ('  ◯ main\r\n  ⏺ general-purpose  21m', None),  # its box, not the chat's
+                                 ('  ⏺ main\r\n❯ ◯ general-purpose  21m', None), ('  ⏺ main\r\n  ◯ Plan\r\n  Enter to view', None),
+                                 ('  ⏺ main\r\n  Pick one\r\n  Photos', None)):
+            with self.subTest(agents=agents):
+                view = self.sb._AttachScreen()
+                view.feed((top + agents).encode())
+                self.assertEqual(view.box(), expected)
+
+    SCREENS = dict(  # rows of real screens of 2.1.358, without what was said in them
+        help='──────── ok ─\n❯ \n────────\n  ! for shell mode      esc twice to clear input       ctrl+shift+_ to undo\n'
+             '  / for commands        shift+tab to cycle modes       ctrl+v to paste images\n  @ for file paths      ctrl+o to see full transcript\n'
+             '  question              backslash (\\) then enter to    ctrl+g to edit in',
+        history='─── History 1/2 ────────\n❯ first message\n────────\n  ⏵⏵ auto mode on (shift+tab to cycle)',
+        shell='──────── ok ─\n! {}\n────────\n  ! for shell mode',
+        slash='  ❯ /model        Switch model\n    /mobile       Show QR code\n────────\n❯ /mo\n────────\n  ⏵⏵ auto mode on (shift+tab to cycle)',
+        numbered='────────\n❯ 1. buy milk\n────────\n  ⏸ manual mode on · ← for agents',
+        stashed='             ◐ medium · /effort · draft stashed\n──────── ok ─\n❯ {}\n────────\n  ⏵⏵ auto mode on (shift+tab to cycle)',
+        transcript='❯ first message\n⏺ OK\n────────\n  Showing detailed transcript · ctrl+…verbose',
+        agent='──────── Look at part 1 ─\n❯ Message @general-purpose…\n────────\n  ⏵⏵ accept edits on · esc to stop · ↓ to manage\n  ◯ main\n'
+              '  ⏺ general-purpose  Look at part 1   8s · ↑ 10 tokens\n  ◯ general-purpose  Look at part 2   8s · ↑ 10 tokens\n  ↓ 3 more',
+        agent_list='──────── Look at part 1 ─\n❯ Message @general-purpose…\n────────\n  ↑/↓ to select\n{}◯ main\n{}⏺ general-purpose  Look at part 1   8s',
+        main_list='──────── ok ─\n❯ {}\n────────\n  enter to view · x to stop\n  ⏺ main\n❯ ◯ general-purpose  Look at part 1   8s',
+        permission='────────\n Bash command\n made up\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n tab to amend · esc to cancel',
+        question='────────\n  Ask · Pick\n  Which one?\n  ❯ 1. [ ] One\n    2. [ ] Two\n       Submit\n  space to toggle · esc to cancel',
+        shells='────────\n  Background\n  2 shells\n  ❯ ⏺ sleep 901   running\n    ⏺ sleep 900   running\n  ↑/↓ to navigate · x to stop · enter to view · esc to close',
+        search='  ❯ 4s ago   first message\n  ⌕ Filter history…\n  ↑/↓ to navigate · ctrl+s to change scope · enter to use · esc to cancel')
+
+    def view_of(self, name, *words):
+        view = self.sb._AttachScreen()
+        view.feed(('\x1b[?2004h\x1b[H\x1b[2J* Done\r\n' + self.SCREENS[name].format(*words).replace('\n', '\r\n')).encode())
+        return view
+
+    def test_what_stands_in_the_way_of_a_message(self):
+        for name, words, seen in (
+                ('help', (), ('box', '')), ('history', (), ('box', 'first message')), ('shell', ('',), ('shell', '')),
+                ('shell', ('ls',), ('shell', 'ls')), ('slash', (), ('box', '/mo')), ('numbered', (), ('box', '1. buy milk')),
+                ('transcript', (), ('transcript', '')), ('agent', (), ('agent', '')), ('agent_list', ('❯ ', '  '), ('list', 0)),
+                ('agent_list', ('  ', '❯ '), ('list', 1)), ('main_list', ('',), ('list', 1)), ('permission', (), ('other', '')),
+                ('question', (), ('other', '')), ('shells', (), ('other', '')), ('search', (), ('other', ''))):
+            with self.subTest(name=name, words=words):
+                view = self.view_of(name, *words)
+                self.assertEqual(view.look(), seen)
+                self.assertRegex(view.marks(), r'^\d+ rows,( [^b-zA-Z\d])+$')
+        self.assertIsNone(self.view_of('numbered').box())  # maybe a choice: only _attach_clear puts it away
+        self.assertTrue(self.view_of('stashed', '').stashed())
+        self.assertFalse(self.view_of('history').stashed())
+
+    def clear(self, *steps, keys=True, question=False):
+        """_attach_clear against screens that follow each other, one for each key. Returns its answer, the keys and the seconds."""
+        now, pressed, steps = [0.0], [], [self.view_of(*s) for s in steps]
+        view = steps.pop(0)
+
+        def wait(seconds):
+            now[0] += seconds
+
+        def write(key):
+            pressed.append(key)
+            if steps:
+                view.rows = steps.pop(0).rows
+        with mock.patch.object(self.sb, '_attach_question', return_value=question):
+            why = self.sb._attach_clear('sid', 'hello', view, wait, write, keys, clock=lambda: now[0])
+        return why, pressed, now[0]
+
+    def test_a_draft_or_another_page_makes_room_for_a_message(self):
+        up, down = b'\x1b[A', b'\x1b[B'
+        on = ('stashed', '')
+        for steps, keys in (([on], []), ([('help',)], []), ([('stashed', 'hello')], []), ([('history',), on], [b'\x13']), ([('slash',), on], [b'\x13']),
+                            ([('numbered',), on], [b'\x13']), ([('shell', 'ls'), on], [b'\x13']), ([('shell', ''), on], [b'\x7f']),
+                            ([('transcript',), on], [b'\x0f']), ([('main_list', ''), on], [up]),
+                            ([('agent',), ('agent_list', '  ', '❯ '), ('agent_list', '❯ ', '  '), ('main_list', ''), on], [down, up, b'\r', up])):
+            with self.subTest(steps=steps):
+                why, pressed, _ = self.clear(*steps)
+                self.assertEqual((why, pressed), (None, keys))
+
+    def test_nothing_is_pressed_in_a_menu_or_a_question(self):
+        for name in ('permission', 'question', 'shells', 'search'):
+            self.assertEqual(self.clear((name,))[:2], ('menu', []))
+        self.assertEqual(self.clear(('history',), question=True)[:2], ('question', []))
+        self.assertEqual(self.clear(('stashed', 'another draft'))[:2], ('draft', []))  # Claude Code keeps only one
+        self.assertEqual(self.clear(('history',), keys=False)[:2], ('draft', []))  # Ctrl+S does something else there
+        self.assertEqual(self.clear(('history',))[:2], ('draft', [b'\x13']))  # it did nothing
+
+    def test_enter_for_the_list_of_agents_looks_again_first(self):
+        # (a permission that opened in that instant must not be answered)
+        now, pressed, view = [0.0], [], self.view_of('agent_list', '❯ ', '  ')
+
+        def wait(seconds):
+            now[0] += seconds
+            if seconds == 0.02:
+                view.rows = self.view_of('permission').rows
+        with mock.patch.object(self.sb, '_attach_question', return_value=False):
+            why = self.sb._attach_clear('sid', 'hello', view, wait, pressed.append, clock=lambda: now[0])
+        self.assertEqual((why, pressed), ('menu', []))
+
+    def test_a_try_ends_before_anyone_gives_up_on_it(self):
+        sb = self.sb
+        now, n, view = [0.0], [0], self.view_of('history')
+
+        def wait(seconds):  # somebody types without a pause
+            now[0] += seconds
+            n[0] += 1
+            view.rows = self.view_of('stashed', 'a' * (n[0] % 90 + 1)).rows
+        with mock.patch.object(sb, '_attach_question', return_value=False):
+            self.assertEqual(sb._attach_clear('sid', 'hello', view, wait, self.fail, clock=lambda: now[0]), 'typing')
+        self.assertLess(now[0], sb.ATTACH_CLEAR + 0.2)
+        self.assertLess(sb.ATTACH_CLEAR, sb.ATTACH_PASTE)
+        self.assertLessEqual(sb.ATTACH_PASTE + 14 + 1.3 + 2.5, sb.ATTACH_END)  # the transcript, the draft back, leaving
+        self.assertLess(sb.ATTACH_LIST + sb.ATTACH_END, 40)  # the server's _call
+        self.assertLess(sb.ATTACH_LIST + sb.ATTACH_END, 60)  # the lock
+
+    def test_a_slow_chat_list_makes_no_try(self):
+        sid = 'aaaaaaaa-1111-2222-3333-444444444444'
+        row = dict(sessionId=sid, kind='background', status='idle', id='c03ef0d9')
+        said = {}
+        with mock.patch.object(self.sb, 'ATTACH_LIST', -1), mock.patch.object(self.sb.subprocess, 'run') as run:
+            self.assertEqual(self.sb._busy_send(sid, 'Hello', lambda: [row], said), 'later')
+        self.assertEqual(said, {'why': 'slow'})
+        run.assert_not_called()
+
     def test_busy_attach_does_not_submit_a_different_draft_with_the_same_letters(self):
         same = self.sb._same_draft
         self.assertTrue(same('look at\nthis verylong\nword', 'look at this  verylongword'))  # as the box wraps it
@@ -319,7 +444,7 @@ os.read(0, 1)
                 old = io.BytesIO(b'{"type":"user","message":{"content":"hello"}}\n')
                 with mock.patch.object(self.sb, '_attach_question', side_effect=questions):
                     result = self.sb._attach_submit('sid', 'hello', old, mock.Mock(side_effect=frames),
-                                                    out.append, lambda: None, clock=mock.Mock(side_effect=[0, 8]))
+                                                    out.append, lambda: None, clock=mock.Mock(side_effect=[0, 15]))
                 self.assertEqual((result, len(out)), (expected, writes))
                 self.assertEqual(out.count(b'\r'), int(result == 'unclear'))
 
@@ -332,7 +457,7 @@ os.read(0, 1)
                 mock.patch.object(self.sb, 'attach_env', return_value={}) as env, \
                 mock.patch.object(self.sb, 'attached', return_value=True), \
                 mock.patch.object(self.sb.subprocess, 'run') as run:
-            for change, expected in (({'status': 'waiting'}, 'later'), ({'status': 'idle', 'state': 'blocked'}, 'later'),
+            for change, expected in (({'status': 'waiting', 'state': 'blocked'}, 'later'), ({'state': 'blocked'}, 'later'),
                                      ({'kind': 'interactive'}, 'queue')):
                 self.assertEqual(self.sb.rpc(req, 100, agents=[dict(row, **change)])['delivery'], expected)
             run.assert_not_called()
@@ -341,13 +466,16 @@ os.read(0, 1)
                 run.return_value.stdout = b'later\n'
                 self.assertEqual(self.sb.rpc(dict(req, text=text), 100, agents=[row])['delivery'], 'later' if asked else 'queue')
                 self.assertEqual(run.call_count, asked)
+            run.return_value.stdout = b'why draft 9 rows, a\nlater\n'
+            self.assertEqual(self.sb.rpc(req, 100, agents=[row]), dict(ok=True, delivery='later', why='draft'))
             for reply, expected in ((b'queue\n', 'queue'), (b'later\n', 'later'), (b'enter\nqueue\n', 'unclear'), (b'enter\nsent\n', 'sent')):
                 run.return_value.stdout = reply
                 self.assertEqual(self.sb.rpc(req, 100, agents=[row])['delivery'], expected)
                 self.assertNotIn('Hello', run.call_args.args[0])
                 self.assertEqual(json.loads(run.call_args.kwargs['input'])[2], 'Hello')
             env.assert_called_with('work')
-            self.assertEqual(self.sb.rpc(req, 100, agents=[dict(row, status='idle', state='done')])['delivery'], 'sent')
+            for state in ('done', 'blocked', 'failed'):  # blocked: its last answer ended in a question
+                self.assertEqual(self.sb.rpc(req, 100, agents=[dict(row, status='idle', state=state)])['delivery'], 'sent')
 
     def test_main_routes_on_ssh_original_command(self):
         with mock.patch.dict(os.environ, {'SSH_ORIGINAL_COMMAND': 'term c03ef0d9'}), \

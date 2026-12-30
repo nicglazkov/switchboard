@@ -12,6 +12,17 @@ fn mark(row: &str, m: char) -> bool {
     })
 }
 
+/// The line over a message from before, after the up arrow: `─── History 2/5 ────`.
+fn history(line: &str) -> bool {
+    line.starts_with("─── ") && line.contains(" ────")
+}
+
+/// Whether these rows under the box are the shortcuts `?` shows. Shell mode has only the first of them there.
+fn help(below: &[&String]) -> bool {
+    let has = |m: &str| below.iter().any(|r| r.trim().starts_with(m));
+    below.len() > 3 && below[0].trim().starts_with("! for ") && has("/ for ") && has("@ for ")
+}
+
 /// The rows of Claude Code's box that starts in row `top`: `❯` between two lines, and in older versions `>` in a frame.
 /// The upper line ends with the chat's name. In a narrow window a long name leaves only the dash behind it: then the
 /// lower line has to be a whole one, and the last value is true.
@@ -20,14 +31,15 @@ fn claude_box(rows: &[String], top: usize) -> Option<(usize, usize, bool)> {
     let (first, next) = (rows[top].trim(), rows.get(top + 1)?.trim());
     // A wrapped name can leave the last dash alone on the following row.
     let wrapped = first == "─" && top > 0 && !rows[top - 1].trim().is_empty();
-    if !first.starts_with("────") && (first.ends_with(" ─") || wrapped) && mark(next, '❯') {
+    if !first.starts_with("────") && !history(first) && (first.ends_with(" ─") || wrapped) && mark(next, '❯')
+    {
         let end = (top + 2..rows.len()).find(|i| rows[*i].trim().starts_with("────"))?;
         if wrapped && rows[top - 1].trim_end().chars().count() + 1 < rows[end].trim().chars().count() {
             return None;
         }
         return whole(rows[end].trim()).then_some((top + 1, end, true));
     }
-    let end = if first.starts_with("────") && mark(next, '❯') {
+    let end = if (first.starts_with("────") || history(first)) && mark(next, '❯') {
         "────"
     } else if first.starts_with("╭─") && mark(next.strip_prefix('│')?, '>') {
         "╰─"
@@ -56,7 +68,22 @@ pub fn has_box(rows: &[String], codex: bool) -> bool {
     // Under the box there may be hints and a short status line of the person's own, with lines in it, but no choice,
     // and no `!`: then this is a sent message, and the box under it takes a command for the shell.
     let below = &rows[end + 1..];
-    let filled: Vec<_> = below.iter().filter(|r| !r.trim().trim_matches('─').is_empty()).collect();
+    let mut filled: Vec<_> = below.iter().filter(|r| !r.trim().trim_matches('─').is_empty()).collect();
+    let help = !codex && help(&filled);
+    // Under the row with the mode Claude Code lists its running agents: `⏺ main` (● off a Mac), then `◯ general-purpose
+    // ...`. Only while main is the one on the screen: with another one open there, the box is that agent's.
+    let main = |r: &&String| {
+        r.trim()
+            .strip_prefix(['⏺', '●'])
+            .and_then(|t| t.strip_prefix(" main"))
+            .is_some_and(|t| t.is_empty() || t.starts_with(' '))
+    };
+    if let Some(at) = filled.iter().position(main)
+        && !codex
+        && !filled[at + 1..].iter().any(|r| r.trim().starts_with(char::is_alphanumeric))
+    {
+        filled.truncate(at);
+    }
     // Claude Code's own last row says its mode, whatever is above it. A menu or a permission takes that row away.
     // Only a hint at the right edge may be under it.
     let hint = filled.last().is_some_and(|r| r.starts_with("          "));
@@ -80,8 +107,8 @@ pub fn has_box(rows: &[String], codex: bool) -> bool {
         && rows[top + 1..=end].iter().all(|r| indented(r) || r.starts_with(['│', '╰']))
         && below.iter().all(indented)
         // (under a line that is all name only Claude Code's own last row tells a box for sure)
-        && (mode || few && !named)
-        && !below.iter().any(|r| other(r) || keys(r))
+        && (mode || help || few && !named)
+        && (help || !below.iter().any(|r| other(r) || keys(r)))
 }
 
 #[cfg(test)]
@@ -153,6 +180,37 @@ mod tests {
         assert!(!has(&format!("{on} Pick one\n ❯ Photos\n   Music\n  ⏸ manual mode on")));
         // a permission between lines, with a status line under it
         assert!(!has("──────\n Bash command\n   ls\n ❯ 1. Yes\n   2. No\n──────\n  Opus\n  ──────"));
+    }
+
+    #[test]
+    fn running_agents_stand_under_the_mode() {
+        // (real screens of 2.1.358, 45 and 110 columns wide: the message waited for as long as an agent ran)
+        let on = "* Done\n─────── Photos ─\n❯ \n\n\n────────────────\n   warm 60m  Opus\n   fresh → /clear\n";
+        let mode = "  ⏵⏵ auto mode on · PR #7 · 3 background\n\n";
+        assert!(has(&format!("{on}{mode}  ⏺ main\n  ◯ general-purpose 21m 35s · ↓ 203.5k tokens")));
+        assert!(has(&format!("{on}{mode}  ⏺ main")));
+        assert!(has(&format!("{on}{mode}  ● main\n  ○ Explore")), "Windows and Linux");
+        assert!(has(&format!("{on}{mode}  ⏺ main\n  ◯ Explore  Reading\n  ◯ Plan  waiting on 2 shells\n  ◯ fork")));
+        assert!(!has(&format!("{on}{mode}  ◯ main\n  ⏺ general-purpose 21m")), "the box of another agent");
+        assert!(!has(&format!("{on}{mode}  ⏺ main\n❯ ◯ general-purpose 21m")), "the arrows are in the list");
+        assert!(!has(&format!("{on}{mode}  ⏺ main\n  ◯ general-purpose\n  Enter to view")));
+        assert!(!has(&format!("{on}{mode}  ⏺ main\n  Pick one\n  Photos")));
+    }
+
+    #[test]
+    fn the_shortcuts_and_a_message_from_before() {
+        // (real screens of 2.1.358, 80 and 45 columns wide)
+        let help = "  ! for shell mode      esc twice to clear input       ctrl+shift+_ to undo\n  / for commands        shift+tab to cycle modes       ctrl+v to paste images\n  @ for file paths      ctrl+o to see full transcript  opt+p to switch model\n  /btw for side         ctrl+t to toggle tasks         ctrl+s to stash prompt\n  question              backslash (\\) then enter to    ctrl+g to edit in\n  shift+← to select     add a line                     $EDITOR";
+        let narrow = "  ! for       esc twice to     ctrl+shift+_\n  shell mode  clear input      to undo\n  / for       shift+tab to     ctrl+v to\n  commands    cycle modes      paste images\n  @ for file  ctrl+o to see    opt+p to\n  question    backslash (\\)    ctrl+g to\n  shift+← to  then enter to    edit in";
+        for h in [help, narrow] {
+            assert!(has(&format!("* Done\n──────── ok ─\n❯ \n────────\n{h}")));
+            assert!(!has(&format!("* Done\n──────── ok ─\n! \n────────\n{h}")), "it would run as a command");
+        }
+        assert!(!has("──────── ok ─\n! \n────────\n  ! for shell mode"));
+        assert!(has(
+            "* Done\n─── History 1/2 ──────────\n❯ a message\n────────────────\n  ⏵⏵ auto mode on (shift+tab to cycle)"
+        ));
+        assert!(!has("* Done\n─── History 1/2 ──────────\n❯ 1. Yes\n  2. No\n────────────────\n  enter to confirm"));
     }
 
     #[test]

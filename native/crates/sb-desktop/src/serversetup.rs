@@ -366,7 +366,7 @@ impl Setup {
         self.relay_field = None;
         self.connection = None;
         self.laptop_yes = false;
-        self.start_at_login = false;
+        self.start_at_login = true;
         self.other_ports = false;
         self.opt = 0;
         self.pass += 1;
@@ -429,7 +429,7 @@ impl Setup {
             busy: None,
             who: vec![],
             other_ports: false,
-            start_at_login: false,
+            start_at_login: true,
             kit: None,
             kit_looked: false,
             installed: false,
@@ -821,20 +821,20 @@ impl BoardView {
                 .spawn(async move {
                     let kit = Kit::find();
                     let busy = hostsetup::busy_ports(&hostsetup::ports(os));
-                    let who = match (&kit, hostsetup::find_python(os)) {
-                        (Some(k), Python::Found { path, .. }) if !busy.is_empty() => {
-                            hostsetup::who_has(k, &path, &busy)
-                        }
+                    let python = if cfg!(windows_kit) && kit.is_none() {
+                        Python::Missing("Check free space and Windows Security, then choose Check again.".into())
+                    } else {
+                        hostsetup::python_for(os, kit.as_ref())
+                    };
+                    let who = match (&kit, &python) {
+                        (Some(k), _) if os != Os::Windows && !busy.is_empty() => match hostsetup::find_python(os) {
+                            Python::Found { path, .. } => hostsetup::who_has(k, &path, &busy),
+                            _ => vec![],
+                        },
+                        (Some(k), Python::Found { path, .. }) if !busy.is_empty() => hostsetup::who_has(k, path, &busy),
                         _ => vec![],
                     };
-                    (
-                        hostsetup::detect_power(),
-                        hostsetup::python_for(os, kit.as_ref()),
-                        busy,
-                        kit,
-                        hostsetup::server_installed(os),
-                        who,
-                    )
+                    (hostsetup::detect_power(), python, busy, kit, hostsetup::server_installed(os), who)
                 })
                 .await;
             // Long enough to see that each row was looked at.
@@ -866,7 +866,15 @@ impl BoardView {
             other_ports: s.other_ports,
             searching: self.find.searching() || !self.find.started(),
             others: self.find.others(),
-            here: self.find.here(),
+            // A first link can fail after the local server starts. Let setup repair that same installation.
+            here: self.find.here().filter(|_| {
+                !(cfg!(windows_kit)
+                    && s.installed
+                    && std::env::var_os("LOCALAPPDATA").is_some_and(|d| {
+                        let base = PathBuf::from(d).join("Switchboard");
+                        base.join("first-home.pending").is_file() || base.join("restore-home.link").is_file()
+                    }))
+            }),
             kit: s.kit.is_some() || !s.kit_looked,
             installed: s.installed,
         }
@@ -906,6 +914,7 @@ impl BoardView {
         let installer = s.installer.clone();
         let first_install = !s.before && !s.again;
         let spawned = std::thread::Builder::new().name("sb-install".into()).spawn(move || {
+            let _kit = kit;
             let mut sealed = None;
             let mut cmd = sb_core::quiet::command(&prog);
             cmd.args(&args)
@@ -915,6 +924,9 @@ impl BoardView {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
+            if cfg!(windows_kit) {
+                cmd.env("SB_GUIDED_HOME", "1");
+            }
             if first_install && let Ok(exe) = std::env::current_exe() {
                 cmd.env("SB_DESKTOP_RECEIPT", exe).env("SB_DESKTOP_RECEIPT_VERSION", "4");
             }
@@ -1037,15 +1049,19 @@ impl BoardView {
                 let stay = s.install.not_back() || !(ok || CAN_STOP);
                 let leave = s.leaving.take().filter(|_| !stay);
                 if ok {
-                    let _ = self.app.update(cx, |a, cx| {
+                    self.app.update(cx, |a, cx| {
                         // Notifications here are optional too. On an app that never had a server they start off.
-                        if a.settings.saved.servers.is_empty() && a.settings.notify.is_none() {
+                        let first = a.settings.saved.servers.is_empty();
+                        if first && a.settings.notify.is_none() {
                             a.settings.notify = Some(false);
                         }
                         let port = sb_core::ports::here()[0];
                         a.settings.move_installed_server(port);
                         a.settings.installed_port = Some(port);
-                        a.use_server(&format!("http://localhost:{port}"), cx)
+                        let connected = a.use_server(&format!("http://localhost:{port}"), cx);
+                        if connected.is_ok() && first && !s.before && !s.again {
+                            a.first_home_appearance();
+                        }
                     });
                     s.base = hostsetup::local_url(); // (the installer may have picked another port)
                     if !s.before {
@@ -1754,9 +1770,9 @@ impl BoardView {
         let services = if had {
             "The server starts now. Your existing sign-in startup choice stays the same."
         } else if s.start_at_login {
-            "The server starts now and each time you sign in, so your phones can reach it."
+            "The server starts now and every time you sign in."
         } else {
-            "The server starts now. After restarting this computer, start it yourself to reconnect your phones."
+            "After restarting this computer, start the server yourself."
         };
         let location = install_location(s.os, windows_base().as_deref());
         let body = div()
@@ -1764,6 +1780,14 @@ impl BoardView {
             .flex_col()
             .gap(px(10.))
             .child(item("folder", location))
+            .when(s.os == Os::Windows, |d| {
+                d.child(item(
+                    "info",
+                    "Only on your home network, go to Windows Settings > Network & internet > your network > Private network. \
+                     Then allow the apps on Private only when Windows Firewall asks. You can decline to use this PC alone."
+                        .into(),
+                ))
+            })
             .child(item("relaunch", services.into()))
             .when(!had, |d| {
                 let label = if s.start_at_login { "Start at login: On" } else { "Start at login: Off" };
@@ -2169,7 +2193,7 @@ impl BoardView {
         let mut s = Setup::new(cx);
         s.shot = true;
         s.kit_looked = true;
-        s.kit = Some(Kit { root: PathBuf::from("/Applications/Switchboard.app/Contents/Resources/server-kit") });
+        s.kit = Some(Kit::new(PathBuf::from("/Applications/Switchboard.app/Contents/Resources/server-kit")));
         let good = |s: &mut Setup| {
             s.power = Some(Power::Desktop);
             s.python = Some(Python::Found { path: "/usr/bin/python3".into(), version: "3.9.6".into() });
@@ -2452,6 +2476,17 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_new_machine_does_not_open_settings_during_setup(cx: &mut TestAppContext) {
+        let (v, _, cx) = in_setup(cx);
+        go(&v, Page::Phone, cx);
+        v.update(cx, |v, cx| {
+            v.remember_setup(cx);
+            assert!(!crate::settings::ask_root("studio".into(), cx));
+            assert!(v.app.read(cx).settings_win.is_none());
+        });
+    }
+
+    #[gpui::test]
     fn start_over_clears_unfinished_choices_and_keeps_undo(cx: &mut TestAppContext) {
         let (v, _, cx) = in_setup(cx);
         picked(&v, cx);
@@ -2460,12 +2495,14 @@ mod tests {
             undo::record_switch(&mut s.undo, "ai_chat_names", "Chat names", true);
             let receipts = s.undo.len();
             assert!(receipts > 0);
-            s.start_at_login = true;
+            assert!(s.start_at_login);
+            s.start_at_login = false;
             s.other_ports = true;
             s.laptop_yes = true;
             s.clear_choices();
             assert!(s.choices.is_none() && s.restore.is_none());
-            assert!(!s.start_at_login && !s.other_ports && !s.laptop_yes);
+            assert!(s.start_at_login);
+            assert!(!s.other_ports && !s.laptop_yes);
             assert_eq!(s.undo.len(), receipts);
         });
     }
@@ -2528,7 +2565,7 @@ mod tests {
         v.update(cx, |v, cx| {
             let s = v.setup.as_mut().unwrap();
             s.other_ports = true;
-            s.start_at_login = true;
+            s.start_at_login = false;
             s.old_phones = Some(vec![setup_tag("old-device-id")]);
             v.remember_setup(cx);
             let saved = v.app.read(cx).settings.setup_progress.clone().unwrap();
@@ -2543,7 +2580,7 @@ mod tests {
             assert_eq!(previous.picks, saved.picks);
             assert!(previous.old_keys.is_none() && previous.paired_after.is_none());
             let saved: Progress = serde_json::from_str(&json).unwrap();
-            assert!(saved.start_at_login);
+            assert!(!saved.start_at_login);
             let mut local = saved.clone();
             local.server = setup_tag("old");
             local.again = true;

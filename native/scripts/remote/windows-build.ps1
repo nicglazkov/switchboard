@@ -95,8 +95,20 @@ if ($signOnly) {
     }
 } else {
     # In two calls: in one, cargo would build setup's renderer (sb-scene's gpu feature) into the installer too.
-    cargo build --config $cleanPaths --release --locked -q -p sb-node -p sb-hub -p sb-desktop
-    if ($LASTEXITCODE -ne 0) { Fail 'cargo build sb-node sb-hub sb-desktop' }
+    cargo build --config $cleanPaths --release --locked -q -p sb-node -p sb-hub
+    if ($LASTEXITCODE -ne 0) { Fail 'cargo build sb-node sb-hub' }
+    tar -xzf "$root-kit.tar.gz" -C $root
+    if ($LASTEXITCODE -ne 0) { Fail 'unpack Windows kit' }
+    Remove-Item -LiteralPath "$root-kit.tar.gz"
+    foreach ($part in 'switchboard-node.exe', 'switchboard-hub.exe') {
+        Copy-Item "target\release\$part" 'kit\native\dist' -ErrorAction Stop
+    }
+    $env:SB_WINDOWS_KIT = Join-Path $root 'target\home.tar.gz'
+    tar -czf $env:SB_WINDOWS_KIT -C kit .
+    if ($LASTEXITCODE -ne 0) { Fail 'pack Windows kit' }
+    cargo build --config $cleanPaths --release --locked -q -p sb-desktop
+    if ($LASTEXITCODE -ne 0) { Fail 'cargo build sb-desktop' }
+    Remove-Item Env:SB_WINDOWS_KIT
     cargo build --config $cleanPaths --release --locked -q -p sb-install
     if ($LASTEXITCODE -ne 0) { Fail 'cargo build sb-install' }
 }

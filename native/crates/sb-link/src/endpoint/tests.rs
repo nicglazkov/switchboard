@@ -217,6 +217,16 @@ fn the_relays_warning_about_one_key_in_two_places() {
 }
 
 #[test]
+fn only_direct_pairing_caps_the_dial_timeout() {
+    let mut peer = Peer { id: DeviceKey::generate().id(), relay: None, addrs: vec!["127.0.0.1:9".parse().unwrap()] };
+    let dial = Clocks::default().dial;
+    assert_eq!(peer.pair_timeout(dial), Duration::from_secs(7));
+    assert_eq!(peer.pair_timeout(quick().dial), quick().dial);
+    peer.relay = Some("https://relay.example".into());
+    assert_eq!(peer.pair_timeout(dial), dial);
+}
+
+#[test]
 fn an_address_needs_a_relay_or_somewhere_to_go() {
     let id = DeviceKey::generate().id();
     assert!(addr_of(&Peer { id, relay: None, addrs: vec![] }, None).is_err());

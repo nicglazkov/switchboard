@@ -440,6 +440,9 @@ pub struct Settings {
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, ScheduleReceipt>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) outstanding: Vec<Work>,
+    // Home, pending job (None when ready to restore), submitted New chat form.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) start_drafts: Vec<(String, Option<String>, crate::sheet::Draft)>,
     #[serde(default)]
     pub background_alerts: bool,
     #[serde(default)]
@@ -458,6 +461,8 @@ pub struct Settings {
     /// Only a successful local setup can mark its loopback address as installer-managed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_port: Option<u16>,
+    #[serde(default)]
+    pub home_removed: bool,
     #[serde(default)]
     pub last_chat: Option<(String, String, String, Option<String>, String, String)>,
     #[serde(default)]
@@ -1100,6 +1105,7 @@ pub struct AppState {
     pub synced: f64,
     /// The last refresh failed with this.
     pub error: Option<String>,
+    pub home_start: Option<bool>,
     /// Dismissed here, hidden until the server agrees (or 30 s pass).
     pub hidden: HashMap<String, f64>,
     pub jobs: Vec<Job>,
@@ -1284,8 +1290,10 @@ pub struct AppState {
     pub update_started: f64,
     pub update_busy: bool,
     pub pending_at: Option<f64>,
+    pub home_offer: Option<&'static str>,
     pub pending_seq: u64,
     pub pending_warning: Option<String>,
+    pub updating_helper: bool,
     pub pending_updates: Vec<sb_core::update::ComputerUpdate>,
     /// Jobs whose new chat has a page (Antigravity, OpenCode), and what is under way for an agent by computer.
     talk_jobs: HashMap<String, Agent>,
@@ -1445,6 +1453,7 @@ impl AppState {
             // answered last time and the addresses it listed, so this start connects at once, at home or away.
             let dir = cache_dir.as_deref().map(PathBuf::from).or_else(cache::default_dir);
             if let Some(dir) = dir
+                && !settings.home_removed
                 && settings.saved.migrate_from_cache(&dir, Self::now())
                 && let Some(p) = &settings_path
             {
@@ -1455,7 +1464,7 @@ impl AppState {
         let core = Arc::new(Core::new(CoreConfig { servers, cache_dir, user_agent: None }));
         // With nothing saved, the empty board runs the search itself and lets the user pick (firstrun.rs).
         core.set_discovery(false);
-        let (snap, synced) = match core.cached_snapshot() {
+        let (snap, synced) = match core.cached_snapshot().filter(|_| !settings.home_removed) {
             Some(s) => {
                 let at = s.fetched_at;
                 (s, at)
@@ -1474,6 +1483,7 @@ impl AppState {
                 before: HashSet::new(),
                 synced,
                 error: None,
+                home_start: None,
                 hidden: HashMap::new(),
                 jobs: Vec::new(),
                 toasts: Vec::new(),
@@ -1583,8 +1593,10 @@ impl AppState {
                 update_started: AppState::now(),
                 update_busy: false,
                 pending_at: None,
+                home_offer: None,
                 pending_seq: 0,
                 pending_warning: None,
+                updating_helper: false,
                 pending_updates: Vec::new(),
                 talk_jobs: HashMap::new(),
                 agy_busy: HashSet::new(),
@@ -1718,6 +1730,10 @@ impl AppState {
         self.inflight = true;
         let core = self.core.clone();
         let home = self.chat_home();
+        // After restarting or returning to a home, follow the original receipt. Never resubmit it.
+        for (jid, machine) in self.pending_starts() {
+            self.start_job(&jid, JobKind::Start, None, &machine, &machine, None, None, cx);
+        }
         // A read already on the wire when the answer was lost may still show the old group.
         let after_loss = self.review_wait.get(&home).is_some_and(ReviewWait::needs_refresh);
         let edits = self.edits;
@@ -1896,6 +1912,9 @@ impl AppState {
                 self.take_optional(cx);
                 self.check_update(cx);
                 self.synced = now;
+                if self.home_start == Some(false) {
+                    self.home_start = None;
+                }
                 self.error = None;
                 if now - self.keys_server_at > KEYS_EVERY {
                     self.load_keys(cx);
@@ -1994,12 +2013,33 @@ impl AppState {
         }
     }
 
+    #[cfg(any(windows_kit, test))]
+    pub(crate) fn removed_home(&mut self, cx: &mut Context<Self>) {
+        // All current routes point to the same home. Keep their scope for
+        // restoring drafts if this home is set up again.
+        let scope = self.chat_home();
+        for url in std::mem::take(&mut self.settings.saved.servers) {
+            self.settings.removed_scopes.insert(sb_core::servers::key(&url), scope.clone());
+        }
+        self.settings.saved.server_notes.clear();
+        self.settings.setup_progress = None;
+        self.settings.installed_port = None;
+        self.settings.home_removed = true;
+        self.keys = Default::default();
+        self.error = None;
+        self.switch_scope(talk::new_id());
+        self.save_settings();
+        cx.emit(AppEvent::Setup);
+        cx.notify();
+    }
+
     fn add_route(&mut self, base: &str) {
+        let removed = std::mem::take(&mut self.settings.home_removed);
         // Adding a route is not a home switch. Replacing an emptied,
         // unpaired entry is the desktop's explicit change of configuration.
         if self.settings.saved.servers.is_empty()
             && !self.settings.paired_scopes.values().any(|v| v == &self.settings.chat_scope)
-            && self.settings.removed_scopes.values().any(|v| v == &self.settings.chat_scope)
+            && (removed || self.settings.removed_scopes.values().any(|v| v == &self.settings.chat_scope))
         {
             let scope =
                 self.settings.removed_scopes.get(&sb_core::servers::key(base)).cloned().unwrap_or_else(talk::new_id);
@@ -2198,6 +2238,41 @@ impl AppState {
     }
 
     // ---------- settings ----------
+
+    fn pending_starts(&self) -> Vec<(String, String)> {
+        self.settings
+            .start_drafts
+            .iter()
+            .filter_map(|(home, id, draft)| {
+                let id = id.as_ref()?;
+                (*home == self.settings.chat_scope && !self.jobs.iter().any(|j| j.id == *id))
+                    .then(|| (id.clone(), draft.machine.clone()))
+            })
+            .collect()
+    }
+
+    pub(crate) fn track_start_draft(&mut self, id: &str, result: &Result<Option<String>, CoreError>) {
+        if let Ok(Some(jid)) = result
+            && let Some(w) = self.settings.outstanding.iter().find(|w| w.id == id && w.action == "Start")
+            && let Some(d) = w.draft.as_ref().filter(|d| !d.msg.trim().is_empty())
+            && !self.settings.start_drafts.iter().any(|(h, j, _)| *h == w.home && j.as_ref() == Some(jid))
+        {
+            self.settings.start_drafts.push((w.home.clone(), Some(jid.clone()), d.clone()));
+        }
+    }
+
+    pub(crate) fn new_chat_draft(&mut self) -> Option<crate::sheet::Draft> {
+        let path = self.draft_path()?;
+        if let Some(current) = crate::sheet::Draft::load(&path, Self::now()) {
+            return Some(current);
+        }
+        let home = self.chat_home();
+        let i = self.settings.start_drafts.iter().position(|(h, j, _)| *h == home && j.is_none())?;
+        let (_, _, draft) = self.settings.start_drafts.remove(i);
+        draft.save(&path);
+        self.save_settings();
+        Some(draft)
+    }
 
     /// Where the New session draft is kept: beside the settings.
     pub fn draft_path(&self) -> Option<PathBuf> {
@@ -3319,6 +3394,8 @@ impl AppState {
         settings.unsure_start = settings.other_starts.remove(&settings.chat_scope);
         settings.pending_queue = settings.other_queues.remove(&settings.chat_scope);
         self.settings.draft_origin.get_or_insert(previous.clone());
+        let drafts = &self.settings.start_drafts;
+        self.jobs.retain(|job| !drafts.iter().any(|(h, id, _)| h == &previous && id.as_ref() == Some(&job.id)));
         // Chat keys can be identical on two homes. Retire pending action state
         // with the page that owns it, including a Stop waiting for a job ID.
         self.busy.retain(|key| {
@@ -3383,6 +3460,7 @@ impl AppState {
         self.acct_err = None;
         self.acct_busy = 0;
         self.prefs_epoch += 1;
+        self.home_start = None;
         self.prefs = None;
         self.prefs_at = 0.;
         self.prefs_failed = false;
@@ -3404,6 +3482,7 @@ impl AppState {
         self.pending_seq += 1;
         self.pending_at = None;
         self.pending_warning = None;
+        self.home_offer = None;
         self.pending_updates.clear();
         self.optional = Default::default();
         self.settings.optional_closed = false;
@@ -4746,6 +4825,12 @@ impl AppState {
         );
     }
 
+    // A freshly installed first home has only defaults. Treat the existing
+    // desktop choices as offline edits until the normal sync acknowledges them.
+    pub(crate) fn first_home_appearance(&mut self) {
+        self.look_edits += 1;
+    }
+
     /// The look as /api/prefs carries it, from the local settings. The terminal's text size is not part of it:
     /// each computer keeps its own (screens differ), and the server keeps whatever size it had for older apps.
     pub fn appearance_body(&self) -> serde_json::Value {
@@ -6069,6 +6154,7 @@ impl AppState {
                 page.start_once(req, &sent)
             },
             move |st, res, cx| {
+                st.track_start_draft(&id, &res);
                 st.settle_work(&id, matches!(talk::outcome(&res), Outcome::Unsure), cx);
                 if st.chat_home() != home {
                     cx.defer(move |cx| done(res, cx));
@@ -6241,6 +6327,7 @@ impl AppState {
             return None;
         }
         let was = job.state;
+        let refused = matches!(&res, Ok(j) if j.maybe_sent == Some(false));
         match res {
             Ok(j) => {
                 job.update(&j, now);
@@ -6256,6 +6343,23 @@ impl AppState {
             Err(e) => job.fail(&e.to_string(), now),
         }
         let finished = job.state.finished();
+        if finished
+            && let Some(i) = self
+                .settings
+                .start_drafts
+                .iter()
+                .position(|(home, jid, _)| *home == self.settings.chat_scope && jid.as_deref() == Some(id))
+        {
+            if job.state == JobState::Error {
+                // An expired receipt cannot say whether the message arrived. Warn before another send.
+                self.settings.start_drafts[i].1 = None;
+                self.settings.start_drafts[i].2.uncertain = !refused;
+            } else {
+                self.settings.start_drafts.remove(i);
+            }
+            let app = cx.entity();
+            cx.defer(move |cx| app.read(cx).save_settings());
+        }
         let note =
             (finished && !was.finished() && !job.cancelled).then(|| (job.id.clone(), job.headline(), job.detail(now)));
         if relaunch_started(job.kind, was, job.state)
@@ -6417,6 +6521,23 @@ mod tests {
     }
 
     #[gpui::test]
+    fn first_home_sends_the_existing_look_before_taking_defaults(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(super::init_for_test);
+        app.update(cx, |a, _| {
+            a.settings.theme = Some("dark".into());
+            a.settings.term_blink = Some(false);
+            let before = a.look_edits;
+            a.first_home_appearance();
+            for read in [before, a.look_edits] {
+                assert!(matches!(super::look_step(read, a.look_edits, a.look_sent), super::LookStep::Send));
+            }
+            let body = a.appearance_body();
+            assert_eq!(body["appearance"]["theme"], "dark");
+            assert_eq!(body["appearance"]["term"]["blink"], false);
+        });
+    }
+
+    #[gpui::test]
     fn a_running_app_follows_only_its_own_install_and_keeps_the_draft(cx: &mut gpui::TestAppContext) {
         let app = cx.update(super::init_for_test);
         app.update(cx, |a, cx| {
@@ -6452,6 +6573,25 @@ mod tests {
             assert_eq!(a.settings.pending_queue.as_deref(), Some("schedule"));
             assert_eq!(a.settings.unsure_start.as_ref().unwrap().id, "start");
             assert_eq!(a.draft_path().unwrap(), path);
+        });
+    }
+
+    #[gpui::test]
+    fn removed_home_returns_to_join_without_losing_drafts(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(super::init_for_test);
+        app.update(cx, |a, cx| {
+            let old = a.chat_home();
+            let addr = "http://localhost:21567";
+            a.add_route(addr);
+            a.settings.installed_port = Some(21567);
+            a.chat_routes(a.settings.saved.connect_order());
+            a.removed_home(cx);
+            assert!(a.core.needs_server() && a.snap.machines.is_empty());
+            assert!(a.settings.installed_port.is_none() && a.settings.home_removed);
+            assert_ne!(old, a.chat_home());
+            a.add_route(addr);
+            assert_eq!(old, a.chat_home());
+            assert!(!a.settings.home_removed);
         });
     }
 
@@ -6815,6 +6955,66 @@ mod tests {
             assert_eq!(a.take_job("stop", Ok(queued), cx), None);
             assert_eq!(a.jobs[0].state, super::JobState::Error);
             assert_eq!(a.take_job("stop", Err(super::CoreError::Timeout), cx), None);
+        });
+    }
+
+    #[gpui::test]
+    fn expired_start_restores_with_warning_and_stops_polling(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(super::init_for_test);
+        app.update(cx, |a, cx| {
+            a.settings_path = Some(crate::testdir::path("expired-start").join("settings.json"));
+            let draft = crate::sheet::Draft { msg: "keep me".into(), ..Default::default() };
+            a.settings.start_drafts.push((a.chat_home(), Some("job".into()), draft));
+            a.jobs.push(job("job", super::JobKind::Start, None));
+            let expired = super::CoreError::Server { status: 404, message: "not found".into() };
+            assert_eq!(a.take_job("job", Err(expired), cx), None);
+            a.drop_job("job", false, cx);
+            assert!(a.pending_starts().is_empty());
+            assert!(a.new_chat_draft().unwrap().uncertain);
+        });
+    }
+
+    #[gpui::test]
+    fn pending_start_follows_its_home_and_job_once(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(super::init_for_test);
+        app.update(cx, |a, _| {
+            let home = a.chat_home();
+            a.remember_work("Start", "Chat".into(), serde_json::json!({}), "request");
+            a.settings.outstanding[0].draft = Some(crate::sheet::Draft { msg: "hello".into(), ..Default::default() });
+            for _ in 0..2 {
+                a.track_start_draft("request", &Ok(Some("job".into())));
+            }
+            assert_eq!(a.pending_starts().len(), 1);
+            a.jobs.push(job("job", super::JobKind::Start, None));
+            assert!(a.pending_starts().is_empty());
+            a.switch_scope("other".into());
+            assert!(a.pending_starts().is_empty());
+            a.switch_scope(home);
+            assert_eq!(a.pending_starts()[0].0, "job");
+        });
+    }
+
+    #[gpui::test]
+    fn refused_start_restores_its_form_after_a_newer_draft(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(super::init_for_test);
+        app.update(cx, |a, cx| {
+            a.settings_path = Some(crate::testdir::path("refused-start").join("settings.json"));
+            let draft = crate::sheet::Draft { msg: "first".into(), ..Default::default() };
+            a.settings.start_drafts.push((a.chat_home(), Some("start".into()), draft));
+            a.jobs.push(job("start", super::JobKind::Start, None));
+            let path = a.draft_path().unwrap();
+            crate::sheet::Draft { msg: "second".into(), ..Default::default() }.save(&path);
+            let failed = super::ApiJob {
+                state: Some("error".into()),
+                error: Some("Needs permission".into()),
+                maybe_sent: Some(false),
+                ..Default::default()
+            };
+            a.take_job("start", Ok(failed), cx);
+            assert_eq!(a.new_chat_draft().unwrap().msg, "second");
+            crate::sheet::Draft::default().save(&path);
+            assert_eq!(a.new_chat_draft().unwrap().msg, "first");
+            assert!(a.settings.start_drafts.is_empty());
         });
     }
 
@@ -7597,4 +7797,191 @@ mod list_tests {
             assert!(s.move_ask.as_ref().unwrap().can_send());
         });
     }
+}
+
+// Ask the OS whether this literal address can be a local source. No DNS,
+// packets or running server needed, even when the saved address is on the LAN.
+fn home_address(addr: &str, local: &str, owns: impl FnOnce(std::net::IpAddr) -> bool) -> bool {
+    if addr == local {
+        return true;
+    }
+    let Some(port) = local.strip_prefix("http://localhost:") else { return false };
+    let Some(host) = addr.strip_prefix("http://").and_then(|a| a.strip_suffix(&format!(":{port}"))) else {
+        return false;
+    };
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    let Ok(ip) = host.parse::<std::net::IpAddr>() else { return false };
+    let ip = ip.to_canonical();
+    !ip.is_unspecified() && !ip.is_multicast() && ip != std::net::Ipv4Addr::BROADCAST && (ip.is_loopback() || owns(ip))
+}
+
+fn owns_address(ip: std::net::IpAddr) -> bool {
+    std::net::UdpSocket::bind((ip, 0)).is_ok()
+}
+
+pub(crate) fn installed_home(addr: &str) -> bool {
+    use sb_core::hostsetup::{Os, app_dir, local_url};
+    let Some(base) = std::env::var_os(if cfg!(windows) { "LOCALAPPDATA" } else { "HOME" }) else { return false };
+    app_dir(Os::this(), base.as_ref()).join("server/server.py").is_file()
+        && home_address(addr, &local_url(), owns_address)
+}
+
+#[test]
+fn clean_home_address() {
+    let local = "http://localhost:21213";
+    let here = |addr| home_address(addr, local, |ip| ip.to_string() == "192.0.2.10");
+    assert!(here("http://192.0.2.10:21213"));
+    assert!(here("http://[::1]:21213"));
+    assert!(here("http://127.0.0.1:21213"));
+    assert!(!here("http://192.0.2.11:21213"));
+    assert!(!here("http://192.0.2.10:21214"));
+    assert!(!here("http://other:21213"));
+    assert!(!home_address("http://0.0.0.0:21213", local, |_| true));
+}
+
+fn home_control(
+    os: sb_core::hostsetup::Os,
+    base: &std::path::Path,
+    addr: &str,
+    local: &str,
+) -> Option<std::path::PathBuf> {
+    use sb_core::hostsetup::{Os, app_dir, has_command};
+    if !home_address(addr, local, owns_address)
+        || !base.is_absolute()
+        || !app_dir(os, base).join("server/server.py").is_file()
+    {
+        return None;
+    }
+    match os {
+        Os::Windows => Some(base.join("Switchboard/switchboard.ps1")).filter(|p| p.is_file()),
+        Os::Mac if has_command(base) => Some(base.join(".local/bin/switchboard")),
+        _ => None,
+    }
+}
+
+/// Looks again for a while: just after a restart a server can need longer than the command that starts it.
+fn answers(within: std::time::Duration, mut look: impl FnMut() -> bool) -> bool {
+    let end = std::time::Instant::now() + within;
+    loop {
+        if look() {
+            return true;
+        }
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+#[test]
+fn a_slow_home_server_gets_time_to_answer() {
+    use std::time::Duration;
+    let mut looks = 0;
+    assert!(answers(Duration::from_secs(20), || {
+        looks += 1;
+        looks == 3
+    }));
+    assert_eq!(looks, 3);
+    assert!(!answers(Duration::ZERO, || false));
+}
+
+/// The app reads what the start command prints until it ends. A started program that kept that output open would
+/// leave the button on Starting… for good, so the real command runs here with a program that goes on.
+#[cfg(target_os = "macos")]
+#[test]
+fn starting_a_home_does_not_wait_for_what_it_started() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = std::env::temp_dir().join(format!("home-start-{}", std::process::id()));
+    let bin = home.join(".local/bin");
+    std::fs::create_dir_all(home.join(".local/share/switchboard/app")).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    let write = |name: &str, text: &str| {
+        std::fs::write(bin.join(name), text).unwrap();
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write("switchboard", include_str!("../../../../scripts/install/switchboard"));
+    write("switchboard-hub", "#!/bin/sh\necho up\nexec sleep 60\n");
+    let started = std::time::Instant::now();
+    let out = sb_core::quiet::command(bin.join("switchboard"))
+        .arg("start")
+        .env("HOME", &home)
+        .envs([("SWITCHBOARD_PORT", "1"), ("SWITCHBOARD_DOWNLOADS_PORT", "1"), ("SWITCHBOARD_HUB_PORT", "1")])
+        .env("SWITCHBOARD_HUB_URL", "http://127.0.0.1:1")
+        .output()
+        .unwrap();
+    let took = started.elapsed();
+    let pid = std::fs::read_to_string(home.join(".local/share/switchboard/run/hub.pid")).unwrap();
+    let ended = sb_core::quiet::command("kill").arg(pid.trim()).status().unwrap();
+    std::fs::remove_dir_all(&home).unwrap();
+    assert!(out.status.success());
+    assert!(ended.success(), "the program was still running");
+    assert!(took < std::time::Duration::from_secs(45), "{took:?}");
+}
+
+impl AppState {
+    pub fn local_control(&self) -> Option<std::path::PathBuf> {
+        use sb_core::hostsetup::{Os, local_url};
+        let base = std::env::var_os(if cfg!(windows) { "LOCALAPPDATA" } else { "HOME" })?;
+        // A failed probe clears the current address. The saved order still identifies this home.
+        let addr = self.core.server().or_else(|| self.core.servers().into_iter().next())?;
+        home_control(Os::this(), base.as_ref(), &addr, &local_url())
+    }
+
+    pub fn start_home(&mut self, cx: &mut Context<Self>) {
+        if self.home_start == Some(true) {
+            return;
+        }
+        let Some(path) = self.local_control() else { return };
+        self.home_start = Some(true);
+        cx.notify();
+        let epoch = self.prefs_epoch;
+        cx.spawn(async move |this, cx| {
+            let ok = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut cmd = if cfg!(windows) {
+                        let mut ps = sb_core::quiet::command("powershell.exe");
+                        ps.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]).arg(path);
+                        ps
+                    } else {
+                        sb_core::quiet::command(path)
+                    };
+                    // (what it starts writes to its own log, so the output ends with the command)
+                    cmd.arg("start").output().is_ok_and(|o| o.status.success())
+                        && answers(std::time::Duration::from_secs(20), || {
+                            sb_core::net::installed_summary(sb_core::ports::here()[0]).is_some()
+                        })
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                if epoch == s.prefs_epoch {
+                    s.home_start = if ok { None } else { Some(false) };
+                    s.refresh(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+#[test]
+fn home_control_requires_matching_install_and_port() {
+    use sb_core::hostsetup::Os;
+    let base = std::env::temp_dir().join(format!("home-control-{}", std::process::id()));
+    std::fs::create_dir(&base).unwrap();
+    let local = "http://localhost:21213";
+    for os in [Os::Windows, Os::Mac] {
+        let server = sb_core::hostsetup::app_dir(os, &base).join("server/server.py");
+        std::fs::create_dir_all(server.parent().unwrap()).unwrap();
+        std::fs::write(server, "").unwrap();
+        assert!(home_control(os, &base, local, local).is_none());
+        let file = base.join(if os == Os::Windows { "Switchboard/switchboard.ps1" } else { ".local/bin/switchboard" });
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "#!/bin/sh").unwrap();
+        assert_eq!(home_control(os, &base, local, local), Some(file));
+        assert!(home_control(os, &base, "http://localhost:21214", local).is_none());
+        assert!(home_control(os, &base, "http://elsewhere:21213", local).is_none());
+    }
+    std::fs::remove_dir_all(base).unwrap();
 }

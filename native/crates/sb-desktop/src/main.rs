@@ -28,6 +28,7 @@ mod frame;
 mod hang;
 mod harbor;
 mod history;
+mod home_update;
 mod inspector;
 mod lanes;
 mod library;
@@ -135,6 +136,8 @@ fn open_alert(app: &gpui::Entity<AppState>, key: String, cx: &mut App) {
 fn main() {
     // The installer calls these two steps synchronously under its installation lock.
     use sb_core::hostsetup::{Kit, Os, rollback};
+    #[cfg(all(windows, windows_kit))]
+    Kit::bundle(include_bytes!(env!("SB_WINDOWS_KIT")));
     match std::env::args_os().nth(1).as_deref().and_then(|a| a.to_str()) {
         Some("--setup-check") => {
             if rollback::fresh(Os::this()) {
@@ -177,6 +180,10 @@ fn main() {
     let link_port_file = logs::dir().map(|d| d.join("link-port"));
     #[cfg(not(target_os = "macos"))]
     if let Some(ref pf) = link_port_file {
+        #[cfg(windows)]
+        if alerts::try_activate(pf, &cli_urls) {
+            return;
+        }
         let mut forwarded = false;
         for arg in &cli_urls {
             if alerts::try_forward_link(pf, arg) {

@@ -2,12 +2,15 @@
 # Preview it locally:
 #   python3 -m venv .venv && .venv/bin/pip install -r docs/requirements.txt && .venv/bin/mkdocs serve
 site_name: Switchboard
-site_description: Documentation for Switchboard, which shows the Claude Code chats from all your computers on one board.
+site_description: See and answer Claude Code, Codex, Antigravity, OpenCode and GitHub Copilot chats across your computers.
 site_url: https://nicglazkov.github.io/switchboard/
 repo_url: https://github.com/nicglazkov/switchboard
 repo_name: nicglazkov/switchboard
 edit_uri: edit/main/docs/
-copyright: Switchboard is free software under the GNU AGPL-3.0. It is not made by or affiliated with Anthropic.
+copyright: >
+  Switchboard is free software under the GNU AGPL-3.0. Claude and Claude Code are trademarks of Anthropic,
+  Codex of OpenAI, Antigravity of Google LLC and GitHub Copilot of GitHub. All trademarks belong to their
+  respective owners. Switchboard is independent and is not affiliated with or endorsed by these companies.
 
 docs_dir: docs
 site_dir: _site

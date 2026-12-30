@@ -133,7 +133,88 @@ pub fn at_launch() {
     }
 }
 
+fn own_helper(item: &up::ComputerUpdate, node: &sb_core::keys::NodeStatus) -> bool {
+    item.kind == "helper"
+        && item.state == "ready"
+        && item.want.as_deref() == Some(env!("CARGO_PKG_VERSION"))
+        && home_helper(node)
+        && node.machine.as_deref().is_some_and(|m| item.id.strip_prefix("helper:") == Some(m))
+}
+
+pub(crate) fn home_helper(node: &sb_core::keys::NodeStatus) -> bool {
+    node.role == sb_core::keys::Role::Home
+        && node.home.is_none()
+        && node.id.is_some()
+        && node.machine.as_deref().is_some_and(|m| !m.is_empty())
+}
+
+fn update_local(item: &up::ComputerUpdate, node: &dyn sb_core::keys::NodeControl, id: Option<String>) -> bool {
+    use sb_core::hostsetup::Kit;
+    let Some(kit) = Kit::find() else { return false };
+    let valid = || node.status().is_ok_and(|n| n.id == id && own_helper(item, &n));
+    install_parts(&kit, item.needs_code == Some(true), valid)
+}
+
+pub(crate) fn install_parts(kit: &sb_core::hostsetup::Kit, link: bool, valid: impl Fn() -> bool) -> bool {
+    use sb_core::quiet;
+    let (mut install, file) = if cfg!(windows) {
+        let mut cmd = quiet::command("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(kit.root.join("scripts/install/install-agent.ps1"))
+            .args(["-Bundled", "-Update"]);
+        (cmd, "switchboard-node.exe")
+    } else {
+        let mut cmd = quiet::command("/bin/bash");
+        cmd.arg(kit.root.join("scripts/install/install-agent.sh")).args(["--bundled", "--update"]);
+        (cmd, if cfg!(target_os = "macos") { "switchboard-node-mac" } else { "switchboard-node-linux" })
+    };
+    let program = kit.root.join("native/dist").join(file);
+    valid()
+        && (!link || program.is_file())
+        && install.output().is_ok_and(|o| o.status.success())
+        && (!link || (valid() && quiet::command(program).arg("install").output().is_ok_and(|o| o.status.success())))
+}
+
 impl AppState {
+    fn update_helper(&mut self, item: up::ComputerUpdate, cx: &mut Context<Self>) {
+        let Some(n) = self.keys.node.as_ref() else { return };
+        if !own_helper(&item, n)
+            || self.updating_helper
+            || !self.core.server().as_deref().is_some_and(crate::state::installed_home)
+            || !self.pending_updates.iter().any(|p| p.id == item.id && p.target == item.target && p.state == "ready")
+        {
+            return;
+        }
+        let id = n.id.clone();
+        let node = self.node.clone();
+        self.updating_helper = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let ok = cx.background_executor().spawn(async move { update_local(&item, &*node, id) }).await;
+            let _ = this.update(cx, |s, cx| {
+                s.updating_helper = false;
+                s.toast(
+                    if ok {
+                        "Helper updated on this computer"
+                    } else {
+                        "Couldn’t update this helper. Check the installation and try again."
+                    },
+                    None,
+                    !ok,
+                    cx,
+                );
+                s.check_computers(cx);
+                cx.notify();
+            });
+            // The first look is while the helper is still reconnecting, and would call it offline until the next one.
+            if ok {
+                cx.background_executor().timer(Duration::from_secs(10)).await;
+                let _ = this.update(cx, |s, cx| s.check_computers(cx));
+            }
+        })
+        .detach();
+    }
+
     /// The healthy report and Install on quit, set up once at start.
     pub fn update_hooks(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |_, cx| {
@@ -178,7 +259,7 @@ impl AppState {
     /// failed), one look at a time.
     pub fn check_update(&mut self, cx: &mut Context<Self>) {
         let now = AppState::now();
-        if self.pending_at.is_none_or(|at| now < at || now - at >= 120.) {
+        if self.pending_at.is_none_or(|at| now < at || now - at >= 55.) {
             self.check_computers(cx);
         }
         if up::check_due(now, self.update_started, self.update_at, self.update_fails, self.update_busy) {
@@ -196,12 +277,30 @@ impl AppState {
     }
 
     // A package-managed desktop still has a home server and helpers.
-    fn check_computers(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn check_computers(&mut self, cx: &mut Context<Self>) {
         self.pending_at = Some(AppState::now());
         self.pending_seq += 1;
         let seq = self.pending_seq;
         let client = self.page_core.clone();
+        let local = self.core.server().as_deref().is_some_and(crate::state::installed_home);
         cx.spawn(async move |this, cx| {
+            if local {
+                let core = client.clone();
+                let home = cx.background_executor().spawn(async move { core.server_info() }).await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.pending_seq == seq
+                        && let Ok(info) = home
+                    {
+                        app.home_offer = app
+                            .keys
+                            .node
+                            .as_ref()
+                            .filter(|n| home_helper(n))
+                            .and_then(|_| crate::home_update::notice(&info));
+                        cx.notify();
+                    }
+                });
+            }
             let pending = cx.background_executor().spawn(async move { client.pending_updates() }).await;
             let _ = this.update(cx, |app, cx| {
                 if app.pending_seq != seq {
@@ -728,7 +827,12 @@ fn open_app(app: &Path) -> std::io::Result<()> {
         // `open -n` after a moment, so this one has quit first.
         std::process::Command::new("sh").arg("-c").arg("sleep 1; open -n \"$0\"").arg(app).spawn().map(|_| ())
     } else {
-        std::process::Command::new(app).spawn().map(|_| ())
+        let mut command = std::process::Command::new(app);
+        if cfg!(windows) {
+            // The old listener can still be running until restart_now quits.
+            command.arg("--after-update");
+        }
+        command.spawn().map(|_| ())
     }
 }
 
@@ -744,7 +848,11 @@ pub fn offer_title(o: &Offer) -> String {
 impl BoardView {
     /// The header's "Update ready" pill, when there is a newer build.
     pub fn update_chip(&self, c: &Ctx) -> Option<AnyElement> {
-        if c.app.pending_updates.is_empty() && !show_offer(c.app) && c.app.pending_warning.is_none() {
+        if c.app.pending_updates.is_empty()
+            && !show_offer(c.app)
+            && c.app.pending_warning.is_none()
+            && c.app.home_offer.is_none()
+        {
             return None;
         }
         let t = c.t;
@@ -795,7 +903,11 @@ impl BoardView {
         if !self.update_open {
             return None;
         }
-        if !show_offer(c.app) && c.app.pending_updates.is_empty() && c.app.pending_warning.is_none() {
+        if !show_offer(c.app)
+            && c.app.pending_updates.is_empty()
+            && c.app.pending_warning.is_none()
+            && c.app.home_offer.is_none()
+        {
             self.update_open = false;
             return None;
         }
@@ -910,17 +1022,46 @@ impl BoardView {
                 .child(body)
         });
         let source = c.app.page_core.clone();
-        let computers = c.app.pending_updates.iter().enumerate().map(|(index, item)| {
+        let visible = c.app.pending_updates.iter().filter(|i| c.app.home_offer.is_none() || i.kind != "server");
+        let computers = visible.enumerate().map(|(index, item)| {
             let item = item.clone();
             let source = source.clone();
+            let local = c.app.core.server().as_deref().is_some_and(crate::state::installed_home)
+                && c.app.keys.node.as_ref().is_some_and(|n| own_helper(&item, n));
+            let request = item.clone();
             let notes = item.notes.clone().filter(|url| url.starts_with("https://github.com/"));
             div()
                 .flex()
                 .flex_col()
                 .gap(px(4.))
                 .text_size(crate::ui::font(13.))
-                .child(ui::wrap(item.description()))
-                .children(item.helper_guide().map(|url| {
+                .child(ui::wrap(if local {
+                    format!(
+                        "Helper on this computer to {}. {}",
+                        env!("CARGO_PKG_VERSION"),
+                        if item.needs_code == Some(true) { "The link will restart." } else { "" }
+                    )
+                } else {
+                    item.description()
+                }))
+                .when(item.kind == "server", |d| {
+                    d.child(ui::line_btn(&t, ("server-settings", index), 30.).child("Open server settings").on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.update_open = false;
+                            cx.defer(|cx| crate::settings::open_at(crate::settings::Section::Server, cx));
+                        }),
+                    ))
+                })
+                .when(local, |d| {
+                    d.child(
+                        ui::line_btn(&t, ("update-helper", index), 30.)
+                            .child(if c.app.updating_helper { "Updating…" } else { "Update this helper" })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.app.update(cx, |s, cx| s.update_helper(request.clone(), cx));
+                            })),
+                    )
+                })
+                .children(item.helper_guide().filter(|_| !local).map(|url| {
                     ui::link(&t, ("helper-guide", index), "Update instructions")
                         .on_click(move |_, _, cx| crate::state::open_link(cx, &url))
                 }))
@@ -997,6 +1138,16 @@ impl BoardView {
                         .flex()
                         .flex_col()
                         .gap(px(8.))
+                        .when_some(c.app.home_offer, |d, note| {
+                            d.child(ui::wrap(note)).child(
+                                ui::line_btn(&t, "home-settings", 30.).child("Open server settings").on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.update_open = false;
+                                        cx.defer(|cx| crate::settings::open_at(crate::settings::Section::Server, cx));
+                                    }),
+                                ),
+                            )
+                        })
                         .children(app_offer)
                         .children(c.app.pending_warning.clone().map(ui::wrap))
                         .children(computers),
@@ -1130,6 +1281,24 @@ pub fn status_line(app: &AppState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helper_update_requires_this_home_and_the_bundled_version() {
+        use sb_core::keys::{NodeStatus, Role};
+        let mut item: up::ComputerUpdate = serde_json::from_value(serde_json::json!({
+            "id":"helper:here","target":"2","kind":"helper","state":"ready","later":false,
+            "label":"Work","chats":0,"restarts":[],"want":env!("CARGO_PKG_VERSION")
+        }))
+        .unwrap();
+        let mut n =
+            NodeStatus { id: Some("id".into()), machine: Some("here".into()), role: Role::Home, ..Default::default() };
+        assert!(own_helper(&item, &n));
+        n.role = Role::Member;
+        assert!(!own_helper(&item, &n));
+        n.role = Role::Home;
+        item.want = None;
+        assert!(!own_helper(&item, &n));
+    }
 
     #[test]
     fn running_updates_survive_later_and_only_a_good_check_clears_the_list() {

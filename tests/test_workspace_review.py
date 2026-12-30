@@ -69,7 +69,7 @@ class DesktopReview(unittest.TestCase):
         lanes = (D/'lanes.rs').read_text(encoding='utf8')
         for key in ('need', 'run', 'warm', 'cold', 'idle'):
             self.assertIn('chat_states::' + key.upper(), lanes)
-            self.assertIn('**' + states[key][0] + '**', (ROOT/'README.md').read_text(encoding='utf8'))
+            self.assertIn('**' + states[key][0] + '**', (ROOT/'docs/concepts/chat-states.md').read_text(encoding='utf8'))
         self.assertIn('docs/platforms.md', (ROOT/'scripts/public/paths.txt').read_text().splitlines())
 
     def test_copy_matches_the_actions(self):
@@ -117,7 +117,7 @@ class DesktopReview(unittest.TestCase):
         for part in ('requestDragAndDropPermissions', 'primaryClip', 'model.inbox.asking', 'model.openTerminal(chat)',
                      'form.quickLimit(model.machines, model.now)', 'store.quick(model.machines, model.openAfter)'):
             self.assertIn(part, sheet)
-        self.assertEqual(sheet.count('draft.upload(model, context, uri)'), 3)
+        self.assertEqual(sheet.count('draft.upload(model, context, files)'), 3)
         upload = (app / 'model/DraftUpload.kt').read_text(encoding='utf8')
         self.assertIn('invokeOnCompletion { release() }', upload)
 
@@ -129,6 +129,22 @@ class DesktopReview(unittest.TestCase):
         self.assertIn('self.ask_before_quit', close)
         self.assertIn('status_item::show(None)', (D / 'main.rs').read_text(encoding='utf8'))
         self.assertIn('settings.background_alerts = !', (D / 'settings.rs').read_text(encoding='utf8'))
+
+    def test_workspace_handoff_maps_each_original_action_once(self):
+        docs = ROOT / 'docs'
+        original = (docs / 'specs/2026-12-24-feature-push/apps-and-parity.md').read_text(encoding='utf-8')
+        matrix = original.split('## 1. Parity matrix', 1)[1].split('## 2.', 1)[0]
+        actions = [int(n) for n in re.findall(r'^\| (\d+) \|', matrix, re.M)]
+        handoff = (docs / 'workspace-parity.md').read_text(encoding='utf-8')
+        groups = re.findall(r'^\| (\d+) to (\d+) \| [^|]+ \| [^|]+ \|$', handoff, re.M)
+        self.assertTrue(actions)
+        self.assertEqual(actions, [n for a, b in groups for n in range(int(a), int(b) + 1)])
+
+    def test_roadmap_copy_is_separate_from_the_private_review_steps(self):
+        draft = (ROOT / 'docs/plans/roadmap-draft.md').read_text(encoding='utf-8')
+        public = draft.split("# What we're working on", 1)[1]
+        self.assertIn('feature request form', public)
+        self.assertNotRegex(public, r'https?://|#\d+|\]\(')
 
     def test_setup_scenes_use_real_progress_and_reopen_from_settings(self):
         source = (D / 'serversetup.rs').read_text(encoding='utf8')

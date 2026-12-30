@@ -619,6 +619,14 @@ class BonjourTest(unittest.TestCase):
         self.assertEqual(started[0][:5], ['/usr/bin/dns-sd', '-R', started[0][2], '_switchboard._tcp', 'local'])
         self.assertIn('url=http://192.0.2.11:8130', started[0])
 
+    def test_a_mac_lets_the_system_announce_so_nothing_is_asked(self):
+        started, cfg = [], mock.Mock(origins=['http://192.0.2.11:8130'])
+        self.addCleanup(bonjour._running.clear)
+        with mock.patch.object(bonjour.sys, 'platform', 'darwin'):
+            how = bonjour.announce(8130, cfg, lambda line: None, which=lambda t: '/usr/bin/dns-sd' if t == 'dns-sd' else None,
+                                   popen=lambda args, **k: started.append(args), zeroconf=lambda: self.fail('zeroconf used'))
+        self.assertEqual((how, len(started)), ('dns-sd', 1))
+
     def test_nothing_to_announce_with_says_so(self):
         logs = []
         with mock.patch.dict(sys.modules, {'zeroconf': None}):

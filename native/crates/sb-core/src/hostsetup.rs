@@ -441,6 +441,15 @@ pub struct Facts {
 pub fn checks(os: Os, f: &Facts) -> Vec<Check> {
     let this = os.this_one();
     let mut out = Vec::new();
+    #[cfg(windows)]
+    if !f.kit && BUNDLE.get().is_some() {
+        return vec![Check {
+            key: Key::Kit,
+            title: "Couldn't unpack the server".into(),
+            mark: Mark::Bad,
+            detail: "Check free space and Windows Security, then choose Check again.".into(),
+        }];
+    }
     if !f.kit {
         out.push(Check {
             key: Key::Kit,
@@ -642,15 +651,68 @@ pub fn verdict(checks: &[Check], laptop_yes: bool) -> Verdict {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Kit {
     pub root: PathBuf,
+    #[cfg(windows)]
+    pub scratch: Option<std::sync::Arc<KitFolder>>,
+}
+
+#[cfg(windows)]
+static BUNDLE: std::sync::OnceLock<&'static [u8]> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+pub struct KitFolder(PathBuf);
+
+#[cfg(windows)]
+impl Drop for KitFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(windows)]
+impl Kit {
+    pub fn bundle(bytes: &'static [u8]) {
+        let _ = BUNDLE.set(bytes);
+    }
+
+    // Never run files left by an interrupted extraction. Keep this directory alive until the installer exits.
+    fn unpack(bytes: &[u8]) -> Option<Self> {
+        use std::fs;
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+        let root = std::env::temp_dir().join(format!("sb-home-{}-{stamp}", std::process::id()));
+        fs::create_dir(&root).ok()?;
+        let folder = KitFolder(root.clone());
+        let archive = root.join("kit.tar.gz");
+        fs::write(&archive, bytes).ok()?;
+        let tar = PathBuf::from(std::env::var_os("SystemRoot")?).join("System32/tar.exe");
+        let result = crate::quiet::command(tar).current_dir(&root).args(["-xzf", "kit.tar.gz"]).output().ok()?;
+        if !result.status.success() || !root.join("native/dist/switchboard-node.exe").is_file() {
+            return None;
+        }
+        fs::remove_file(archive).ok()?;
+        let mut kit = Self::at(&root)?;
+        kit.hub(Os::Windows)?;
+        kit.python(Os::Windows, "x86_64")?;
+        kit.scratch = Some(std::sync::Arc::new(folder));
+        Some(kit)
+    }
 }
 
 impl Kit {
+    pub fn new(root: PathBuf) -> Self {
+        Kit {
+            root,
+            #[cfg(windows)]
+            scratch: None,
+        }
+    }
+
     /// A kit at `root`, when everything the installer needs is there.
     pub fn at(root: &Path) -> Option<Kit> {
         let has = |p: &str| root.join(p).is_file();
         let script = has("scripts/install/install-server.sh") || has("scripts/install/install-server.ps1");
         (script && has("server/server.py") && has("agent/sb.py") && has("scripts/install/setup.py"))
-            .then(|| Kit { root: root.to_path_buf() })
+            .then(|| Kit::new(root.to_path_buf()))
     }
 
     /// Where the app keeps it: SB_SERVER_KIT when set, else beside the app (a Mac's `Contents/Resources/server-kit`,
@@ -659,13 +721,19 @@ impl Kit {
         if let Some(p) = std::env::var_os("SB_SERVER_KIT") {
             return Kit::at(Path::new(&p));
         }
+        #[cfg(windows)]
+        if let Some(bytes) = BUNDLE.get() {
+            return Self::unpack(bytes);
+        }
         let exe = std::env::current_exe().ok()?;
         kit_places(&exe).iter().find_map(|p| Kit::at(p))
     }
 
     /// The hub built for this kind of computer, when the kit has one.
     pub fn hub(&self, os: Os) -> Option<PathBuf> {
-        let p = self.root.join("native/dist").join(format!("switchboard-hub-{}", os.short()));
+        let name =
+            if os == Os::Windows { "switchboard-hub.exe".into() } else { format!("switchboard-hub-{}", os.short()) };
+        let p = self.root.join("native/dist").join(name);
         p.is_file().then_some(p)
     }
 
@@ -923,6 +991,8 @@ pub fn step_title(raw: &str) -> String {
         ("Downloads for Add a machine", "Getting downloads ready for your other computers"),
         ("Downloads for adding machines", "Getting downloads ready for your other computers"),
         ("Running it", "Starting the server"),
+        ("Linking this PC", "Connecting this PC to the server"),
+        ("Keys", "Setting up device keys"),
         ("This computer", "Connecting this computer to the server"),
         ("First-run setup", "First setup"),
     ];
@@ -1148,7 +1218,7 @@ mod tests {
     fn a_kit_with_its_own_python_needs_none_on_the_computer() {
         let d = crate::testdir::path("sb-kit-python");
         std::fs::create_dir_all(d.join("python/mac-arm64/bin")).unwrap();
-        let kit = Kit { root: d.clone() };
+        let kit = Kit::new(d.clone());
         assert_eq!(kit.python(Os::Mac, "aarch64"), None, "a folder with no program in it is not a Python");
         std::fs::write(d.join("python/mac-arm64/bin/python3"), "").unwrap();
         // a Mac's kit carries both kinds, so either chip is served; other systems get nothing from it
@@ -1306,6 +1376,10 @@ mod tests {
         std::fs::create_dir_all(d.join("native/dist")).unwrap();
         std::fs::write(d.join("native/dist/switchboard-hub-mac"), "").unwrap();
         assert_eq!(k.command(Os::Mac, true).1.last().map(String::as_str), Some("--other-ports"));
+        assert!(k.hub(Os::Windows).is_none());
+        let hub = d.join("native/dist/switchboard-hub.exe");
+        std::fs::write(&hub, "").unwrap();
+        assert_eq!(k.hub(Os::Windows), Some(hub));
         assert_eq!(k.command(Os::Windows, true).1.last().map(String::as_str), Some("-OtherPorts"));
         let (prog, args) = k.command(Os::Mac, false);
         assert_eq!(prog, Path::new("/bin/bash"));

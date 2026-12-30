@@ -2,7 +2,7 @@ import re
 import unittest
 
 try:
-    from scripts.chat_states import ROOT, STATES, CHIP, outputs
+    from scripts.chat_states import ROOT, STATES, CHIP, METRICS, outputs
 except (ImportError, FileNotFoundError):
     raise unittest.SkipTest('the public copy does not have this script')
 
@@ -64,6 +64,8 @@ class SharedStates(unittest.TestCase):
             self.assertIn(f'const val {name} = "{row[0]}"', source)
             for mode, rgb in zip(("LIGHT", "DARK"), colors[1:]):
                 self.assertIn(f'const val {name}_{mode} = 0xFF{rgb}L', source)
+        for name, value in METRICS.items():
+            self.assertIn(f'const val {name.upper()} = {value}', source)
         for name, value in CHIP.items():
             self.assertIn(f'const val CHIP_{name.upper()} = {value}', source)
 
@@ -83,6 +85,9 @@ class SharedStates(unittest.TestCase):
         self.assertIn("val chip = item.displayChip(st, parked)", src)
         self.assertIn("val color = item.displayColor(p, st, parked)", src)
         header = (app / "src/main/kotlin/dev/switchboard/android/chat/ChatPage.kt").read_text(encoding="utf-8")
+        self.assertIn("StateWords.GAP.dp", src)
+        self.assertIn("ChatStateTokens.GAP.dp", header)
+        self.assertIn("ChatStateTokens.BODY.sp", header)
         self.assertIn("it.displayChip(model.state(it), parked)", header)
         self.assertIn("item.displayColor(p, model.state(item), parked)", header)
         self.assertRegex(header, r"contentDescription = .*chip\?\.let")

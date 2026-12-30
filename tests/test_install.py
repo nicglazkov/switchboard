@@ -117,7 +117,7 @@ class InstallTest(unittest.TestCase):
         s = self.sb.merge_settings(json.loads(self.settings.read_text()), '/h/.claude/switchboard/sb.py', 'python3')
         self.assertNotIn('CLAUDE_CODE_AUTO_COMPACT_WINDOW', s['env'])  # opt-in: apply_setup adds it, never the merge
         self.assertEqual(s['env']['KEEP'], '1')
-        self.assertEqual(s['statusLine']['command'], 'python3 /h/.claude/switchboard/sb.py statusline')
+        self.assertEqual(s['statusLine']['command'], self.sb._fast_cmd("python3", "/h/.claude/switchboard/sb.py", "statusline"))
         for ev in ('UserPromptSubmit', 'SessionStart', 'SessionEnd'):
             cmds = [h['command'] for g in s['hooks'][ev] for h in g['hooks']]
             self.assertIn(self.sb._hook_cmd('python3', '/h/.claude/switchboard/sb.py', 'hook'), cmds)
@@ -153,9 +153,18 @@ class InstallTest(unittest.TestCase):
         self.assertFalse(self.sb.heal_statusline(home=self.home))  # a user's own status line is left alone
         self.assertNotIn('refreshInterval', json.loads(self.settings.read_text())['statusLine'])
 
+    def test_upgrade_statusline_keeps_interval_and_paths(self):
+        path = '/a folder/sb.py'
+        sl = dict(command=f'python3 "{path}" statusline', refreshInterval=42)
+        self.settings.write_text(json.dumps(dict(statusLine=sl)))
+        self.assertTrue(self.sb.heal_statusline(home=self.home))
+        sl['command'] = self.sb._fast_cmd('python3', path, 'statusline')
+        self.assertEqual(json.loads(self.settings.read_text())['statusLine'], sl)
+        self.assertFalse(self.sb.heal_statusline(home=self.home))
+
     def test_hook_command_uses_forward_slashes(self):
         s = self.sb.merge_settings({}, 'C:\\Users\\you\\.claude\\switchboard\\sb.py', 'python')
-        self.assertEqual(s['statusLine']['command'], 'python C:/Users/you/.claude/switchboard/sb.py statusline')
+        self.assertEqual(s['statusLine']['command'], self.sb._fast_cmd("python", "C:/Users/you/.claude/switchboard/sb.py", "statusline"))
 
     def test_switchboards_own_python_is_what_claude_code_is_told_to_run(self):
         # no Python of Switchboard's on this computer: the one on PATH, by name
@@ -165,7 +174,7 @@ class InstallTest(unittest.TestCase):
         self.addCleanup(env.stop)
         self.sb.install(home=self.home)
         s = json.loads(self.settings.read_text())
-        self.assertEqual(s['statusLine']['command'], f'{"python" if win else "python3"} {home}/.claude/switchboard/sb.py statusline')
+        self.assertEqual(s['statusLine']['command'], self.sb._fast_cmd("python" if win else "python3", f"{home}/.claude/switchboard/sb.py", "statusline"))
         # the installer put one in place: hooks, status line and the MCP server name it by its full path
         own = self.home / ('AppData/Local/Switchboard/python/python.exe' if win else '.local/share/switchboard/python/bin/python3')
         own.parent.mkdir(parents=True)
@@ -175,7 +184,7 @@ class InstallTest(unittest.TestCase):
         own.chmod(0o755)
         self.sb.install(home=self.home)
         s = json.loads(self.settings.read_text())
-        self.assertEqual(s['statusLine']['command'], f'{own.as_posix()} {home}/.claude/switchboard/sb.py statusline')
+        self.assertEqual(s['statusLine']['command'], self.sb._fast_cmd(own.as_posix(), f"{home}/.claude/switchboard/sb.py", "statusline"))
         for ev in ('UserPromptSubmit', 'SessionStart', 'SessionEnd'):
             cmds = [h['command'] for g in s['hooks'][ev] for h in g['hooks'] if 'sb.py' in h['command']]
             self.assertEqual(cmds, [self.sb._hook_cmd(own.as_posix(), f'{home}/.claude/switchboard/sb.py', 'hook')], ev)
@@ -199,7 +208,7 @@ class InstallTest(unittest.TestCase):
             exe, f = 'C:/Users/Example User/python/python.exe', 'C:\\Users\\Example User\\sb.py'
             want = 'C:/"Users/Example User/python/python.exe" '
             for path in (exe, exe.replace('/', '\\')):
-                self.assertTrue(self.sb._hook_cmd(path, f, 'hook').startswith(want + '-c "import sys'))
+                self.assertTrue(self.sb._hook_cmd(path, f, 'hook').startswith(want + '-I -c "import sys'))
                 self.assertEqual(self.sb._cmd(path, f, 'statusline'), want + '"C:/Users/Example User/sb.py" statusline')
             self.assertTrue(self.sb._sb_hook(self.sb._hook_cmd(exe, f, 'hook')))
             self.assertTrue(self.sb._hook_cmd(exe, f, 'codex-hook').startswith(f'"{exe}" -c "import sys'))

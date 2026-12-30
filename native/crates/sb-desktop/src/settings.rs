@@ -268,6 +268,11 @@ pub fn open_answers(name: String, agent: sb_core::accounts::Agent, cx: &mut App)
 /// paired"): it is asked when that card goes (settings_devices.rs `FolderWait`).
 pub fn ask_root(name: String, cx: &mut App) -> bool {
     let app = crate::state::app(cx);
+    // The first snapshot arrives while setup is still guiding the new home.
+    // Leave the question unmarked so it can be asked on a later launch.
+    if app.read(cx).settings.setup_progress.is_some() {
+        return false;
+    }
     if let Some(h) = app.read(cx).settings_win {
         let mut held = false;
         let _ = h.update(cx, |v, _, cx| {
@@ -567,6 +572,9 @@ impl SettingsView {
                     v.edit_seq += 1;
                     v.error = None;
                     v.load(cx);
+                }
+                if v.section == Section::Server {
+                    v.server_recovered(cx);
                 }
                 cx.notify();
             }),
@@ -2302,7 +2310,7 @@ impl SettingsView {
                             .to_string(),
                     ];
                 } else if using {
-                    words.push("in use now".into());
+                    words.push(if app.error.is_some() { "trying this address" } else { "in use now" }.into());
                 } else if let Some(f) = note.and_then(|n| n.failing_since) {
                     words.push(format!("not answering since {}", sb_core::fmt::ago(f, now)));
                 } else if let Some(ok) = note.and_then(|n| n.last_ok) {
@@ -4331,6 +4339,9 @@ impl SettingsView {
         let core = app.core.clone();
         let home = app.chat_home();
         let local = app.keys.node.as_ref().and_then(|n| n.machine.clone());
+        let whole = plan.inventory.verified_server();
+        let node = app.node.clone();
+        let id = app.keys.node.as_ref().and_then(|n| n.id.clone());
         self.removal.busy = true;
         self.removal.note = "Checking helpers and waiting work…".into();
         cx.notify();
@@ -4362,7 +4373,9 @@ impl SettingsView {
                 let name = local.as_deref();
                 let unchecked = !board.as_ref().is_some_and(|(_, complete)| *complete);
                 let check = HelperCheck { home, local: local.clone(), settings: settings.clone(), unchecked };
-                if app.chat_home() != check.home
+                if (whole && (!crate::removal::local_home(app.core.server(), app.keys.node.as_ref())
+                    || app.keys.node.as_ref().and_then(|n| n.id.clone()) != id))
+                    || app.chat_home() != check.home
                     || app.keys.node.as_ref().and_then(|n| n.machine.as_deref()) != name
                     || r.plan.as_ref() != Some(&plan)
                     || previous.as_ref().is_some_and(|old| {
@@ -4371,7 +4384,8 @@ impl SettingsView {
                 {
                     r.note = "The home or settings changed, so review removal again.".into();
                     r.plan = None;
-                } else if !app.delivering.is_empty()
+                } else if (whole && (unchecked || name.is_none()))
+                    || !app.delivering.is_empty()
                     || app.jobs.iter().any(|j| !j.state.finished())
                     || app.settings.unsent.iter().any(|message| message.why.is_none())
                     || board.as_ref().is_some_and(|(b, _)| needs_helpers(b, name))
@@ -4388,7 +4402,7 @@ impl SettingsView {
                     r.confirmation = Some(check);
                 } else {
                     r.busy = true;
-                    r.note = "Removing helpers…".into();
+                    r.note = if whole { "Removing Switchboard…" } else { "Removing helpers…" }.into();
                     return true;
                 }
                 false
@@ -4398,16 +4412,27 @@ impl SettingsView {
             }
             let result = cx
                 .background_executor()
-                .spawn(async move { prepared.and_then(|ready| remove_helpers(&plan, ready)) })
+                .spawn(async move {
+                    prepared.and_then(|ready| {
+                        if whole {
+                            crate::removal::remove_home(plan, ready.1, &*node, id)
+                        } else {
+                            remove_helpers(&plan, ready)
+                        }
+                    })
+                })
                 .await;
             let _ = this.update(cx, |v, cx| {
                 v.removal.busy = false;
                 v.removal.plan = None;
-                v.removal.note = result.err().unwrap_or_else(|| {
+                v.removal.note = result.clone().err().unwrap_or_else(|| {
                     "Helper removal finished. Review the remaining files before removing the app.".into()
                 });
                 cx.notify();
             });
+            if whole && result.is_ok() {
+                cx.update(crate::view::request_quit);
+            }
         })
         .detach();
     }
@@ -4441,29 +4466,37 @@ impl SettingsView {
         let Some(plan) = &r.plan else {
             return box_.child(choose("review", "Review app removal")).into_any_element();
         };
-        box_ = box_.child(ui::wrap(
-            "The app and the files listed for removal go to Trash. Your home server, chats, settings, sign-ins, keys and unverified files stay. Helpers stay unless you remove them separately.",
-        ));
-        box_ = box_.child(ui::wrap(plan.inventory.warning()));
+        let app = self.app.read(cx);
+        let whole = plan.inventory.verified_server();
+        let offer_home =
+            whole && plan.helpers.is_some() && crate::removal::local_home(app.core.server(), app.keys.node.as_ref());
+        box_ = box_
+            .child(ui::wrap(if offer_home {
+                "Removing only the app leaves the server and helper running. Both choices keep settings and history."
+            } else {
+                "The app and listed items go to Trash. Your server, chats, settings, keys and sign-ins stay."
+            }))
+            .child(ui::wrap(plan.inventory.warning()));
         for item in &plan.files.remove {
             box_ = box_.child(ui::wrap(format!("Move {} to Trash", item.path.display())).text_size(ui::font(13.)));
         }
         for (path, _) in &plan.extras {
             box_ = box_.child(ui::wrap(format!("Move {} to Trash", path.display())).text_size(ui::font(13.)));
         }
+        let mut details = div().flex().flex_col().gap(px(sb_core::chat_states::GAP));
         if !plan.inventory.lines.is_empty() || !plan.files.keep.is_empty() {
-            box_ = box_.child("These files and folders stay here");
+            details = details.child("Removing only the app keeps these files and folders");
         }
         for line in &plan.inventory.lines {
-            box_ = box_.child(ui::wrap(line.clone()).text_size(ui::font(13.)));
+            details = details.child(ui::wrap(line.clone()).text_size(ui::font(13.)));
         }
         for item in &plan.files.keep {
             let line = format!("{}\n{}", item.what.label(), item.path.display());
-            box_ = box_.child(ui::wrap(line).text_size(ui::font(13.)));
+            details = details.child(ui::wrap(line).text_size(ui::font(13.)));
         }
         for (index, folder) in crate::removal::kept_folders(plan).into_iter().enumerate() {
             let title = format!("Open {}", folder.display());
-            box_ = box_.child(
+            details = details.child(
                 ui::line_btn(t, SharedString::from(format!("kept-folder-{index}")), 32.)
                     .aria_label(title.clone())
                     .child(title)
@@ -4484,18 +4517,27 @@ impl SettingsView {
                     })),
             );
         }
-        if let Some(parts) = &plan.helpers {
+        if let Some(parts) = &plan.helpers
+            && (!whole || offer_home)
+        {
             let confirmation = r.confirmation.clone();
             let confirm = confirmation.is_some();
             let label = match &r.confirmation {
+                Some(_) if whole => "Confirm removal and quit",
+                None if whole && cfg!(target_os = "macos") => "Remove Switchboard from this Mac",
+                None if whole => "Remove Switchboard from this computer",
                 Some(check) if check.unchecked => "Remove after local checks only",
                 Some(_) => "Confirm helper removal",
                 None => "Remove matching helpers",
             };
             let reviewed = plan.clone();
             box_ = box_
-                .child(ui::wrap("Optional step before moving the app to the Trash"))
-                .child(ui::wrap(parts.description()))
+                .child(ui::wrap(if whole {
+                    "Remove the app, home server, downloads, hub and helper. Keep settings, history and chats."
+                } else {
+                    "Optional step before moving the app to the Trash"
+                }))
+                .when(!whole, |d| d.child(ui::wrap(parts.description())))
                 .child(ui::line_btn(t, "remove-helpers", 34.).aria_label(label).child(label).on_click(cx.listener(
                     move |v, _: &ClickEvent, _, cx| {
                         let r = &mut v.removal;
@@ -4513,8 +4555,8 @@ impl SettingsView {
         box_.child(choose("keep", "Cancel"))
             .child(
                 ui::primary_btn(t, "remove-now", 34.)
-                    .aria_label("Move listed items to Trash and quit")
-                    .child("Move listed items to Trash and quit")
+                    .aria_label("Remove only the app")
+                    .child("Remove only the app")
                     .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
                         if v.removal.busy || v.removal.confirmation.is_some() || v.removal.plan.as_ref() != Some(&plan)
                         {
@@ -4546,6 +4588,7 @@ impl SettingsView {
                         .detach();
                     })),
             )
+            .child(details)
             .into_any_element()
     }
 

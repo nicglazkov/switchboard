@@ -4,31 +4,28 @@ description: Find the fix for a Switchboard problem by its symptom, from an inst
 
 # Troubleshooting
 
-<p class="sb-meta">Last validated: Nov 22, 2026</p>
-
-This page lists the problems people run into with Switchboard, grouped by where they show up. Each link leads
-to a page with the cause and the fix.
-
 ## Start here
 
-Most problems show up in one of two places. On your home computer, the one of your computers that runs Switchboard
-itself, run:
+- [First install on a Mac or Windows PC](quickstart.md)
+- [Windows protected your PC](apps.md#windows-says-windows-protected-your-pc)
+- [The app can't find the home computer](troubleshooting/app-cant-find-home.md)
+- [A phone can't join](troubleshooting/phone-cant-join.md)
 
-```sh
-switchboard status
+## After a restart
+
+Sign in on the home computer and open Switchboard. **Start at login** in server setup starts the server when you sign in.
+It defaults to on for a new Windows home and off on Mac. Opening the desktop app at login is a separate choice.
+
+If you left the server off, start it once:
+
+- On Mac, press Command + Space, type **Terminal** and press Return. Paste `~/.local/bin/switchboard start` and press Return.
+- On Windows, open Start, type **PowerShell** and open **Windows PowerShell**. Paste the following line and press Enter.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Switchboard\switchboard.ps1" start
 ```
 
-It says whether the server, the hub and the downloads are running. `switchboard logs` shows the last lines of
-each. On a Windows home computer, run
-`powershell -File %LOCALAPPDATA%\Switchboard\switchboard.ps1 status` in their place.
-
-On a computer you added with a code, run:
-
-```sh
-switchboard-node status
-```
-
-It says which home computer that computer is linked to.
+To check the server, replace `start` with `status`. For recent messages, use `logs`.
 
 ## Installing
 

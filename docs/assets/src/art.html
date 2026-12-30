@@ -1,0 +1,117 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Switchboard artwork</title>
+<!-- Place Inter variable as inter.woff2 beside this file. Open ?hero=dark or ?hero=light
+     at 1440x1010, ?social=dark at 1280x640, and ?attention=dark (or answer, start, cost)
+     at the dimensions in render.py. Capture at 1x with a transparent background. -->
+<style>
+@font-face{font-family:Inter;src:url(inter.woff2)}
+*{box-sizing:border-box}
+body{margin:0;font-family:Inter,system-ui;color:#f6f8ff;--blue:#83c2ff;--base:#101216;--glow:#303f77;--line:#c8dcff15;--shadow:#0009}
+body.light{color:#141f33;--blue:#245fae;--base:#f3f7ff;--glow:#c2d7ff;--line:#4573be20;--shadow:#28457a44}
+main{position:relative;overflow:hidden;background:radial-gradient(ellipse 66% 78% at 57% 87%,var(--glow),transparent),var(--base);height:100vh;text-align:center}
+main:before{content:"";position:absolute;inset:0;background:radial-gradient(circle,var(--line) 1.6px,transparent 2px) center/24px 24px;mask-image:linear-gradient(90deg,black,transparent 37%,transparent 63%,black)}
+header{padding-top:56px;display:flex;align-items:center;justify-content:center;gap:14px;font-size:44px;font-weight:630;letter-spacing:-2px}
+header img{width:76px}
+h1{margin:34px 0 0;font-size:76px;line-height:1.05;letter-spacing:-4px;font-weight:640}
+span{color:var(--blue)}
+.frame{position:absolute;overflow:hidden;box-shadow:0 26px 60px var(--shadow),0 0 0 2px #99aece66;border-radius:19px}
+.frame img{display:block;position:absolute}
+.board{top:406px;left:90px;width:1150px;height:900px}
+.board img{width:100%}
+.phone{left:1084px;top:366px;width:270px;height:586px;border-radius:48px;box-shadow:0 0 0 8px #090a0d,0 0 0 11px #818795,0 20px 48px #0008}
+.phone img{width:100%;left:0}
+.social main{transform-origin:top left;transform:scale(.88889);width:1440px;height:720px}
+.social header{padding-top:32px}
+.social h1{margin-top:16px}
+.social .board{top:344px}
+.social .phone{top:304px}
+section{position:absolute;left:74px;top:50%;transform:translateY(-50%);text-align:left}
+small{font-size:29px;letter-spacing:3px;font-weight:650;color:var(--blue)}
+h2{font-size:70px;letter-spacing:-3px;line-height:1.04;margin:24px 0 0;font-weight:620}
+.detail{left:596px;top:46px;width:760px;height:550px}
+main{border-radius:36px}
+.social main{border-radius:0}
+.detail{left:auto;right:110px;top:50%;transform:translateY(-50%);border-radius:24px}
+section{left:110px}
+.answer section,.cost section{left:860px}
+.answer .detail,.cost .detail{left:80px;right:auto}
+.answer main,.cost main{background:radial-gradient(ellipse 50% 110% at 28% 85%,var(--glow),transparent),var(--base)}
+.attention main,.start main{background:radial-gradient(ellipse 50% 110% at 74% 85%,var(--glow),transparent),var(--base)}
+.detail:after{position:absolute;inset:0;content:"";border-radius:inherit;box-shadow:inset 0 0 0 1px #98adc544}
+.start .detail{right:78px}
+.cost h2{max-width:440px!important}
+.download main{display:flex;align-items:center;justify-content:center;gap:24px;background:#86c5ff;color:#0a223a;font-size:46px;font-weight:680;letter-spacing:-1.5px;border-radius:32px}
+.download main:before{display:none}
+svg{position:relative;width:100%}
+svg text{fill:currentColor;text-anchor:middle;font-size:34px;font-weight:600}
+svg .label{fill:var(--blue);font-size:26px;letter-spacing:2px}
+svg rect{fill:var(--base);stroke:#8aabce6b;stroke-width:2}
+svg path,svg circle{fill:none;stroke:var(--blue);stroke-width:3;stroke-linejoin:round;stroke-linecap:round}
+@media(max-width:800px){
+ body:not(.download) section{left:0;top:48px;transform:none;width:100%;text-align:center}
+ h2{font-size:55px;margin-top:14px}
+ br{display:none}
+ body:not(.download) .detail{left:50%;right:auto;top:194px;transform:translateX(-50%) scale(.86);transform-origin:top}
+ .cost h2{max-width:none!important}
+ .start .detail{mask-image:linear-gradient(90deg,black 85%,transparent)}
+ body.attention .detail{transform:translateX(-50%) scale(1.04)}
+}
+</style>
+<main></main>
+<script>
+const [scene,theme]=location.search.slice(1).split('=')
+document.body.className=theme+' '+scene
+const main=document.querySelector('main')
+function frame(cls,file,style=''){
+ return `<div class="frame ${cls}"><img src="../../screenshots/${file}-${theme}.png" style="${style}"></div>`
+}
+// Crop coordinates in the reference board (840 wide) or dialog (640 wide).
+const shots={
+ attention:['01','The board','Who’s waiting?', 'board',840,130,53,144,130,464],
+ answer:['02','Replies','Answer from anywhere.', 'question',640,435,118,197,101,706],
+ start:['03','New chat','Start on any computer.', 'new-chat',640,130,20,236,95,728],
+ cost:['04','Chat costs','Resume or start fresh?', 'board',840,566,52,145,86,680]
+}
+const mobile=innerWidth<=800
+if(mobile){
+ shots.answer.splice(3,7,"iphone-question",322,4,287,314,289,748)
+ shots.start.splice(3,7,"new-chat",640,133,81,132,31,756)
+}
+if(scene in shots){
+ const [number,label,heading,file,ref,x,y,w,h,width]=shots[scene]
+ const scale=width/w
+ main.innerHTML=`<section><small>${number} &nbsp; / &nbsp; ${label.toUpperCase()}</small><h2>${heading}</h2></section>`+
+ frame('detail',file,`width:${ref*scale}px;left:${-x*scale}px;top:${-y*scale}px`)
+ const detail=document.querySelector('.detail')
+ detail.style.width=width+'px'
+ detail.style.height=h*scale+'px'
+ if(!mobile)document.querySelector('h2').style.maxWidth='500px'
+}else if(scene==='download'){
+ main.innerHTML='<svg style="width:56px" viewBox="0 0 48 48"><path style="stroke:currentColor;stroke-width:4" d="M24 5V31 M13 20L24 31 35 20 M6 32V41H42V32"/></svg>Download Switchboard'
+}else if(scene==='diagram'){
+ const text=(x,y,str,cls='')=>`<text x="${x}" y="${y}" class="${cls}">${str}</text>`
+ const box=(x,y,w,h)=>`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="22"/>`
+ const path=d=>`<path d="${d}"/>`
+ const computer=(x,y,name)=>box(x-104,y-40,208,80)+text(x,y+11,name)
+ const node=(x,y,label,title,icon)=>box(x-194,y-110,388,220)+
+ `<g transform="translate(${x-32} ${y-80})">${path(icon)}</g>`+
+ text(x,y+28,label,'label')+text(x,y+79,title)
+ const server='M3 3H61V25H3Z M3 35H61V57H3Z M13 14H17 M13 46H17'
+ const apps='M42 44H3V4H58V15 M31 44V55 M19 55H41 M43 20H65V58H43Z M52 51H56'
+ const names=['Studio','Laptop','Tower']
+ let art
+ if(mobile){
+  art=text(380,66,'HELPERS','label')+names.map((s,i)=>computer(139+241*i,143,s)).join('')+
+   path('M139 183V207Q139 225 157 225H603Q621 225 621 207V183 M370 193L380 183 390 193 M380 183V268 M370 258L380 268 390 258 M380 490V566 M370 556L380 566 390 556 M370 500L380 490 390 500')+
+   node(380,380,'SERVER','Home computer',server)+node(380,678,'YOUR APPS','Board and replies',apps)
+ }else{
+  art=text(212,65,'HELPERS','label')+names.map((s,i)=>computer(212,143+106*i,s)).join('')+
+   path('M316 143H385Q413 143 413 171V327Q413 355 385 355H316 M330 235L316 249 330 263 M316 249H507 M493 235L507 249 493 263 M897 249H1004 M990 235L1004 249 990 263 M911 235L897 249 911 263')+
+   node(702,249,'SERVER','Home computer',server)+node(1199,249,'YOUR APPS','Board and replies',apps)
+ }
+ main.innerHTML=`<svg viewBox="0 0 ${innerWidth} ${innerHeight}">${art}</svg>`
+}else{
+ main.innerHTML='<header><img src="../icon.png">Switchboard</header><h1>Every coding agent. Every computer.<br><span>One board.</span></h1>'+frame('board','board')+frame('phone','iphone-chats')
+}
+</script>

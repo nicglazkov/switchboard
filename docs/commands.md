@@ -18,8 +18,8 @@ The installer adds the `switchboard` command to `~/.local/bin` on a Mac or Linux
 whichever way the home computer's software runs: as LaunchAgents on a Mac, as systemd user services on Linux, or
 as plain background processes when neither is set up.
 
-On a Windows home computer the same commands are in a PowerShell script. Run it as
-`powershell -File %LOCALAPPDATA%\Switchboard\switchboard.ps1`, followed by `start`, `stop`, `restart`, `status`,
+On a Windows home computer the same commands are in a PowerShell script. Run it in PowerShell as
+`powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Switchboard\switchboard.ps1"`, followed by `start`, `stop`, `restart`, `status`,
 `logs`, `setup`, `link`, `keys`, `code`, `pair`, `devices`, `forget` or `uninstall`.
 
 | Command | What it does |
@@ -97,11 +97,13 @@ port**. See [Connections](concepts/connections.md#the-three-modes).
 
 Removes everything Switchboard put on this computer: the helper from Claude Code, `switchboard-node`, the home
 computer's software and services, and Switchboard's own Python. It asks first, then lists what it removed and
-what it left. On a Mac and on Linux it names the desktop app but doesn't remove it.
+what it left. The desktop app stays installed.
 
 ```sh
 switchboard uninstall [--purge] [--yes]
 ```
+
+If the terminal says `command not found`, use the full path: `~/.local/bin/switchboard uninstall`.
 
 - `--purge`: also deletes settings, history, logs and caches, this computer's device key and list of paired devices,
   and the copies Switchboard made of Claude Code's files. It asks again before it removes saved keys. The default

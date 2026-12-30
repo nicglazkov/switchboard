@@ -367,7 +367,7 @@ class Pack(Fetch):
             self.assertIn(f'{top}/scripts/install/python-pins.txt', names)
         # the kit inside the apps is laid out by another script, and says it too
         out_dir = self.tmp / 'appkit'
-        code, out = self.run_script(scripts.ROOT / 'native' / 'scripts' / 'server-kit.sh', str(scripts.ROOT), str(out_dir))
+        code, out = self.run_script(scripts.ROOT / 'native' / 'scripts' / 'server-kit.sh', str(scripts.ROOT), str(out_dir), '', '', '', '--no-vendor')
         self.assertEqual(code, 0, out)
         self.assertEqual((out_dir / 'VERSION').read_text().splitlines()[1], code_line)
         code, out, kit = self.pack('--no-python')
@@ -399,14 +399,7 @@ class Pack(Fetch):
         self.assertFalse(kit.exists())
 
     def test_bad_wheel_does_not_replace_the_last_complete_kit(self):
-        self.shim('python3', f"""#!/bin/bash
-if [ "$1 $2" = "-m pip" ]; then
-    while [ "$1" != -d ]; do [ "$#" -gt 0 ] || exit 1; shift; done
-    echo broken > "$2/bad.whl"
-    exit 0
-fi
-exec "{sys.executable}" "$@"
-""")
+        self.shim('curl', '#!/bin/sh\necho broken\n')
         folder = self.tmp / 'packed'
         folder.mkdir()
         old = folder / 'switchboard-server-kit.tar.gz'
@@ -414,26 +407,23 @@ exec "{sys.executable}" "$@"
         code, out = self.run_script(INSTALL / 'pack-server-kit.sh', '--out', str(folder), '--no-binaries',
                                     '--no-sources', '--no-python', PATH=f'{self.fake}:/usr/bin:/bin:/usr/sbin:/sbin')
         self.assertNotEqual(code, 0, out)
-        self.assertIn('BadZipFile', out)
+        self.assertIn('Wrong SHA-256', out)
         self.assertEqual(old.read_bytes(), b'previous')
         self.assertEqual(list(folder.iterdir()), [old])
 
     def test_failed_vendor_download_cleans_up_partial_wheels(self):
-        self.shim('python3', f"""#!/bin/bash
-if [ "$1 $2" = "-m pip" ]; then
-    while [ "$1" != -d ]; do [ "$#" -gt 0 ] || exit 1; shift; done
-    echo "$2" > "$HOME/wheels"
-    touch "$2/partial.whl"
-    exit 1
-fi
-exec "{sys.executable}" "$@"
-""")
+        self.shim('curl', '#!/bin/sh\nexit 1\n')
+        before = set(self.tmp.iterdir())
         code, out = self.run_script(INSTALL / 'pack-server-kit.sh', '--out', str(self.tmp / 'packed'),
                                     '--no-binaries', '--no-sources', '--no-python', TMPDIR=str(self.tmp),
                                     PATH=f'{self.fake}:/usr/bin:/bin:/usr/sbin:/sbin')
-        self.assertEqual(code, 0, out)
-        self.assertIn('without server/vendor', out)
-        self.assertFalse(Path((self.home / 'wheels').read_text().strip()).exists())
+        self.assertNotEqual(code, 0, out)
+        self.assertFalse((self.tmp / 'packed/switchboard-server-kit.tar.gz').exists())
+        self.assertFalse([p for p in set(self.tmp.iterdir()) - before if p.name.startswith('tmp.')])
+        code, out = self.run_script(scripts.ROOT / 'native/scripts/server-kit.sh', scripts.ROOT, self.tmp / 'appkit',
+                                    PATH=f'{self.fake}:/usr/bin:/bin:/usr/sbin:/sbin')
+        self.assertNotEqual(code, 0, out)
+        self.assertFalse((self.tmp / 'appkit').exists())
 
     def test_what_the_public_copy_leaves_out_is_in_no_kit(self):
         repo = self.tmp / 'repo'

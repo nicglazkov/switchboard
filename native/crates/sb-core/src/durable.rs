@@ -234,6 +234,21 @@ fn backup(path: &Path, link: bool) -> bool {
     write_new(&bak, &raw, mode_of(path)).is_ok()
 }
 
+/// Windows refuses to rename over a file that another program has open at that moment (a virus scanner that looks at
+/// what was just written, a backup): that is over in a fraction of a second, so it is tried again.
+fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
+    let mut waits = [20, 50, 100, 200, 400].iter();
+    loop {
+        match fs::rename(from, to) {
+            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32)) => match waits.next() {
+                Some(ms) => std::thread::sleep(Duration::from_millis(*ms)),
+                None => return Err(e),
+            },
+            r => return r,
+        }
+    }
+}
+
 fn read_file(path: &Path) -> io::Result<Vec<u8>> {
     fs::read(path)
 }
@@ -436,7 +451,7 @@ impl Store {
         if bak == Bak::Keep {
             backup(path, true);
         }
-        if let Err(e) = fs::rename(&tmp, path) {
+        if let Err(e) = rename_over(&tmp, path) {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
@@ -591,6 +606,27 @@ mod tests {
             }
         };
         assert_eq!(s.load_with(object, &slow, &[Duration::ZERO]), (Some(json!({"a": 1})), Status::Ok));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_another_program_has_open_for_a_moment_is_still_replaced() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = scratch("held");
+        let s = Store::new(d.join("a.key"));
+        s.put(b"one", false).unwrap();
+        let open = fs::OpenOptions::new().read(true).share_mode(3).open(s.path()).unwrap(); // (no delete sharing)
+        fs::write(d.join("new"), b"x").unwrap();
+        let refused = fs::rename(d.join("new"), s.path()).unwrap_err().raw_os_error();
+        assert!(matches!(refused, Some(5 | 32)), "{refused:?}");
+        let held = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(open);
+        });
+        s.put(b"two", false).unwrap();
+        held.join().unwrap();
+        assert_eq!(fs::read(s.path()).unwrap(), b"two");
         let _ = fs::remove_dir_all(&d);
     }
 

@@ -24,6 +24,20 @@ def result(ts, tid, content, extra=None, error=False):
 
 
 class TranscriptTest(RpcBase):
+    def test_api_error_ends_turn_without_stop_reason(self):
+        prompt = user('2026-10-01T00:00:00Z', 'hello')
+        for error in ('api_error', 'rate_limit'):
+            terminal = entry('assistant', '2026-10-01T00:00:02Z', isApiErrorMessage=True, error=error,
+                             message={'role': 'assistant', 'model': '<synthetic>',
+                                      'content': [{'type': 'text', 'text': 'API Error'}]})
+            lines = [json.dumps(prompt), json.dumps(terminal)]
+            self.assertFalse(self.sb._turn_open(lines))
+            self.assertFalse(self.sb._turn_open(lines, None, board=True))
+            self.assertTrue(self.sb._turn_open(lines + [json.dumps(prompt)]))
+            self.assertTrue(self.sb._turn_open([json.dumps(dict(terminal, isApiErrorMessage=False))]))
+            goes_on = dict(terminal, message=dict(terminal['message'], stop_reason='tool_use'))
+            self.assertTrue(self.sb._turn_open([json.dumps(prompt), json.dumps(goes_on)]))
+
     def write(self, rows, sid=SID):
         p = self.cdir / 'projects' / 'p1' / f'{sid}.jsonl'
         p.parent.mkdir(parents=True, exist_ok=True)

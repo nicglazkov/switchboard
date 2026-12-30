@@ -20,6 +20,56 @@ class LeanStartTest(unittest.TestCase):
         with mock.patch.object(self.sb, '__file__', str(self.copy)):
             return self.sb.lean_argv(['sb.py', *args], {} if env is None else env, **kw)
 
+    def test_fast_start_uses_this_snapshot_even_after_same_size_update(self):
+        boot = self.sb.FAST_BOOT
+        self.assertIn(f'RPC_BOOT: &str = "{boot}"', (ROOT / 'native/crates/sb-node/src/link.rs').read_text())
+        args = [sys.executable, '-I', '-c', boot, str(self.copy), 'rpc']
+        env = dict(os.environ, HOME=self.tmp, USERPROFILE=self.tmp, PYTHONPATH=self.tmp)
+        Path(self.tmp, 'hashlib.py').write_text('raise SystemExit(9)')
+        def start():
+            return subprocess.check_output(args, cwd=self.tmp, env=env).strip()
+        prefix = self.copy.read_bytes().split(b'# end switchboard boot v1')[0] + b'# end switchboard boot v1\n'
+        self.copy.write_bytes(b'print("legacy")')
+        self.assertEqual(start(), b'legacy')
+        self.copy.write_bytes(prefix + b'print("old")')
+        self.copy.parent.chmod(0o700)
+        stamp = self.copy.stat().st_mtime
+        self.assertEqual(start(), b'old')
+        cache = next(self.copy.parent.glob('__pycache__/sb-start-*.bin'))
+        self.copy.write_bytes(prefix + b'print("new")')
+        os.utime(self.copy, (stamp, stamp))
+        self.assertEqual(start(), b'new')
+        cache.write_bytes(cache.read_bytes()[:-1])
+        self.assertEqual(start(), b'new')
+        if os.name != 'nt':
+            self.assertEqual(cache.stat().st_mode & 0o077, 0)
+            cache.parent.chmod(0o777)
+            cache.write_bytes(b'unsafe')
+            self.assertEqual(start(), b'new')
+            self.assertEqual(cache.read_bytes(), b'unsafe')
+
+    def test_fast_start_racing_writers_and_read_only_cache(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.copy.parent.chmod(0o700)
+        env = dict(os.environ, HOME=self.tmp, USERPROFILE=self.tmp)
+        boot = self.sb.FAST_BOOT
+        script = self.copy.read_bytes().split(b'# end switchboard boot v1')[0] + b'# end switchboard boot v1\n'
+        def run(_):
+            return subprocess.check_output([sys.executable, '-I', '-c', boot, str(self.copy), 'rpc'], env=env).strip()
+        self.copy.write_bytes(script + b'print(1)')
+        with ThreadPoolExecutor(4) as pool:
+            self.assertEqual(list(pool.map(run, range(4))), [b'1'] * 4)
+        cache = next(self.copy.parent.glob('__pycache__/sb-start-*.bin'))
+        before = cache.read_bytes()
+        self.assertEqual(run(None), b'1')
+        self.assertEqual(cache.read_bytes(), before)
+        if os.name != 'nt' and os.getuid():
+            cache.parent.chmod(0o500)
+            self.addCleanup(cache.parent.chmod, 0o700)
+            self.copy.write_bytes(script + b'print(2)')
+            self.assertEqual(run(None), b'2')
+            self.assertEqual(cache.read_bytes(), before)
+
     def test_only_the_long_lived_ones_start_over(self):
         term = {'SSH_ORIGINAL_COMMAND': 'term c03ef0d9'}
         for args, env in ((('mcp',), {}), (('launcher',), {}), (('rpc',), term)):

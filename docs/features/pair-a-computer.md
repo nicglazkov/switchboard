@@ -4,74 +4,39 @@ description: How to pair a computer with your home computer by its device key, u
 
 # Pair a computer
 
-<p class="sb-meta">Last validated: Nov 22, 2026</p>
+## Pair from the desktop app
 
-!!! note ""
-    The server installer turns on device keys after a fresh home computer links itself. Updates keep your choice.
+Keep both computers on the same trusted network. The app installs the chat helper when you connect.
 
-This page is for connecting a computer to your home computer, the one of your computers that runs Switchboard
-itself, without an address or a VPN. You make a code on the home computer and enter it on the other computer.
-The two then stay connected on any network.
+1. On the second computer, [install the same Switchboard release](../apps.md) for Mac or Windows. Open it and stay on **Connect to your home computer**.
+2. On the home computer, open **Settings > Devices > Add a device**. Click **Copy link**. Transfer the link privately, for example in a note you can open on both computers.
+3. On the second computer, paste the link and click **Connect**. If both computers use the same relay and you see **Copy code**, you can enter that short code instead.
+4. If the app asks for **Home computer's address**, find **This computer's address** in the invitation and click **Copy address**. Paste it on the second computer and click **Connect** again.
+
+Check **Settings > Computers** for the new computer. See [Add a second computer](../machines.md) to start a chat there.
+If the app already connects by address, open **Settings > Devices > Pair this computer** on that computer.
+
+### Turn keys on
+
+New homes turn on device keys automatically. If **Add a device** is missing, open **Settings > Devices** on the home computer.
+Under **Pair your devices**, click **Turn on device keys**. Wait for the server to restart.
+If it can't restart itself, follow the instructions on the card. To keep keys off, see [Other ways](../machines.md#two-ways-to-add-a-computer).
 
 ## How it works
 
 Each computer has a device key, a secret it makes for itself. The home computer keeps a list of the keys it
 accepts. A code or a link, good for ten minutes and for one use, puts a new computer on that list.
 
-- A paired computer finds the home computer by its key, at home or away. Two networks that can't reach each
-  other meet through a relay, a small server that passes the connection along.
+- Away from home, use [Tailscale or a relay](../install.md#away-from-home).
 - What the two computers send is encrypted between them. Nothing in between can read it, including a relay.
 - Both computers connect outward, so there is nothing to open on your router.
 - Removing a computer on the home computer stops its key working at once.
 
 See [Device keys and pairing](../concepts/device-keys-and-pairing.md).
 
-## Pair a computer with a code
+## Pair manually with the helper
 
-### Prerequisites
-
-- The helper, `switchboard-node`, on both computers. See [Add your computers](../machines.md).
-- A relay set on the home computer if you want a short code. A link works without one. See
-  [Run your own relay](run-your-own-relay.md).
-
-### Turn keys on
-
-In the desktop app, on the home computer itself:
-
-1. Open **Settings** and select **Devices**.
-2. On the card **Connect your computers with keys**, select **Turn keys on**.
-
-The card says "Switchboard is restarting on the home computer. This takes a few seconds." The page then shows
-the list of paired devices. Connecting by address keeps working, and you can turn keys off again.
-
-Some home computers can't restart their own server, a Windows home computer among them. The card then shows the
-command to run on the home computer, with **Copy** beside it.
-
-Without the app, run this on the home computer:
-
-```text
-switchboard keys on
-```
-
-It answers "Keys are on. This home computer still answers by address as well." The command needs the helper on
-the home computer, and tells you to run `switchboard link` first when it isn't there. For the other modes, see
-[Connections](../concepts/connections.md#the-three-modes).
-
-To confirm, ask the helper on the home computer:
-
-```text
-switchboard-node status
-```
-
-It answers with these lines, among others:
-
-```text
-Keys: on. This is the home computer (07ef0adb).
-Paired devices: none yet. Add one with: switchboard-node code
-Relay: https://relay.example.com (connected; from settings)
-```
-
-The eight characters in parentheses are the start of the home computer's id.
+These commands assume both computers already have `switchboard-node` and the home computer has device keys on.
 
 ### Make a code
 
@@ -81,7 +46,7 @@ On the home computer, run:
 switchboard-node code
 ```
 
-The helper prints a short code, a link, and the link again as a QR code:
+The helper prints a link and a QR code. With a relay it also prints a short code:
 
 ```text
 Code: K7PM-2XQ9
@@ -113,7 +78,7 @@ The last name is what the board calls this computer.
 | Flag | What it does |
 |---|---|
 | `--name NAME` | The name the home computer lists this computer under. The default is the computer's own name |
-| `--addr IP:PORT` | An address to try for the home computer. Only a link made without a relay needs it |
+| `--addr IP:PORT` | An address to try for the home computer. Use it if the link can't reach home |
 
 If the helper wasn't running, it also prints `Start it with: switchboard-node run`.
 
@@ -132,38 +97,7 @@ Relay: https://relay.example.com (connected; from home)
 The two lines in the middle mean that programs on this computer reach the home computer through the helper, at
 this computer's own address.
 
-## Pair from the desktop app
-
-The desktop app has the same steps in **Settings**, **Devices**. The page shows once keys are on. Before that,
-it shows only on the home computer itself, with the card that turns them on.
-
-### Get a code
-
-1. Open **Settings** and select **Devices**.
-2. Select **Add a device**.
-
-The page shows a code, a link, and the link as a QR code, with **Copy code** and **Copy link**. It counts down,
-for example "Works once, for 9:41". When the time runs out it says **Expired**, and **Get a new code** makes
-another.
-
-A home computer with no relay shows a link and a QR code only, because short codes need a relay.
-
-### Join on the other computer
-
-1. On the other computer, open the app. The first time it starts, it shows **Join your home computer**.
-2. Type the code, or paste the link.
-3. Select **Join**.
-
-The app says "Finding your home computer. This can take a few seconds." and then "Paired with example-home.
-Opening the board." On the home computer, the card turns to the new computer's name and **is paired**.
-
-A link from a home computer with no relay can't say where that computer is. The app then asks for one more thing,
-**Home computer's address**. The address is shown on the home computer, in **Settings**, **Devices**, under
-**This computer's address**. It looks like `192.0.2.20:41641`.
-
-An app that already connects by address doesn't show the join screen. On that computer, open **Settings**,
-select **Devices**, and select **Pair this computer**. Switchboard gets a code and uses it there, so you don't
-type anything.
+## Manage devices in Settings > Devices
 
 ### Read the list
 
@@ -234,15 +168,11 @@ it in **Settings** too.
 
 ## Limitations
 
-- The phone apps that pair are not released yet. A phone pairs with the same code, by scanning it. See
-  [Pair a phone](pair-a-phone.md).
+- Check [iPhone availability](../apps.md#iphone) before you [pair a phone](pair-a-phone.md).
 - A short code needs a relay. A code is too short to say where the home computer is, so the two computers meet
   at a relay. Without one, `switchboard-node code` prints a link only.
-- A Mac's helper can't start a connection to a local network address unless macOS lets it use the local
-  network. Give a Mac the relay's public or Tailscale address, not an address on your home network.
-- A Windows home computer needs the hub for keys. The hub is installed on Windows only from a copy of
-  Switchboard that carries it. For a standard installation, link the PC to its own server before turning keys on.
-  For a manual installation, use the PowerShell command. See [Install Switchboard](../install.md#a-windows-server).
+- Allow local network access on a Mac to connect over home Wi-Fi.
+- Windows Setup includes the hub needed for device keys. See [Windows installation](../install.md#a-windows-server) for manual installs.
 - A computer pairs with one home computer. To move it to another, pair it again there.
 
 ## Troubleshooting
@@ -252,7 +182,7 @@ below.
 
 ### Status says Keys: off
 
-Keys aren't turned on for this computer. On the home computer, run `switchboard keys on`, as described in
+Keys aren't turned on for this computer. On the home computer, follow
 [Turn keys on](#turn-keys-on). Any other computer turns keys on automatically when you pair it.
 
 ### Status says the helper is not running
@@ -383,5 +313,4 @@ used. Make a new one.** A code works once, for ten minutes, and five wrong tries
 A short code finds the home computer through a relay, and none is set here. Use the link instead, or set the relay first: switchboard-node relay <url>
 ```
 
-The computer you are pairing has no relay to look for the home computer at. Paste the link, which names the
-relay, or set the same relay the home computer uses.
+The computer you are pairing has no relay to look for the home computer at. Paste the full link or set the same relay the home computer uses.

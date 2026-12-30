@@ -139,7 +139,7 @@ pub fn valid_sid(s: &str) -> bool {
 /// attaches to it. The same command the hub link runs (link.rs `open_term`).
 pub fn term_command(cfg: &NodeConfig, bg: &str) -> LocalCommand {
     LocalCommand {
-        argv: vec![cfg.python(), cfg.sb(), "rpc".into()],
+        argv: crate::link::rpc_argv(cfg),
         env: vec![
             ("SSH_ORIGINAL_COMMAND".to_string(), format!("term {bg}")),
             ("TERM".to_string(), "xterm-256color".to_string()),

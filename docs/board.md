@@ -26,7 +26,7 @@ whichever computer it runs on.</figcaption>
 2. A column is one state. The number beside each column's name counts the chats in it across every computer.
 3. A card is one chat. It sits in its computer's row and in the column of its state.
 4. The longer a chat goes without a reply from you or Claude, the further right it moves, from **Working** to
-   **Warm now**, and then to **Gone cold** or **Quiet**.
+   **Warm**, and then to **Cold** or **Quiet**.
 
 The figure leaves out the top line above the grid and the **Started by another chat** line under a row.
 
@@ -36,12 +36,12 @@ The figure leaves out the top line above the grid and the **Started by another c
 |---|---|
 | <span class="sb-pill need">Needs you</span> | Claude has been waiting for your answer for less than a day, or Switchboard is holding a message you sent to a big cold chat. |
 | <span class="sb-pill run">Working</span> | Claude is working. A chat with no progress for 6 hours says **Stalled**. |
-| <span class="sb-pill warm">Warm now</span> | The chat is idle and a reply is still cheap. The chat that goes cold soonest is first. |
+| <span class="sb-pill warm">Warm</span> | The chat is idle and a reply is still cheap. The chat that goes cold soonest is first. |
 | <span class="sb-pill cold">Cache expired</span> | The chat is idle, a reply would read the whole chat again, and the chat is big (150k tokens or more). |
 | <span class="sb-pill">Ready to resume</span> | Everything else, one line each, newest first: small chats that have gone cold, chats whose cost isn't known yet, and chats Switchboard has put to sleep. |
 
 A chat in **Needs you** stays there when it goes cold, and its card then says what your answer costs. After a day
-it moves to **Quiet**, or to **Gone cold** when it's big and cold, and its row says **Waiting 2 days**.
+it moves to **Quiet**, or to **Cold** when it's big and cold, and its row says **Waiting 2 days**.
 
 Each computer lists every chat that is still running, and its 60 newest chats that aren't. A running chat drops
 off only when you clear it or a newer chat takes its place.

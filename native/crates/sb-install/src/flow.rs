@@ -303,10 +303,15 @@ fn quit_running(
     }
     if !gone {
         ev(Event::Stuck);
-        if !ask_force() {
-            if stop() {
-                return Err(swap::STOPPED.into());
-            }
+        let force = ask_force();
+        if stop() {
+            return Err(swap::STOPPED.into());
+        }
+        if p.running(app).is_empty() {
+            ev(Event::Done(Task::Quit, "Closed".into()));
+            return Ok(());
+        }
+        if !force {
             return Err(format!("{NAME} is still open. Quit it, then try again. Nothing was changed."));
         }
         p.force_quit(app);

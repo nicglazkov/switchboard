@@ -3453,6 +3453,14 @@ impl TermTab {
         let close = ui::line_btn(t, "tc-close", 30.)
             .on_click(cx.listener(|_, _, _, cx| cx.emit(TermEvent::Close)))
             .child("Close tab");
+        let next = match (&self.login, &self.phase) {
+            (Some((id, 2)), Phase::Ended { retry: false, .. }) if main.is_none() => match id.as_str() {
+                "setup:claude" => Some(sb_core::accounts::Agent::Claude),
+                "setup:codex" => Some(sb_core::accounts::Agent::Codex),
+                _ => None,
+            },
+            _ => None,
+        };
         let main_btn = main.map(|m| {
             ui::primary_btn(t, "tc-main", 30.)
                 .on_click(cx.listener(|this, _, _, cx| this.primary(cx)))
@@ -3514,6 +3522,16 @@ impl TermTab {
                                     .items_center()
                                     .gap(px(8.))
                                     .when_some(main_btn, |d, b| d.child(b))
+                                    .when_some(next, |d, agent| {
+                                        d.child(ui::primary_btn(t, "tc-sign", 30.).child("Sign in").on_click(
+                                            cx.listener(move |v, _, _, cx| {
+                                                let machine = v.machine.clone();
+                                                cx.defer(move |cx| {
+                                                    crate::agents_win::open(Some(agent), Some(machine), cx)
+                                                });
+                                            }),
+                                        ))
+                                    })
                                     .child(close),
                             )
                         }),

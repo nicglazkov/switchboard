@@ -11,7 +11,7 @@ description: How to run your own relay for Switchboard on a small Linux server, 
 
 This page is for setting up your own relay. A relay is a small server that lets two of your computers connect
 when they can't reach each other directly, for example a laptop on a cafe network and a home computer behind a
-home router. For a short code, choose the same relay on both devices. To pair directly, use a pairing link and the home IP address and port.
+home router. For a short code, choose the same relay on both devices. On the same Wi-Fi, scan the QR code or paste the pairing link.
 
 The relay passes traffic that is encrypted between your devices, so it can't read any of it. It does see which
 devices talk to each other, from which addresses, and how much. On your own relay, nobody else sees that.
@@ -121,8 +121,8 @@ your own, leave the field empty and select **Save**.
 A relay set where Switchboard starts, with the `SWITCHBOARD_RELAY` environment variable, has no **Change**
 button. The variable wins, so change the relay there.
 
-With no relay, the section says **None** and shows **This computer's address** with **Copy**. A computer that
-pairs with a link then needs that address too.
+With no relay, the section says **None** and shows **This computer's address** with **Copy address**.
+Use it only if the other computer asks for an address after you paste the link.
 
 ## Check that it works
 

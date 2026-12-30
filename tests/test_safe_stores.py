@@ -644,7 +644,7 @@ class LibraryStoreTest(unittest.TestCase):
             self.assertEqual(lib.d['tools'], {})
             self.assertFalse(p.exists())
             self.assertEqual((self.state / kept(p)[-1]).read_text(), text, 'kept for whoever repairs it')
-            self.assertIn("no machine's tools are touched", said)
+            self.assertIn("no computer's tools are touched", said)
             self.assertEqual(self.drops(lib, 'lap'), [])
             self.assertEqual(self.install_of('lap', 'alpha'), 1)
             # over a restart too, with the file gone and the one put aside still there

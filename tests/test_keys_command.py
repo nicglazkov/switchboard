@@ -622,7 +622,8 @@ class WindowsScripts(unittest.TestCase):
         inst, ctl = self.text('install-server.ps1'), self.text('switchboard.ps1')
         self.assertIn("$NodeNames = @('switchboard-node-mac', 'switchboard-node-linux', 'switchboard-node.exe')", inst)
         self.assertIn("foreach ($d in @($NodeDir, (Join-Path $Repo 'native\\dist'))) {", inst)
-        self.assertIn("$said = @(Ctl-Out @('link', '--first'))", inst)
+        self.assertIn("$linkArgs = @('link', '--first')", inst)
+        self.assertIn('$said = @(Ctl-Out $linkArgs)', inst)
         self.assertIn('if ($HasHub -and -not $NoLink) {', inst)
         sh, unix_ctl = self.text('install-server.sh'), self.text('switchboard')
         for said in ('This computer is linked to its own server, so its chats show on the board.',
@@ -646,7 +647,7 @@ class WindowsScripts(unittest.TestCase):
         # a code only from this PC's own hub, the node from this server's own downloads, and never a second link
         self.assertIn("$node = Join-Path $Dl 'node\\switchboard-node.exe'", link)
         self.assertIn("$out = @(Run-Out $new @('pair', ($HubUrl -replace '^[a-zA-Z]+://', ''), $code))", link)
-        self.assertIn('if ((Test-Path $NodeCfg) -and (Test-Path $NodeExe)) {', link)
+        self.assertIn('if (-not $resume -and (Test-Path $NodeCfg) -and (Test-Path $NodeExe)) {', link)
         self.assertIn("if ($first -and -not ($n -eq '0' -and (Ask 'fleet') -eq '0')) { exit 3 }", link)
         self.assertIn("$out = @(Run-Out $new @('install'))", link)
 

@@ -168,7 +168,7 @@ class SettingsApiTest(unittest.TestCase):
         text = json.dumps(page, indent=1)
         files = {'latest.json': text.encode(), 'latest.json.sig': b'c2lnbmF0dXJl\n'}
 
-        def fetch(url, timeout=None):
+        def fetch(url, timeout=None, context=None):
             name = url.rsplit('/', 1)[1]
             if name not in files:
                 raise OSError('404')

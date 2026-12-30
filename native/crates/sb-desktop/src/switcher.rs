@@ -438,6 +438,7 @@ impl NewSheet {
         };
         let accent = t.accent;
         let (bot, win_h) = (self.switch_bottom.clone(), self.switch_win_h.clone());
+        let sheet = cx.entity().downgrade();
         let trigger = ui::focusable(div().id(ID), t)
             .debug_selector(|| "start-switcher".into())
             .role(gpui::Role::Button)
@@ -469,9 +470,25 @@ impl NewSheet {
             .child(ui::icon("down", 11., t.faint))
             .child(
                 canvas(
-                    move |b, window, _| {
-                        bot.set(f32::from(b.bottom()));
-                        win_h.set(f32::from(window.viewport_size().height));
+                    move |b, window, cx| {
+                        // The popup was built with the preceding frame's bounds. A resize or
+                        // a moving sheet can change the room below an already open button.
+                        let bottom = f32::from(b.bottom());
+                        let height = f32::from(window.viewport_size().height);
+                        let changed = height != win_h.get() || bottom != bot.get();
+                        bot.set(bottom);
+                        win_h.set(height);
+                        if open && changed {
+                            cx.defer(move |cx| {
+                                let _ = sheet.update(cx, |s, cx| {
+                                    if s.drop.is_open(ID) {
+                                        s.scroll_acct.set(true);
+                                        s.scroll_model.set(true);
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        }
                     },
                     |_, _, _, _| {},
                 )
@@ -1007,6 +1024,22 @@ mod tests {
                         assert!(row.bottom() + off <= bounds.bottom() + px(1.));
                     }
                 });
+                if height == 900. {
+                    // Shrink while open. There is no second click to size the menu again.
+                    v.simulate_resize(gpui::size(px(width), px(640.)));
+                    v.run_until_parked();
+                    let panel = v.debug_bounds("start-switcher-menu").unwrap();
+                    assert!(panel.top() >= v.debug_bounds("start-switcher").unwrap().bottom() - px(1.));
+                    assert!(panel.bottom() <= px(640. - MENU_MARGIN + 1.));
+                    sheet.read_with(v, |s, _| {
+                        for (handle, at) in [(&s.acct_scroll, index), (&s.model_scroll, 25)] {
+                            let row = handle.bounds_for_item(at).unwrap();
+                            assert!(row.bottom() + handle.offset().y <= handle.bounds().bottom() + px(1.));
+                        }
+                    });
+                    v.simulate_resize(gpui::size(px(width), px(height)));
+                    v.run_until_parked();
+                }
                 sheet.update_in(v, |s, _, cx| s.shot_switcher("", cx));
                 v.run_until_parked();
             }

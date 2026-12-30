@@ -46,8 +46,8 @@ See [How the pieces fit](../architecture.md).
 ### It shows what needs you
 
 The board sorts chats into columns: <span class="sb-pill need">Needs you</span>,
-<span class="sb-pill run">Working</span>, <span class="sb-pill warm">Warm now</span> and
-<span class="sb-pill cold">Gone cold</span>. A chat that asks a question moves to **Needs you** within seconds,
+<span class="sb-pill run">Working</span>, <span class="sb-pill warm">Warm</span> and
+<span class="sb-pill cold">Cold</span>. A chat that asks a question moves to **Needs you** within seconds,
 and you can answer it from its card.
 
 See [The board](../board.md).

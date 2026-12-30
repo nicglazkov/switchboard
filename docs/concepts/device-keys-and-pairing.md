@@ -99,7 +99,7 @@ the key and keeps it where the phone keeps secrets: the Keychain on an iPhone, a
 Keystore on an Android phone. The key stays on that one phone. A backup restored to another phone doesn't carry
 it, so the other phone pairs again.
 
-The phone apps that pair aren't released yet. See [Pair a phone](../features/pair-a-phone.md).
+See [iPhone availability](../apps.md#iphone) and [Pair a phone](../features/pair-a-phone.md).
 
 ## Removing a device
 

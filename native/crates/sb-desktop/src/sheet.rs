@@ -62,6 +62,8 @@ const MSG_COUNT_FROM: usize = 1000;
 /// back the next time the sheet opens, until it starts or the person clears it.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Draft {
+    #[serde(default)]
+    pub uncertain: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uploads: Vec<String>,
     #[serde(default)]
@@ -379,10 +381,10 @@ impl NewSheet {
             }));
         }
         let (more, more_subs) = More::new(window, cx);
+        let draft = app.update(cx, |s, _| s.new_chat_draft());
         let snap = &app.read(cx).snap;
         let online = |n: &str| snap.machine(n).is_some_and(|m| !m.is_offline());
         let draft_path = app.read(cx).draft_path();
-        let draft = draft_path.as_deref().and_then(|p| Draft::load(p, AppState::now()));
         let machine = machine
             .filter(|m| online(m) && draft.as_ref().is_none_or(|d| d.uploads.is_empty() || d.machine == *m))
             // A draft being written keeps its machine; a fresh sheet starts on Auto when Auto can pick.
@@ -394,6 +396,14 @@ impl NewSheet {
             .or_else(|| snap.machines.iter().find(|m| !m.is_offline()).map(|m| m.name.clone()))
             .or_else(|| snap.machines.first().map(|m| m.name.clone()))
             .unwrap_or_default();
+        if snap.machine(&machine).is_some_and(|m| {
+            !m.is_offline()
+                && m.agent_setup.as_ref().and_then(|a| a.get("claude")).is_some_and(|a| a.version.is_some())
+                && !m.accounts.iter().any(|a| a.id == sb_core::accounts::DEFAULT_ID)
+        }) && !app.read(cx).checking_accounts()
+        {
+            app.update(cx, |a, cx| a.ask_accounts(machine.clone(), cx));
+        }
         let mut s = NewSheet {
             home: app.read(cx).chat_home(),
             uploads: Vec::new(),
@@ -517,6 +527,10 @@ impl NewSheet {
                 s.agy_pick_back(cx);
             }
             s.preview(cx);
+            if d.uncertain {
+                s.unsure = true;
+                s.error = Some(sb_core::talk::MAYBE_STARTED.into());
+            }
             s.draft_saved = d;
         }
         s.app.update(cx, |st, cx| st.load_library(cx));
@@ -700,6 +714,7 @@ impl NewSheet {
     fn draft(&self, cx: &App) -> Draft {
         let msg = self.message_text(cx);
         Draft {
+            uncertain: self.draft_saved.uncertain && self.draft_saved.msg == msg,
             uploads: self.uploads.iter().filter(|p| sheetquick::has_path(&msg, p)).cloned().collect(),
             msg,
             machine: self.machine.clone(),
@@ -1430,6 +1445,9 @@ impl NewSheet {
     }
 
     fn where_text(&self, cx: &App) -> String {
+        if let Some((why, _)) = self.first_agent(cx) {
+            return why;
+        }
         // Why Start is dimmed comes before where it would go.
         if self.timing == "now" && self.offline(cx) {
             return offline_words(self.is_auto(), &self.label(cx));
@@ -1475,6 +1493,9 @@ impl NewSheet {
     }
 
     fn can_start(&self, cx: &App) -> bool {
+        if self.first_agent(cx).is_some() {
+            return false;
+        }
         self.home == self.app.read(cx).chat_home()
             && self.queued_files.is_none()
             && self.upload_batches == 0
@@ -1557,6 +1578,15 @@ impl NewSheet {
 
     fn start_with(&mut self, trust: bool, cx: &mut Context<Self>) {
         if !self.can_start(cx) {
+            return;
+        }
+        if let Some(note) = offline_start(self.app.read(cx).error.is_some(), self.unsure) {
+            self.keep_draft(cx);
+            self.error = Some(note.into());
+            if self.quick {
+                self.quick_failed(note.into(), cx);
+            }
+            cx.notify();
             return;
         }
         let Some((folder, create)) = self.target(cx) else { return };
@@ -4034,7 +4064,7 @@ impl Render for NewSheet {
                             )
                             .child(match &self.error {
                                 // (nobody knows if it did)
-                                Some(e) if e == sb_core::talk::MAYBE_STARTED => {
+                                Some(e) if e == sb_core::talk::MAYBE_STARTED || e == OFFLINE_START => {
                                     ui::wrap(e.clone()).text_size(ui::font(12.)).text_color(t.bad)
                                 }
                                 None if !self.sending
@@ -4079,7 +4109,7 @@ impl Render for NewSheet {
                             // now" should never cost a long first message.
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SheetEvent::Close))),
                     )
-                    .child(start),
+                    .child(self.first_button(&t, start.into_any_element(), cx)),
             )
             .children(trust)
             .children(self.chooser_overlay(&t))
@@ -4121,6 +4151,13 @@ fn fleet_page<'a>(
 }
 
 /// An offline computer is still a choice for a scheduled chat.
+const OFFLINE_START: &str =
+    "Your home computer is off or unreachable. Your message is kept here. Try again when it reconnects.";
+
+fn offline_start(offline: bool, unsure: bool) -> Option<&'static str> {
+    (offline && !unsure).then_some(OFFLINE_START)
+}
+
 fn can_pick_agent(offline: bool, unavailable: bool) -> bool {
     offline || !unavailable
 }
@@ -4191,6 +4228,13 @@ mod tests {
         assert!(!reset_matches(&shown, "five", "b", 1060.));
         assert!(!reset_matches(&shown, "five", "a", 1061.));
         assert!(!reset_matches(&shown, "week", "a", 1060.));
+    }
+
+    #[test]
+    fn offline_start_keeps_the_message_without_claiming_a_send() {
+        assert!(offline_start(true, false).unwrap().contains("message is kept"));
+        assert_eq!(offline_start(false, false), None);
+        assert_eq!(offline_start(true, true), None);
     }
 
     #[test]
@@ -4753,5 +4797,82 @@ mod preview_tests {
         let loaded: Draft = serde_json::from_slice(&raw).unwrap();
         assert_eq!(loaded.msg, "Keep this draft safe");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+pub(crate) fn account_prompt(error: Option<&str>) -> bool {
+    let text = error.unwrap_or_default().to_ascii_lowercase();
+    text.contains("open accounts") && text.contains("sign in")
+}
+
+#[test]
+fn first_chat_recognizes_the_account_recovery_message() {
+    assert!(account_prompt(Some("Open Accounts in Switchboard, pick “Default” and press Sign in to Claude.")));
+    assert!(!account_prompt(Some("Check the folder")));
+    assert!(!account_prompt(None));
+}
+
+impl NewSheet {
+    fn first_agent(&self, cx: &App) -> Option<(String, &'static str)> {
+        use sb_core::accounts::{Agent, State};
+        if self.extra.is_some() || self.sending || self.timing != "now" || self.home != self.app.read(cx).chat_home() {
+            return None;
+        }
+        let m = self.app.read(cx).snap.machine(&self.machine)?;
+        let agent = self.selected_agent(cx);
+        if m.is_offline() || !matches!(agent, Agent::Claude | Agent::Codex) || !sb_core::setup::allows_start(m, agent) {
+            return None;
+        }
+        let advice = sb_core::setup::start_advice(m, agent);
+        // (the same name as the Codex box says)
+        let name = if agent == Agent::Codex { "Codex" } else { agent.name() };
+        if matches!(advice, Some((_, Some("Install")))) {
+            return Some((format!("{name} isn't installed on {}.", m.label), "Install"));
+        }
+        let account = self.shown_account(&self.all_accounts(cx), cx).filter(|a| a.agent == agent);
+        if account.as_ref().is_some_and(|a| a.api_key || a.metered) {
+            return None;
+        }
+        let state = account.as_ref().and_then(|a| a.machines.iter().find(|r| r.machine == m.name)).map(|r| &r.state);
+        let told = (agent == Agent::Claude
+            && account.as_ref().is_none_or(|a| a.id == sb_core::accounts::DEFAULT_ID)
+            && !m.accounts.iter().any(|a| a.id == sb_core::accounts::DEFAULT_ID))
+        .then(|| self.app.read(cx).told_state(&m.name))
+        .flatten();
+        let state = told.as_ref().or(state);
+        if state == Some(&State::SignedOut) || account_prompt(self.error.as_deref()) {
+            return Some((format!("Sign in to {name} on {}.", m.label), "Sign in"));
+        }
+        if state != Some(&State::SignedIn)
+            && let Some((why, Some("Sign in"))) = advice
+        {
+            return Some((why, "Sign in"));
+        }
+        None
+    }
+
+    fn first_button(&self, t: &Theme, start: AnyElement, cx: &Context<Self>) -> AnyElement {
+        let Some((_, word)) = self.first_agent(cx) else { return start };
+        ui::primary_btn(t, "first-agent", 32.)
+            .aria_label(word)
+            .child(word)
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                if !s.first_agent(cx).is_some_and(|(_, action)| action == word) {
+                    return;
+                }
+                let machine = s.machine.clone();
+                let agent = s.selected_agent(cx);
+                if word == "Sign in"
+                    && let Some(a) = s.shown_account(&s.all_accounts(cx), cx).filter(|a| a.agent == agent)
+                {
+                    let method = (agent == sb_core::accounts::Agent::Codex).then_some("chatgpt");
+                    s.app.update(cx, |app, cx| app.start_sign_in(machine, &a, method, cx));
+                    s.error = None;
+                    cx.notify();
+                } else {
+                    cx.defer(move |cx| crate::agents_win::open(Some(agent), Some(machine), cx));
+                }
+            }))
+            .into_any_element()
     }
 }

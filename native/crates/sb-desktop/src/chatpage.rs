@@ -466,7 +466,7 @@ impl ChatPage {
             else {
                 return;
             };
-            let how = Self::follow(core, job, &app, &home, id.starts_with("wait-"), cx).await;
+            let (how, answered) = Self::follow(core, job, &app, &home, id.starts_with("wait-"), cx).await;
             if matches!(how, Outcome::Unsure) {
                 return;
             }
@@ -475,7 +475,7 @@ impl ChatPage {
                     && !app.read(cx).delivering.contains(&id)
                     && p.page.out().iter().any(|s| s.id == id && s.state == SendState::Unsure)
                 {
-                    p.was_sent(&id, how, cx);
+                    p.finish_message(&id, how, answered, cx);
                 }
             });
         })
@@ -1412,13 +1412,14 @@ impl ChatPage {
                 }
             };
             drop(posted);
-            let how = match res {
+            let (how, answered) = match res {
                 Ok(Some(job)) => Self::follow(core, job, &app, &home, id.starts_with("wait-"), cx).await,
-                other => talk::outcome(&other),
+                Ok(None) => (Outcome::Done, true),
+                other => (talk::outcome(&other), false),
             };
             // (the page may be closed by now: what became of it is kept for the next one)
             let how = retry_outcome(retry, how);
-            if this.update(cx, |p, cx| p.was_sent(&id, how.clone(), cx)).is_err() {
+            if this.update(cx, |p, cx| p.finish_message(&id, how.clone(), answered, cx)).is_err() {
                 app.update(cx, |a, cx| a.unsent_is(&id, &how, cx));
             }
         })
@@ -1434,36 +1435,43 @@ impl ChatPage {
         home: &str,
         waiting: bool,
         cx: &mut gpui::AsyncApp,
-    ) -> Outcome {
+    ) -> (Outcome, bool) {
         // A guarded message can spend 15 minutes waiting for its chat.
         let (looks, delay) = if waiting { (192, 5000) } else { (JOB_LOOKS, 800) };
         let mut misses = 0;
         while misses < looks {
             misses += 1;
             if !app.update(cx, |a, _| a.chat_home() == home) {
-                return Outcome::Unsure;
+                return (Outcome::Unsure, false);
             }
             let (c, id) = (core.clone(), job.clone());
             match cx.background_executor().spawn(async move { c.poll_job(&id) }).await {
                 Ok(j) => {
                     if !app.update(cx, |a, _| a.chat_home() == home) {
-                        return Outcome::Unsure;
+                        return (Outcome::Unsure, false);
                     }
                     if matches!(j.state.as_deref(), Some("running" | "queued")) {
                         misses = 0;
                     }
                     let outcome = if waiting { talk::waiting_job_outcome(&j) } else { talk::job_outcome(&j) };
                     if let Some(how) = outcome {
-                        return how;
+                        return (how, j.answered == Some(true));
                     }
                 }
                 // the server started again and knows no such job
-                Err(CoreError::Server { status: 404, .. }) => return Outcome::Unsure,
+                Err(CoreError::Server { status: 404, .. }) => return (Outcome::Unsure, false),
                 Err(_) => {}
             }
             cx.background_executor().timer(Duration::from_millis(delay)).await;
         }
-        Outcome::Unsure
+        (Outcome::Unsure, false)
+    }
+
+    fn finish_message(&mut self, id: &str, how: Outcome, answered: bool, cx: &mut Context<Self>) {
+        if answered && matches!(how, Outcome::Done) {
+            self.page.settled_elsewhere(id);
+        }
+        self.was_sent(id, how, cx);
     }
 
     fn was_sent(&mut self, id: &str, how: Outcome, cx: &mut Context<Self>) {
@@ -3361,6 +3369,20 @@ mod tests {
             assert_eq!(p.calm, CALM_LOOKS);
             assert!(!p.reading);
             assert!(!p.page.can_send());
+        });
+    }
+
+    #[gpui::test]
+    fn answered_card_needs_no_transcript_echo(cx: &mut TestAppContext) {
+        let p = page(true, "idle", cx);
+        p.update(cx, |p, cx| {
+            p.typed = "Work".into();
+            p.send(cx);
+            let id = p.page.out()[0].id.clone();
+            let job: sb_core::api::ApiJob = serde_json::from_str(r#"{"state":"done","answered":true}"#).unwrap();
+            p.finish_message(&id, talk::job_outcome(&job).unwrap(), job.answered == Some(true), cx);
+            assert!(p.page.out().is_empty());
+            assert!(!p.mine.contains(&id));
         });
     }
 

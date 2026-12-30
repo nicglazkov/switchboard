@@ -11,6 +11,10 @@ def source(path):
 
 
 class DisplayWords(unittest.TestCase):
+    def test_home_diagnostics_use_computer(self):
+        self.assertIn("computer inventory failed:", source("server/features.py"))
+        self.assertIn("no computer's tools are touched", source("server/library.py"))
+
     def test_waiting_is_distinct_from_answering_or_waking(self):
         for path in ('native/crates/sb-desktop/src/chatpage.rs',):
             with self.subTest(path=path):

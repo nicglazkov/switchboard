@@ -414,7 +414,9 @@ fn a_phone_pairs_with_a_link_and_reaches_the_server_through_its_own_port() {
     assert_eq!(phone.status().state, LinkState::Stopped);
     assert_eq!(phone.device_id().len(), 64);
 
-    let info = phone.pair_at(&home.link(), "  Sam's iPhone ", home.addrs()).expect("pairing");
+    let mut link = PairLink::parse(&home.link()).unwrap();
+    link.name = sb_core::keys::invitation_label(home.addrs());
+    let info = phone.pair(link.to_string(), "  Sam's iPhone ".into()).expect("pairing");
     assert_eq!(info, HomeInfo { id: home.key_id.to_string(), name: "Studio".into(), relay: None });
     let listed = home.paired.list();
     assert_eq!(listed.len(), 1);
@@ -878,7 +880,9 @@ fn what_cannot_work_is_said_before_anything_is_sent() {
     {
         assert_eq!(says(p.pair("ABCD-EFGH".into(), "x".into())), words::NEEDS_LINK);
         let link = PairLink::new(DeviceKey::generate().id(), None, "Studio").to_string();
-        assert_eq!(says(p.pair(link, "x".into())), words::NEEDS_ADDRESS);
+        assert!(
+            matches!(p.pair(link, "x".into()), Err(LinkError::Unreachable { text }) if text == words::NEEDS_ADDRESS)
+        );
     }
     // nobody at the address
     let link = PairLink::new(DeviceKey::generate().id(), None, "Studio").to_string();

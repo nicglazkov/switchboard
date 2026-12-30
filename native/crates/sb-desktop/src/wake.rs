@@ -11,6 +11,12 @@
 //! callback asked for, and when the window is in front and on screen and the callback has not come for a second, it
 //! nudges the same way. Past three seconds it logs the window's state and samples the app once, so the next freeze
 //! says what stopped.
+//!
+//! A nudge is only for a window whose frames have stopped. In displayLayer: GPUI switches the layer to presenting with
+//! Core Animation's transaction and back. When that happens while ordinary frames are on their way to the screen, macOS can
+//! keep the old picture up and drop every later frame, though GPUI goes on drawing (seen on a real Mac: the main thread
+//! waits a second for the layer, then the picture stays old for half a minute). So a window that comes back is asked for
+//! an ordinary frame first, and nudged only when none has come after `PATIENCE`.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -21,6 +27,10 @@ use gpui::{App, Subscription, Window};
 
 /// After the first nudge, again at these delays: the screen can take a few seconds to come back after a wake.
 const AGAIN: [u64; 3] = [800, 2500, 6000];
+
+/// An ordinary frame asked for and not come for this long: the display link is off, so no frame is on its way that a
+/// nudge could get in front of.
+const PATIENCE: Duration = Duration::from_millis(250);
 
 /// How often the frame watchdog looks.
 const TICK: Duration = Duration::from_millis(500);
@@ -419,26 +429,42 @@ pub fn drawing(window: &Window) -> bool {
     can_draw(window.visibility().is_visible(), || on_screen(window) || covered_in_use(window))
 }
 
-/// Nudges now and a few more times over the next seconds.
+/// Draws the window now and a few more times over the next seconds: by an ordinary frame when they come, else by a
+/// nudge.
 pub fn soon(window: &mut Window, cx: &mut App) {
-    nudge(window);
     window
         .spawn(cx, async move |cx| {
             let mut slept = 0;
-            for at in AGAIN {
-                cx.background_executor().timer(Duration::from_millis(at - slept)).await;
-                slept = at;
-                if !cx
-                    .update(|window, _| {
-                        if !drawing(window) {
-                            return false;
-                        }
-                        nudge(window);
-                        true
-                    })
-                    .unwrap_or(false)
-                {
+            for at in std::iter::once(0).chain(AGAIN) {
+                cx.background_executor().timer(Duration::from_millis(at.saturating_sub(slept))).await;
+                slept = slept.max(at);
+                let came = Rc::new(Cell::new(false));
+                let asked = cx.update(|window, _| {
+                    if at > 0 && !drawing(window) {
+                        return false;
+                    }
+                    let came = came.clone();
+                    window.refresh();
+                    window.on_next_frame(move |_, _| came.set(true));
+                    true
+                });
+                if !asked.unwrap_or(false) {
                     break;
+                }
+                loop {
+                    let asked_at = Instant::now();
+                    cx.background_executor().timer(PATIENCE).await;
+                    slept += PATIENCE.as_millis() as u64;
+                    if came.get() {
+                        break;
+                    }
+                    // This look came late: the main thread was busy, and the frame may be next in its queue. Wait again.
+                    if asked_at.elapsed() < PATIENCE * 2 {
+                        #[cfg(test)]
+                        tests::NUDGED.with(|n| n.set(n.get() + 1));
+                        let _ = cx.update(|window, _| nudge(window));
+                        break;
+                    }
                 }
             }
         })
@@ -697,6 +723,46 @@ pub fn input_log() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Nudges `soon` has given.
+        pub(super) static NUDGED: Cell<u32> = const { Cell::new(0) };
+    }
+
+    struct Empty;
+    impl gpui::Render for Empty {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+            gpui::div()
+        }
+    }
+
+    /// Ten seconds after the window came back, with ordinary frames coming or not: the nudges it got.
+    fn nudges_after_coming_back(frames: bool, cx: &mut gpui::TestAppContext) -> u32 {
+        NUDGED.with(|n| n.set(0));
+        let w = cx.add_window(|_, _| Empty);
+        w.update(cx, |_, window, cx| soon(window, cx)).unwrap();
+        assert_eq!(NUDGED.with(Cell::get), 0, "a nudge before an ordinary frame had its chance");
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if frames {
+                w.update(cx, |_, window, cx| window.simulate_next_frame(cx)).unwrap();
+            }
+            cx.executor().advance_clock(ms(50));
+        }
+        cx.run_until_parked();
+        NUDGED.with(Cell::get)
+    }
+
+    /// A nudge while ordinary frames are on their way to the screen can leave the old picture up for good.
+    #[gpui::test]
+    fn a_window_that_comes_back_drawing_is_never_nudged(cx: &mut gpui::TestAppContext) {
+        assert_eq!(nudges_after_coming_back(true, cx), 0);
+    }
+
+    #[gpui::test]
+    fn a_window_that_comes_back_without_frames_is_nudged_each_time(cx: &mut gpui::TestAppContext) {
+        assert_eq!(nudges_after_coming_back(false, cx), 4);
+    }
 
     #[test]
     fn a_visible_window_on_either_report_keeps_drawing() {

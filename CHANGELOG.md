@@ -3,6 +3,72 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.58 (2026-12-29)
+
+### Added
+
+- New: If the home server on this computer isn’t running, the app has a button that starts it.
+- New: Claude Code and Codex can be installed and signed in to from New chat.
+- New: The home computer’s helper updates from the app, without a command.
+- New: On a Mac, Settings > Server can bring the home server up to the app’s version.
+- New: On a Mac, removing Switchboard asks whether to remove the app and the home server, or just the app.
+
+### Changed
+
+- iPhone: Scanning the code is enough to connect on your own network. You no longer type an address.
+- A new home server starts when you log in to the computer. You can turn that off in Settings.
+- The first time you open the app, it shows a welcome instead of a network error.
+- The installer opens the app when it’s done.
+- The question about your Claude folder waits until setup is finished.
+
+### Fixed
+
+- A message to a Claude chat that is awake goes into the running chat. Before, each one restarted Claude, and the Claude app announced a new session every time.
+- A message reaches a Claude chat while background agents run in it. Before, it waited until all of them were done.
+- A draft in the chat’s terminal no longer holds up a message. Claude puts the draft away and brings it back afterwards.
+- When a message does have to wait, for example for a permission prompt, the app says what for.
+- iPhone: A chat keeps its place, title and buttons while a message wakes it, and your message shows once.
+- iPhone: The newest text stays above the keyboard, in the chat and in the terminal.
+- iPhone: A photo you sent shows as a picture instead of a file path.
+- A chat stops saying Working once Claude has answered.
+- iPhone: After a message wakes a Claude chat, the phone shows the new reply instead of staying on the old copy.
+- iPhone: The app no longer closes by itself right after it connects to a home computer.
+- A message you write while the home computer is away stays where you typed it.
+- Windows: A new terminal finds Claude Code and Codex right after they were installed.
+- Windows: Removing the home server in PowerShell asks first and keeps the app.
+- A computer keeps its theme and terminal settings when it becomes the home computer.
+- Windows: Opening Switchboard while it runs brings its window to the front.
+
+## 0.9.57 (2026-12-29)
+
+### Added
+
+- New: A Windows PC can be the home computer, set up straight from the app. The download is larger, because the server comes with it.
+- New: A second Mac joins from the app itself, without a command.
+
+### Changed
+
+- Switchboard uses much less processor time on your computers while chats are open.
+- When Claude Code isn’t set up yet on a computer, the app says exactly what to do there and keeps the text you typed.
+- iPhone: Every tap shows right away that it was heard, also while the home computer is slow or away.
+- iPhone: Settings pages stay readable and scrollable while a change is being saved.
+- iPhone: A link opened without a connection waits up to a minute and says so.
+
+### Fixed
+
+- Messages to one chat no longer wait on each other in a circle.
+- A chat you stopped stays stopped.
+- A chat no longer stays on Working after an API error that has no stop reason.
+- iPhone: Messages and photos you send while the home computer restarts now arrive.
+- iPhone: The caption stays visible while a photo uploads.
+- Windows: Ctrl+C works in a terminal on this computer again. Sometimes it did nothing.
+- A message sent to a chat that has since restarted now reaches it instead of failing.
+- iPhone: Large text no longer cuts off chat titles, folder paths, schedules or the buttons under a chat.
+- iPhone: A name you typed is still there if saving it fails.
+- iPhone: Tapping a widget opens the page it shows.
+- The account menu in New chat follows its button when the window changes size.
+- An answered question no longer also shows as a message being sent.
+
 ## 0.9.56 (2026-12-29)
 
 ### Added

@@ -8,8 +8,8 @@
 //! A saved address that does not answer: the address field as before, and Search again.
 //!
 //! With a node on this computer that can join a home with a code (sb_core::keys), the first run asks for the code
-//! instead: "Join your home computer", with the address flow under Advanced as "Connect by address". Without such a
-//! node none of that shows and the screens are the ones above.
+//! instead: "Join your home computer", with the address flow under Advanced as "Connect by address". A packaged desktop can install
+//! its own helper on Connect, before sending the invitation through the same control API.
 //!
 //! All but the saved address's card are the strip under setup's picture (setupscene.rs).
 
@@ -76,14 +76,55 @@ const JOIN_BTN: f32 = 118.;
 /// then the usual "Can't reach Switchboard" takes over, with what the node says is wrong.
 const JOINED_SHOWS: Duration = Duration::from_secs(8);
 
-/// Whether the empty board asks for a code. Only with a node on this computer that can join a home and has not:
-/// at once on the first run, and when asked for ("Join with a code") once an address is saved. A join that is
-/// going, or just worked, keeps its screen. With no node, or one from before keys, never.
+fn bundled_join(first: bool, keys: &Keys) -> bool {
+    first && cfg!(any(target_os = "macos", windows_kit)) && keys.node.is_none() && keys.server.is_none()
+}
+
+// Start the packaged helper only after Connect. No pairing material goes into a command line or installer.
+fn prepare_join(node: &dyn keys::NodeControl) -> Result<(), keys::NodeError> {
+    use sb_core::{hostsetup::Kit, keys::NodeError, quiet};
+    match node.status() {
+        Ok(_) => return Ok(()),
+        Err(NodeError::Absent) => {}
+        Err(e) => return Err(e),
+    }
+    let missing = || NodeError::Bad("Reinstall the desktop app to get the connection helper.".into());
+    let kit = Kit::find().ok_or_else(missing)?;
+    let (mut agent, program) = if cfg!(windows) {
+        let mut cmd = quiet::command("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(kit.root.join("scripts/install/install-agent.ps1"))
+            .arg("-Bundled");
+        (cmd, "switchboard-node.exe")
+    } else {
+        let mut cmd = quiet::command("/bin/bash");
+        cmd.arg(kit.root.join("scripts/install/install-agent.sh")).arg("--bundled");
+        (cmd, "switchboard-node-mac")
+    };
+    let program = kit.root.join("native/dist").join(program);
+    if !program.is_file() {
+        return Err(missing());
+    }
+    if !agent.output().is_ok_and(|o| o.status.success()) {
+        return Err(NodeError::Bad("Couldn't install the chat helper. Reinstall Switchboard and try again.".into()));
+    }
+    if !quiet::command(program).arg("prepare-join").output().is_ok_and(|o| o.status.success()) {
+        return Err(NodeError::Bad("Couldn't start the link at sign-in. Restart this computer and try again.".into()));
+    }
+    for _ in 0..40 {
+        std::thread::sleep(keys::HOME_HERE_PAUSE);
+        if node.status().is_ok() {
+            return Ok(());
+        }
+    }
+    Err(NodeError::Absent)
+}
+
 pub fn show_join(first: bool, keys: &Keys, asked: bool, step: &JoinStep) -> bool {
     if matches!(step, JoinStep::Joining | JoinStep::Joined(_)) {
         return true;
     }
-    keys.offer_join() && (first || asked)
+    bundled_join(first, keys) || (keys.offer_join() && (first || asked))
 }
 
 /// How many characters of the code are in the field: that many buoys are lit. A pasted link has the whole code, and
@@ -292,7 +333,7 @@ impl BoardView {
         });
         let adv = self.adv_open;
         let mut buttons = vec![];
-        if first {
+        if first && !busy && !done {
             let adv_btn = ui::ghost(&t, "join-adv", None, None)
                 .h(crate::ui::font(36.))
                 .px(px(10.))
@@ -311,7 +352,7 @@ impl BoardView {
             let home = side_btn(&t, "join-run-here", "Set up this home computer")
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_here(cx)));
             buttons.push(home.into_any_element());
-        } else if !done {
+        } else if !first && !done {
             let back = side_btn(&t, "join-back", "Back to the saved address").on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
                     this.join_view = false;
@@ -330,14 +371,21 @@ impl BoardView {
             .child(div().w_full().flex().flex_wrap().items_center().gap(px(8.)).child(field).child(join))
             .children(said)
             .when(self.join.needs_address(), |d| d.child(self.join_address(c, busy || done)))
-            .when(first && adv, |d| d.child(self.by_address(c)));
+            .when(first && adv && !busy && !done, |d| d.child(self.by_address(c)));
         self.first_screen(
             c,
             Strip {
-                title: "Connect to your home computer".into(),
-                sub: "On your home computer, open Settings > Devices > Add a device. Enter the code here or paste the \
-                      link."
-                    .into(),
+                title: if first && c.app.settings.home_removed {
+                    "There is no home on this computer now"
+                } else if first {
+                    "Welcome to Switchboard"
+                } else {
+                    "Connect to your home computer"
+                }.into(),
+                sub:
+                    "Set up this computer or enter a code from Settings > Devices > Add a device on your home computer. \
+                      Connect sets up the chat helper and starts the link at sign-in."
+                        .into(),
                 body: Some(body.into_any_element()),
                 buttons,
                 ..Default::default()
@@ -513,11 +561,16 @@ impl BoardView {
         }
         // (the last try said this computer has another home, and the button said Replace)
         let replace = self.join.replaces();
-        let node = self.app.read(cx).node.clone();
+        let app = self.app.read(cx);
+        let prepare = bundled_join(app.core.needs_server(), &app.keys);
+        let node = app.node.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
+                    if prepare {
+                        prepare_join(&*node)?;
+                    }
                     let name = keys::this_computer();
                     // Paired: the node says which port on this computer it carries home on.
                     keys::join_home(
@@ -578,9 +631,9 @@ impl BoardView {
 
     /// "Run the server on this computer": the guided setup, or the guide when this copy has no server in it.
     fn run_here(&mut self, cx: &mut Context<Self>) {
-        // A copy of the app without the server in it (Windows, a bare Linux binary) can't set one up: the
+        // A copy of the app without the server in it (such as a bare Linux binary) can't set one up: the
         // guide says how, instead of three steps that end in "this copy doesn't include the server".
-        if self.find_shot || sb_core::hostsetup::Kit::find().is_some() {
+        if self.find_shot || cfg!(windows_kit) || sb_core::hostsetup::Kit::find().is_some() {
             self.open_setup(cx)
         } else {
             crate::state::open_link(cx, &guide())
@@ -624,6 +677,7 @@ impl BoardView {
         let t = c.t;
         let cx = c.cx;
         let show = match self.search_result() {
+            Show::Idle | Show::Searching(_) | Show::Error(_) if first && self.quiet_search => Show::None,
             Show::Idle => Show::Searching(Vec::new()),
             s => s,
         };
@@ -689,6 +743,10 @@ impl BoardView {
             }
             Show::None | Show::Error(_) | Show::Idle => {
                 let (title, sub) = match self.find.show() {
+                    _ if first && self.quiet_search => (
+                        "Welcome to Switchboard".into(),
+                        "Set up this computer or connect to an existing home computer.".into(),
+                    ),
                     Show::Error(e) => (
                         "Switchboard couldn't search this network".to_string(),
                         format!(
@@ -865,6 +923,7 @@ impl BoardView {
 
     /// Starts a search (again).
     pub fn start_search(&mut self, cx: &mut Context<Self>) {
+        self.quiet_search = false;
         let run = self.find.start();
         self.joining = None;
         self.type_open = false;
@@ -897,7 +956,10 @@ impl BoardView {
     // Back or a manual connection can retire the search while answers are still arriving.
     fn auto_connecting(&self, cx: &gpui::App) -> bool {
         let app = self.app.read(cx);
-        self.setup.is_none() && !app.keys.offer_join() && (self.find_view || app.core.needs_server())
+        self.setup.is_none()
+            && !app.keys.offer_join()
+            && !bundled_join(app.core.needs_server(), &app.keys)
+            && (self.find_view || app.core.needs_server())
     }
 
     fn heard(&mut self, run: u64, h: Heard, cx: &mut Context<Self>) {
@@ -964,6 +1026,7 @@ impl BoardView {
     pub fn search_if_first(&mut self, cx: &mut Context<Self>) {
         if !self.find.started() && self.app.read(cx).core.needs_server() {
             self.start_search(cx);
+            self.quiet_search = true;
         }
     }
 
@@ -1159,6 +1222,7 @@ mod tests {
             assert!(v.find.started() && !v.find.searching());
             let names: Vec<_> = v.find.found().iter().map(|f| f.name.as_str()).collect();
             assert_eq!(names, ["studio", "tower"]);
+            assert!(v.quiet_search);
         })
         .unwrap();
     }
@@ -1185,13 +1249,14 @@ mod tests {
     }
 
     #[test]
-    fn without_a_node_that_can_join_the_empty_board_is_what_it_was() {
+    fn only_fresh_packaged_desktops_offer_to_install_a_missing_node() {
         let idle = JoinStep::Idle;
-        // No node on this computer, whatever the server says: the search, then the address, as always.
+        // An existing server or saved address keeps the normal search and address flow.
         for server in [None, Some(Mode::Off), Some(Mode::Both), Some(Mode::Only)] {
             let k = Keys { server: server.map(|keys| Readiness { keys, ..Default::default() }), node: None };
             for (first, asked) in [(true, false), (true, true), (false, false), (false, true)] {
-                assert!(!show_join(first, &k, asked, &idle), "{server:?} first {first} asked {asked}");
+                let bundled = first && server.is_none() && cfg!(any(target_os = "macos", windows_kit));
+                assert_eq!(show_join(first, &k, asked, &idle), bundled);
             }
         }
         // A node from before keys, or with keys off.

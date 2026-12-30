@@ -397,8 +397,10 @@ ALREADY = {OFF: 'Keys are already off.', BOTH: 'Keys are already on.', ONLY: 'Th
 def _ask(url, timeout=5):
     """The JSON at `url` on this computer, never through a proxy. OSError when nothing answers."""
     import urllib.request
+    import releases as releases_mod
     try:
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=timeout) as r:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                               urllib.request.HTTPSHandler(context=releases_mod.context())).open(url, timeout=timeout) as r:
             v = json.loads(r.read(2_000_000))
     except ValueError:
         raise OSError('its answer could not be read')

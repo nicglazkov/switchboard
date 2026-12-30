@@ -24,7 +24,10 @@ def changed(base):
     names = set(paths.decode('utf-8', 'surrogateescape').split('\0')) - {''}
     if TABLE in names:
         diff = git('diff', '--no-ext-diff', '--unified=0', commit, '--', TABLE)
-        if not any(line.startswith((b'+|', b'-|')) for line in diff.splitlines()):
+        # Editing only a heading or alignment markers does not document a feature.
+        rows = (line[2:].split(b'|', 1)[0].strip() for line in diff.splitlines()
+                if line.startswith((b'+|', b'-|')))
+        if not any(name != b'Feature' and name.strip(b'-: ') for name in rows):
             names.remove(TABLE)
     return names
 
