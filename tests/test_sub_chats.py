@@ -36,6 +36,7 @@ class Three(Box):
         self.accounts = [{'id': 'openai', 'name': 'Work', 'agent': 'codex', 'signed_in': True, 'models': [{'id': 'gpt-5.5-codex'}]}]
         self.reports, self.started, self.agy, self.setup = {}, {}, {}, {}
         self.lifts = ([], '')  # what the person's own Antigravity settings allow (agy_lifts)
+        self.box, self.work = [{'delivery': 'sent'}], {}  # what typing into a chat answers, in turn; what runs in one
         self.rules, self.there, self.outside = [], None, set()  # the parent's rules, those of another place (None: the same), folders outside
 
     def __call__(self, target, req, timeout):
@@ -81,7 +82,10 @@ class Three(Box):
         if v == 'asks':
             return {'ok': True, 'sid': req['sid'], 'asks': [], 'can': False, 'why': None, 'past': []}
         if v == 'busy':
-            return {'ok': True, 'live': False, 'summary': ''}
+            return dict({'ok': True, 'live': False, 'summary': ''}, **self.work.get(req['sid'], {}))
+        if v == 'busy_send':
+            said = self.box.pop(0) if len(self.box) > 1 else self.box[0]
+            return dict({'ok': True}, **said)
         if v == 'report':
             return dict({'ok': True, 'text': '', 'at': None}, **self.reports.get(req['sid'], {}))
         return {'ok': True}
@@ -1615,6 +1619,47 @@ class TellTest(Base):
         self.app.fleet.poll()
         r = self.tell(did, 'Run pytest instead')
         self.assertEqual(r['state'], 'working')
+
+    def typed(self):
+        return [r['text'] for _, r in self.f.calls if r['verb'] == 'busy_send']
+
+    def test_a_message_goes_into_a_sub_chat_that_works(self):
+        self.make()
+        did, sid = self.child()
+        for features in (['busy_send'], ['idle_send']):  # an older helper, which may have to wait or end the reply
+            self.f.features = FEATURES + features
+            self.app.fleet.poll()
+            self.assertIn('still working', self.no(409, self.tell, did))
+        self.f.features = FEATURES + ['busy_send', 'idle_send']
+        self.app.fleet.poll()
+        self.f.work[sid] = {'live': True, 'replying': True}
+        for text in ('Use blue', 'And test it'):
+            self.assertEqual(self.tell(did, text)['state'], 'working')
+            self.until(did, 'working')
+        self.assertEqual(self.typed(), [subchats.SAID.format(text=x) for x in ('Use blue', 'And test it')])
+        self.assertFalse([r for r in self.sent() if r.get('sid') == sid])
+        self.f.chat(sid).update(asks=[{'id': 'q1'}], status='waiting')
+        self.app.fleet.poll()
+        self.assertFalse(self.app.feat.subs._takes_now('desk', sid))
+
+    def test_a_message_that_did_not_arrive_keeps_its_words_and_the_work(self):
+        self.make()
+        self.f.features = FEATURES + ['busy_send', 'idle_send']
+        did, sid = self.child()
+        self.app.fleet.poll()
+        self.f.box = [{'delivery': 'what'}]  # nobody knows whether it went in
+        self.f.work[sid] = {'live': True, 'replying': True}
+        self.tell(did, 'Use blue')
+        until(lambda: self.app.feat.dispatch.d[did].get('undelivered'))
+        r = self.check(did)
+        self.assertEqual(r['state'], 'working')
+        self.assertIn('Your last message did not arrive. It may have arrived.', r['note'])
+        self.assertIn('Use blue', r['note'])
+        self.assertIn('Nobody knows', self.no(409, self.tell, did, 'Use blue'))
+        self.f.box = [{'delivery': 'sent'}]
+        self.tell(did, 'Something else')
+        self.until(did, 'working')
+        self.assertNotIn('did not arrive', self.check(did).get('note') or '')
 
     def test_one_that_was_refused_can_be_sent_again(self):
         self.make()

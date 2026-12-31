@@ -547,6 +547,8 @@ class StillTest(JobBase):
         r = self.sb.rpc(dict(req, still=hit - 1), NOW, agents=[a])
         self.assertIn(self.sb.WENT_ON, r['error'])
         self.assertEqual(self.sb.WENT_ON, carryon.WENT_ON)
+        r = self.sb.rpc(dict(verb='busy_send', sid=SID_A, text='Carry on.', still=hit - 1), NOW, agents=[a])  # nor typed into it
+        self.assertIn(self.sb.WENT_ON, r['error'])
         self.assertTrue(self.sb.rpc(dict(req, agreed=True), NOW, agents=[a])['ok'])
         with mock.patch.object(self.sb, 'claude_agents', lambda: [a]):
             self.drain()

@@ -119,6 +119,12 @@ const JOB_LOOKS: u32 = 150;
 /// A message typed into the terminal is in the chat's file a moment later. A hook of the person's own can take longer.
 const TYPED_LOOKS: u32 = 25;
 const TYPED_EVERY: Duration = Duration::from_millis(600);
+/// All those looks together, also when the home computer takes the calls and answers none.
+const TYPED_FOR: Duration = Duration::from_secs(20);
+/// One question about a message's job.
+const JOB_ANSWER: Duration = Duration::from_secs(15);
+/// From here on a message whose request got no answer says so. The request itself goes on.
+const QUIET_AFTER: Duration = Duration::from_secs(15);
 const COLUMN: f32 = 760.;
 /// Said over a box with more than is written down (typed.rs), as soon as it has.
 const TOO_LONG: &str = "This draft is too long to save. Copy it somewhere safe before quitting Switchboard.";
@@ -262,6 +268,8 @@ pub struct ChatPage {
     finding: Finding,
     /// Ids this page sent or took over. Another window may have the same chat open and wait for others.
     mine: HashSet<String>,
+    /// Messages the home computer hasn't answered for a while.
+    unheard: HashSet<String>,
     checked_receipts: HashSet<String>,
     looks: u32,
     calm: u32,
@@ -353,6 +361,7 @@ impl ChatPage {
             to_end: true,
             hidden: false,
             mine: HashSet::new(),
+            unheard: HashSet::new(),
             checked_receipts: HashSet::new(),
             looks: 0,
             calm: 0,
@@ -544,6 +553,32 @@ impl ChatPage {
         None
     }
 
+    /// What a call says, or None once it took too long. A server that hangs can hold one for over a minute.
+    async fn within<T>(most: Duration, call: impl Future<Output = T>, cx: &gpui::AsyncApp) -> Option<T> {
+        let late = cx.background_executor().timer(most);
+        smol::future::or(async { Some(call.await) }, async {
+            late.await;
+            None
+        })
+        .await
+    }
+
+    /// What a call says, however long it takes. `late` runs once when it took this long.
+    async fn said_late<T>(
+        most: Duration,
+        call: impl Future<Output = T>,
+        late: impl FnOnce(),
+        cx: &gpui::AsyncApp,
+    ) -> T {
+        let timer = cx.background_executor().timer(most);
+        let word = async {
+            timer.await;
+            late();
+            std::future::pending().await
+        };
+        smol::future::or(call, word).await
+    }
+
     /// Whether a message typed into the terminal got into the chat. Reads only: nothing is ever typed again.
     #[allow(clippy::too_many_arguments)]
     async fn arrived(
@@ -557,13 +592,18 @@ impl ChatPage {
         cx: &mut gpui::AsyncApp,
     ) -> Outcome {
         let mut left = looks;
+        let began = cx.background_executor().now();
         while left > 0 {
+            let time = TYPED_FOR.saturating_sub(cx.background_executor().now().saturating_duration_since(began));
+            if time.is_zero() {
+                break;
+            }
             if !app.update(cx, |a, _| a.chat_home() == home) {
                 return Outcome::Unsure;
             }
             let (c, m, s, after) = (core.clone(), machine.clone(), sid.clone(), find.after);
-            let read = cx.background_executor().spawn(async move { Self::read_on(&c, &m, &s, Some(after)) }).await;
-            if let Ok(t) = read {
+            let read = cx.background_executor().spawn(async move { Self::read_on(&c, &m, &s, Some(after)) });
+            if let Some(Ok(t)) = Self::within(time, read, cx).await {
                 match find.look(&t) {
                     Some(true) => return Outcome::Done,
                     Some(false) if t.newer == Some(true) && t.end > after => continue,
@@ -1525,14 +1565,22 @@ impl ChatPage {
                 // A changed home must not inherit a retry, even if it uses the same local tunnel address.
                 Ok(()) if !app.update(cx, |a, _| a.chat_home() == home) => Err(CoreError::Unreachable),
                 Ok(()) => {
-                    cx.background_executor()
-                        .spawn(async move {
-                            match reply {
-                                Some((qid, answer)) => c.answer_request(&m, &sid, &qid, &answer).map(|_| None),
-                                None => c.message(&m, &sid, &s.text, &s.id),
+                    let call = cx.background_executor().spawn(async move {
+                        match reply {
+                            Some((qid, answer)) => c.answer_request(&m, &sid, &qid, &answer).map(|_| None),
+                            None => c.message(&m, &sid, &s.text, &s.id),
+                        }
+                    });
+                    let quiet = |on: bool, cx: &mut gpui::AsyncApp| {
+                        let _ = this.update(cx, |p, cx| {
+                            if if on { p.unheard.insert(id.clone()) } else { p.unheard.remove(&id) } {
+                                cx.notify();
                             }
-                        })
-                        .await
+                        });
+                    };
+                    let res = Self::said_late(QUIET_AFTER, call, || quiet(true, &mut cx.clone()), cx).await;
+                    quiet(false, cx);
+                    res
                 }
             };
             drop(posted);
@@ -1563,19 +1611,23 @@ impl ChatPage {
         // A guarded message can spend 15 minutes waiting for its chat.
         let (looks, delay) = if waiting { (192, 5000) } else { (JOB_LOOKS, 800) };
         let mut misses = 0;
-        while misses < looks {
+        let mut heard = cx.background_executor().now();
+        let silent = Duration::from_millis(delay * u64::from(looks));
+        while misses < looks && cx.background_executor().now().saturating_duration_since(heard) < silent {
             misses += 1;
             if !app.update(cx, |a, _| a.chat_home() == home) {
                 return (Outcome::Unsure, false);
             }
             let (c, id) = (core.clone(), job.clone());
-            match cx.background_executor().spawn(async move { c.poll_job(&id) }).await {
+            let poll = cx.background_executor().spawn(async move { c.poll_job(&id) });
+            match Self::within(JOB_ANSWER, poll, cx).await.unwrap_or(Err(CoreError::Timeout)) {
                 Ok(j) => {
                     if !app.update(cx, |a, _| a.chat_home() == home) {
                         return (Outcome::Unsure, false);
                     }
                     if matches!(j.state.as_deref(), Some("running" | "queued")) {
                         misses = 0;
+                        heard = cx.background_executor().now();
                     }
                     let outcome = if waiting { talk::waiting_job_outcome(&j) } else { talk::job_outcome(&j) };
                     if let Some(how) = outcome {
@@ -2224,6 +2276,9 @@ impl ChatPage {
     fn on_its_way(&self, t: &Theme, s: &talk::Sending, cx: &Context<Self>) -> Div {
         let active = self.app.read(cx).delivering.contains(&s.id);
         let word = match s.state {
+            SendState::Going | SendState::Unsure if active && self.unheard.contains(&s.id) => {
+                "Your home computer isn't answering. Still trying to send this."
+            }
             SendState::Unsure if active => "Sending",
             SendState::Going if s.id.starts_with("wait-") => "Queued for idle",
             SendState::Going => "Sending",
@@ -3036,6 +3091,42 @@ pub(crate) mod tests {
     thread_local! {
         /// Stands for the chat's file when a test types into its terminal.
         pub(crate) static READS: RefCell<Option<Reads>> = const { RefCell::new(None) };
+    }
+
+    #[gpui::test]
+    fn a_call_that_never_answers_is_given_up(cx: &mut TestAppContext) {
+        let ask = |cx: &mut TestAppContext| {
+            cx.spawn(|cx| async move { ChatPage::within(TYPED_FOR, std::future::pending::<()>(), &cx).await })
+        };
+        let hung = ask(cx);
+        cx.executor().advance_clock(TYPED_FOR - Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(!hung.is_ready());
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(hung.is_ready());
+        let quick = cx.spawn(|cx| async move { ChatPage::within(TYPED_FOR, async { 7 }, &cx).await });
+        cx.run_until_parked();
+        assert!(quick.is_ready());
+    }
+
+    #[gpui::test]
+    fn a_request_without_an_answer_says_so_once_and_goes_on(cx: &mut TestAppContext) {
+        let (answer, call) = smol::channel::bounded::<u8>(1);
+        let told = std::rc::Rc::new(std::cell::Cell::new(0));
+        let t = told.clone();
+        let sent = cx.spawn(|cx| async move {
+            ChatPage::said_late(QUIET_AFTER, async move { call.recv().await }, || t.set(t.get() + 1), &cx).await
+        });
+        cx.executor().advance_clock(QUIET_AFTER - Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(told.get(), 0);
+        cx.executor().advance_clock(Duration::from_secs(40));
+        cx.run_until_parked();
+        assert!(told.get() == 1 && !sent.is_ready());
+        answer.try_send(7).unwrap();
+        cx.run_until_parked();
+        assert!(told.get() == 1 && sent.is_ready());
     }
 
     #[test]

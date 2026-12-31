@@ -1,11 +1,11 @@
 """Upward messages from sub-chats: tell_parent(text) and automatic delivery to the parent chat."""
-import json, time, unittest
+import json, threading, time, unittest
 from pathlib import Path
 from tempfile import mkdtemp
 from unittest import mock
 
 from tests.helpers import fresh_sb
-from tests.test_sub_chats import APP, Base, FROM, OTHER, Three, chat
+from tests.test_sub_chats import APP, Base, FEATURES, FROM, OTHER, Three, chat
 import server, subchats
 
 
@@ -48,6 +48,13 @@ class UpwardBase(Base):
                     t.cancel()
         super().tearDown()
 
+    def settle(self):
+        """A job is done a moment before its thread is. That thread may still lift a hold, or deliver by the clock from before."""
+        end = time.time() + 2
+        for t in threading.enumerate():
+            if getattr(getattr(t, '_target', None), '__name__', '') == '_drive':
+                t.join(max(0, end - time.time()))
+
     def flush(self, wait=subchats.UP_BATCH_S + 1.0):
         # Wait for any background _schedule_up timer submission to settle first
         for _ in range(200):
@@ -59,6 +66,7 @@ class UpwardBase(Base):
             if not submitting:
                 break
             time.sleep(0.01)
+        self.settle()
         self.app.fleet.poll()
         self.clk.step(wait)
         self.app.feat.subs.collect_up()
@@ -256,6 +264,7 @@ class UpwardDeliveryTest(UpwardBase):
         msgs = sent_messages(self.f, FROM)
         self.assertEqual(len(msgs), 1)
         self.assertIn('woke sleeping parent', msgs[0][1])
+        self.assertTrue(next(r for _, r in self.f.calls if r['verb'] == 'resume')['agreed'])  # nobody is there for the cold chat guard
         # Working parent (status='busy') is NOT interrupted while replying; gets update once idle
         did2, csid2 = self.spawn(name='Wait for reply', task='Another task')
         self.f.chat(FROM).update(status='busy')
@@ -269,6 +278,75 @@ class UpwardDeliveryTest(UpwardBase):
         msgs = sent_messages(self.f, FROM)
         self.assertEqual(len(msgs), 2)
         self.assertIn('waited until idle', msgs[1][1])
+
+    def typing(self):
+        self.f.features = FEATURES + ['busy_send', 'idle_send']
+        self.f.work[FROM] = {'live': True, 'replying': True}
+        return lambda: [r['text'] for _, r in self.f.calls if r['verb'] == 'busy_send' and r['sid'] == FROM]
+
+    def test_a_working_claude_parent_gets_the_report_during_its_reply(self):
+        typed = self.typing()
+        did, sid = self.spawn()
+        self.f.chat(FROM).update(status='waiting')  # a question is open there
+        self.f.chat(sid).update(status='idle')
+        self.f.reports[sid] = {'text': 'Result: mid reply.', 'at': self.clk(), 'open': False}
+        self.poll_all()
+        self.flush()
+        self.assertEqual((typed(), sent_messages(self.f)), ([], []))
+        self.f.chat(FROM).update(status='busy')
+        self.flush(0)
+        self.assertEqual((len(typed()), sent_messages(self.f)), (1, []))
+        self.assertIn('Result: mid reply.', typed()[0])
+        self.assertIn('Message from sub-chat', typed()[0])
+        self.flush(3600)
+        self.assertEqual(len(typed()), 1)
+
+    def test_a_working_codex_parent_gets_it_too_and_never_with_an_older_helper(self):
+        for new in (False, True):
+            with self.subTest(new=new):
+                self.f.features = FEATURES + ['busy_send', 'idle_send', *(['codex_send'] if new else [])]
+                parent = ('c1' if new else 'c0') * 4 + '-1111-2222-3333-444444444444'
+                self.f.rows['desk'].append(chat(parent, agent='codex', status='busy', account='openai',
+                                                now={'approval': 'never', 'sandbox': 'danger-full-access'}))
+                self.f.work[parent] = {'live': True, 'replying': True}
+                self.app.fleet.poll()
+                did, sid = self.spawn(sid=parent, name='Codex child', agent='codex', task='Check codex')
+                self.app.post('/api/subchats/tell_parent', {'from': {'machine': 'desk', 'sid': sid}, 'text': 'Half way'})
+                self.flush()
+                typed = [r['text'] for _, r in self.f.calls if r['verb'] == 'busy_send' and r['sid'] == parent]
+                self.assertEqual((len(typed), sent_messages(self.f, parent)), (int(new), []))
+
+    def test_a_parent_that_waits_in_check_reads_the_report_there(self):
+        typed = self.typing()
+        did, sid = self.spawn()
+        self.check(did)
+        self.f.chat(sid).update(status='idle')
+        self.f.reports[sid] = {'text': 'Result: read there.', 'at': self.clk(), 'open': False}
+        self.poll_all()
+        self.flush()
+        self.assertEqual(typed(), [])
+        self.assertIn('read there', self.check(did)['report'])
+        self.flush(3600)
+        self.assertEqual(typed(), [])
+
+    def test_the_sender_is_told_once_when_its_message_waits_long(self):
+        typed = self.typing()
+        did, sid = self.spawn()
+        d = self.app.feat.dispatch
+        with d.lock:
+            d.d[did].update(state='starting', job='late1', told=1, tell={'id': 'm-1', 'text': 'Use blue', 'at': self.clk()},
+                            before={'sid': d.d[did].pop('sid'), 'state': 'working'})
+        job = dict(kind='message', machine='desk', state='queued', step='waiting', wait_from=self.clk() - 60, note='A draft is in its box.')
+        self.app.jobs['late1'] = job
+        self.app.feat.subs.collect_up()
+        self.assertFalse(self.app.feat.subs.up_pending)
+        job['wait_from'] -= subchats.TELL_LATE
+        self.assertIn('has not arrived yet. A draft is in its box.', self.check(did)['note'])
+        self.clk.step(20)
+        for _ in range(3):
+            self.app.feat.subs.collect_up()
+        self.assertEqual([x['kind'] for x in self.app.feat.subs.up_pending], ['late'])
+        self.assertIn('A draft is in its box.', self.app.feat.subs.up_pending[0]['text'])
 
     def test_close_events_batch_into_one_message(self):
         did1, csid1 = self.spawn(name='Worker A', task='Task A')
@@ -395,6 +473,52 @@ class UpwardDeliveryTest(UpwardBase):
         self.f.chat(FROM).update(status='idle')
         self.flush()
         self.assertEqual(len(sent_messages(self.f, FROM)), before)
+
+    def unconfirmed(self, text='The build is green on both systems.'):
+        did, csid = self.spawn(name='Crash test')
+        self.f.chat(FROM).update(status='idle')
+        real = self.app._call
+
+        def call(name, req, *a, **kw):
+            r = real(name, req, *a, **kw)
+            if req.get('verb') == 'resume' and req.get('sid') == FROM and len(sent_messages(self.f, FROM)) == 1:
+                e = server.HttpError(502, 'desk did not answer (timed out)')
+                e.maybe_delivered = True
+                raise e
+            return r
+        self.app._call = call
+        self.app.post('/api/subchats/tell_parent', {'from': {'machine': 'desk', 'sid': csid}, 'text': text, 'id': 'tp-unsure123'})
+        self.flush()
+        self.assertEqual(len(sent_messages(self.f, FROM)), 1)
+        self.f.chat(FROM).update(status='idle')
+        return did, csid
+
+    def test_an_unclear_report_is_named_in_the_next_message_and_never_sent_again(self):
+        did, csid = self.unconfirmed()
+        self.flush()
+        self.assertEqual(len(sent_messages(self.f, FROM)), 1)  # it waits for the next one
+        self.app.post('/api/subchats/tell_parent', {'from': {'machine': 'desk', 'sid': csid}, 'text': 'Second finding', 'id': 'tp-second123'})
+        self.flush()
+        msgs = [t for _, t in sent_messages(self.f, FROM)]
+        self.assertEqual(len(msgs), 2)
+        self.assertIn('Second finding', msgs[1])
+        self.assertIn('could not confirm that it arrived', msgs[1])
+        self.assertIn('It began with: "The build is green', msgs[1])
+        self.f.chat(FROM).update(status='idle')
+        self.make(f=self.f, state=self.state, clock=self.clk)
+        self.f.chat(FROM).update(status='idle')
+        self.flush(3600)
+        self.assertEqual(len(sent_messages(self.f, FROM)), 2)
+
+    def test_word_of_an_unclear_report_goes_alone_after_a_minute(self):
+        self.unconfirmed()
+        self.flush(subchats.UP_UNSURE_S)
+        msgs = [t for _, t in sent_messages(self.f, FROM)]
+        self.assertEqual(len(msgs), 2)
+        self.assertIn('could not confirm that it arrived', msgs[1])
+        self.f.chat(FROM).update(status='idle')
+        self.flush(3600)
+        self.assertEqual(len(sent_messages(self.f, FROM)), 2)
 
     def test_loop_protection_caps_ping_pong_and_user_message_resets_it(self):
         did, csid = self.spawn(name='Chatty child')

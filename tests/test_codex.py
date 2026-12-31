@@ -511,6 +511,62 @@ class DefaultCodexTest(CodexBase):
         state = [f for f in flags if f.startswith('hooks.state=')]
         self.assertEqual(state, [f'hooks.state={{"{run}:stop:0:0"={{trusted_hash="sha256:0"}}}}'])
 
+    def test_a_hook_from_a_file_never_passes_for_one_of_the_run(self):
+        for win, run, files in ((True, 'C:\\<session-flags>\\config.toml', ('C:\\made-up\\.codex\\config.toml', 'C:\\p\\.codex\\hooks.json')),
+                                (False, '/<session-flags>/config.toml', ('/made-up/.codex/config.toml', '/p/.codex/hooks.json'))):
+            with self.subTest(windows=win), mock.patch.object(self.sb, 'IS_WIN', win):
+                cmd = self.sb._codex_hook_cmd('/x/sb.py', '/x/python3')
+                hook = lambda key, **kw: dict({'key': key, 'command': cmd, 'currentHash': 'sha256:1', 'trustStatus': 'untrusted',  # noqa: E731
+                                               'source': 'sessionFlags'}, **kw)
+                trusted = lambda h: list(self.sb._codex_untrusted({'data': [{'hooks': [h]}]}, cmd, run_only=True))  # noqa: E731
+                ours = f'{run}:session_start:0:0'
+                self.assertEqual(trusted(hook(ours)), [ours])
+                self.assertEqual(trusted(hook(ours, trustStatus='modified')), [ours])  # an older helper's command was trusted by the person
+                bad = [hook(f'{f}:stop:0:0', source=s) for f in files for s in ('user', 'project', 'sessionFlags')]
+                bad += [hook(ours, command=c) for c in (*self.LIKE_OURS, cmd + ' & calc', cmd + ' ', cmd.upper())]
+                bad += [hook(ours, source=s) for s in ('user', 'project', 'plugin', 'unknown', None)]
+                bad += [hook(k) for k in (f'{run}:stop:0:1', f'{run}:stop:1:0', f'{run}:stop:0:0:0:0', f'x{ours}', f'{ours}\n', f'D{ours[1:]}',
+                                          ours.replace('config.toml', 'hooks.json'), ours.replace('config.toml', 'p/config.toml'),
+                                          ours.replace('<session-flags>', 'session-flags'), f'{files[0]}/{ours}')]
+                for h in bad:
+                    self.assertEqual(trusted(h), [], h)
+        self.assertEqual(self.sb._codex_untrusted({'data': [{'hooks': [{'key': 7, 'command': 'x', 'currentHash': 'y', 'trustStatus': 'untrusted'}]}]}, 'x', True), {})
+
+    def test_an_update_on_windows_replaces_the_old_command_and_keeps_it_when_codex_cannot_be_asked(self):
+        home = self.tmp / 'added'
+        home.mkdir()
+        old = '"C:/a b/python.exe" -c "import sys; import os, runpy" "C:/a b/sb.py" codex-hook'
+        own = {'hooks': [{'type': 'command', 'command': 'my-hook'}]}
+        before = self.sb.codex_hooks_doc({'hooks': {'Stop': [own]}}, old)
+        path = home / 'hooks.json'
+        path.write_text(json.dumps(before))
+        FakeServer.calls.clear()
+        with mock.patch.object(self.sb, 'IS_WIN', True), mock.patch.object(self.sb, '_win_codex_check'), \
+                mock.patch.object(self.sb, 'any_account', return_value={'id': 'added', 'home': str(home), 'auth': 'api_key'}), \
+                mock.patch.object(self.sb, 'codex_is_own', return_value=False), mock.patch.object(self.sb, '_ready_account'):
+            cmd = self.sb._codex_hook_cmd()
+            start = lambda: self.sb._codex_launch_check({'account': 'added'}, NOW)  # noqa: E731
+            FakeServer.answers['hooks/list'] = RuntimeError('no')
+            start()  # the chat starts all the same, with the command that is trusted
+            self.assertEqual(json.loads(path.read_text()), before)
+            FakeServer.answers['hooks/list'] = hooks_list
+            start()
+            doc = json.loads(path.read_text())
+            self.assertEqual([h['command'] for g in doc['hooks']['Stop'] for h in g['hooks']], ['my-hook', cmd])
+            for ev in self.sb.CODEX_HOOK_EVENTS:
+                self.assertEqual(sum('codex-hook' in h['command'] for g in doc['hooks'][ev] for h in g['hooks']), 1, ev)
+            wrote = [p['edits'][0]['value'] for _, m, p in FakeServer.calls if m == 'config/batchWrite']
+            self.assertEqual((len(wrote), len(wrote[0])), (1, len(self.sb.CODEX_HOOK_EVENTS)))
+            self.assertFalse([k for k in wrote[0] if ':Stop:0:0' in k], 'the person\'s own hook')
+            FakeServer.calls.clear()
+            start()
+            self.assertEqual(FakeServer.calls, [], 'nothing left to do')
+            path.unlink()
+            FakeServer.answers['hooks/list'] = RuntimeError('no')
+            with self.assertRaises(ValueError):
+                start()
+            self.assertFalse(path.exists(), 'so the next chat tries again')
+
     @unittest.skipIf(os.name == 'nt', 'Codex chats run on macOS and Linux')
     def test_an_added_account_trusts_only_the_exact_hook_too(self):
         self.add()
@@ -3220,6 +3276,133 @@ class ServerCodexTest(unittest.TestCase):
         self.app.post('/api/accounts', {'op': 'add', 'machine': 'desk', 'name': 'Work', 'agent': 'codex'})
         sent = [r for r in self.m.calls if r['verb'] == 'account_add'][-1]
         self.assertEqual(sent['agent'], 'codex')
+
+
+class CodexSendTest(CodexBase):
+    """A message typed into a running chat's own box. The terminal here is a small copy of what the real program does;
+    scripts/checks/real-codex-send.py tries the same with the real one."""
+    LINE = '\u2500' * 60
+
+    def view(self, box='', over=(), under=('  gpt \u00b7 ~/work', '  ? for shortcuts'), first='\u203a', cursor=True):
+        rows = [*over, self.LINE, *(f'{first if i == 0 else " "} {t}' for i, t in enumerate(box.split('\n'))), self.LINE, *under]
+        if not box and first != '!':
+            rows[len(over) + 1] = f'{first} \x1b[2mAsk Codex to do anything\x1b[0m'
+        return self.sb._CodexView('\n'.join(rows), 2, len(over) + 1, cursor)
+
+    def test_the_box_is_seen_only_where_a_message_can_be_typed(self):
+        self.assertEqual(self.view().box, '')
+        self.assertEqual(self.view('a draft\nof two').box, 'a draft\n  of two')
+        self.assertEqual((self.view('ls', first='!').box, self.view('ls', first='!').shell), ('ls', True))
+        self.assertIsNone(self.view(cursor=False).box)
+        self.assertIsNone(self.view('notes', under=('  tab or esc to clear notes | enter to submit answer',)).box)
+        ask = '\n'.join(['  Run this?', '\u203a 1. Yes, proceed (y)', '  2. No', '  Press enter to confirm or esc to cancel'])
+        self.assertIsNone(self.sb._CodexView(ask, 0, 1).box)
+
+    def test_messages_codex_keeps_for_later_are_read_from_over_the_box(self):
+        over = ['\u2022 Working (3s)', '', '\u2022 Messages to be submitted after next tool call (press esc)', '  \u21b3 one', '  \u21b3 two',
+                '', '    lines', '    \u2026', '']
+        self.assertEqual(self.view(over=over).kept(), ['one', 'twolines\u2026'])
+        self.assertEqual(self.view(over=['  \u21b3 not one of them']).kept(), [])
+        page = ['\u203a two', '  lines', '', '\u2022 two lines']
+        self.assertEqual((self.view('two lines', over=page).said('two\nlines'), self.view('two').said('two')), (1, 0))
+
+    def test_a_line_of_the_chats_file_is_the_message_or_holds_it(self):
+        def line(*content, at='2026-12-31T10:00:05.000Z', kind='UserMessage'):
+            return json.dumps(dict(timestamp=at, type='event_msg', payload=dict(type='item_completed', item=dict(type=kind, content=list(content))))).encode()
+        words = lambda t: dict(type='text', text=t)  # noqa: E731
+        since = self.sb._ts('2026-12-31T10:00:00.000Z')
+        said = self.sb._codex_said
+        self.assertTrue(said(line(words('hi there')), ' hi there ', since))
+        self.assertTrue(said(line(words('one\nhi there\nthree')), 'hi there', since))
+        self.assertFalse(said(line(words('hi there'), at='2026-12-31T09:00:00.000Z'), 'hi there', since), 'said before')
+        self.assertFalse(said(line(words('say hi there')), 'hi there', since))
+        self.assertFalse(said(line(words('hi there'), kind='AgentMessage'), 'hi there', since))
+        self.assertTrue(said(line(dict(type='local_image', path='/tmp/x.png')), '/made/up.png', since))
+
+    def terminal(self, box='', takes=True, shell=False):
+        test = self
+
+        class Term:
+            settle = 0
+
+            def __init__(self):
+                self.box, self.shell, self.history, self.kept, self.pressed, self.pasted = box, shell, [], [], [], []
+
+            def look(self):
+                over = ['\u2022 Messages to be submitted after next tool call', *(f'  \u21b3 {k}' for k in self.kept)] if self.kept else []
+                return test.view(self.box, over, first='!' if self.shell else '\u203a')
+
+            def press(self, view, key):
+                self.pressed.append(key)
+                if key == 'C-c':
+                    test.assertTrue(self.box, 'Ctrl+C in an empty box ends the turn')
+                    self.history.append((self.box, self.shell))
+                    self.box, self.shell = '', False
+                elif key == 'BSpace':
+                    self.shell = False
+                elif key == 'Up':
+                    self.box, self.shell = self.history.pop()
+                elif key == 'Enter':
+                    self.history.append((self.box, False))
+                    if takes:
+                        self.kept.append(self.box.strip())
+                    self.box = ''
+                return True
+
+            def paste(self, view, text):
+                self.pasted.append(text)
+                self.box += text.rstrip()
+                return True
+        return Term()
+
+    def type(self, term, text='hello'):
+        now, said = [0.0], {}
+        rec = dict(run='r1', status='busy', created=1, transcript=None)
+        with mock.patch.object(self.sb, 'codex_run_get', return_value=rec):
+            out = self.sb._codex_type(rec, term, text, said, lambda: now[0], lambda s: now.__setitem__(0, now[0] + s))
+        return out, said.get('why')
+
+    def test_a_message_is_typed_once_and_a_draft_comes_back(self):
+        t = self.terminal()
+        self.assertEqual(self.type(t), ('sent', None))
+        self.assertEqual((t.pressed, t.pasted), (['Enter'], ['hello ']))
+        for draft, shell in (('my draft', False), ('echo mine', True)):
+            t = self.terminal(draft, shell=shell)
+            self.assertEqual(self.type(t), ('sent', None))
+            self.assertEqual((t.kept, t.box, t.shell), (['hello'], draft, shell))
+            self.assertEqual(t.pressed, ['C-c', 'Enter', 'Up', 'Up'])
+
+    def test_commands_go_in_as_words(self):
+        for text in ('/compact', '!rm x'):
+            t = self.terminal()
+            self.assertEqual(self.type(t, text), ('sent', None))
+            self.assertEqual(t.pasted, [f' {text} '])
+
+    def test_without_proof_enter_is_not_pressed_again(self):
+        t = self.terminal(takes=False)
+        self.assertEqual(self.type(t), ('unclear', None))
+        self.assertEqual(t.pressed, ['Enter'])
+
+    def test_nothing_is_pressed_in_a_menu_or_while_someone_types(self):
+        t, n = self.terminal(), [0]
+        t.look = lambda: self.view(cursor=False, under=('  Press enter to confirm or esc to go back',))
+        self.assertEqual(self.type(t), ('later', 'menu'))
+
+        def typing():
+            n[0] += 1
+            return self.view('x' * (1 + n[0] // 10 % 50))
+        t.look = typing
+        self.assertEqual(self.type(t), ('later', 'typing'))
+        self.assertEqual((t.pressed, t.pasted), ([], []))
+
+    def test_a_chat_that_does_not_run_or_asks_something_gets_nothing(self):
+        rec = dict(run='r1', status='busy')
+        with mock.patch.object(self.sb, '_codex_type', side_effect=AssertionError), mock.patch.object(self.sb, 'codex_alive', return_value={'r1'}):
+            self.assertEqual(self.sb._codex_send(dict(rec, ended=1), 'x', {}), 'queue')
+            self.assertEqual(self.sb._codex_send(dict(rec, run='r2'), 'x', {}), 'queue')
+            said = {}
+            with mock.patch.object(self.sb, 'codex_status_now', return_value='waiting'), mock.patch.object(self.sb, 'IS_WIN', False):
+                self.assertEqual((self.sb._codex_send(rec, 'x', said), said), ('later', {'why': 'question'}))
 
 
 if __name__ == '__main__':

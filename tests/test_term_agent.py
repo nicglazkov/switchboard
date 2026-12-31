@@ -1,4 +1,4 @@
-import io, json, os, sys, tempfile, unittest
+import io, json, os, sys, tempfile, threading, time, unittest
 from unittest import mock
 from pathlib import Path
 
@@ -310,6 +310,8 @@ os.read(0, 1)
         permission='────────\n Bash command\n made up\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n tab to amend · esc to cancel',
         question='────────\n  Ask · Pick\n  Which one?\n  ❯ 1. [ ] One\n    2. [ ] Two\n       Submit\n  space to toggle · esc to cancel',
         shells='────────\n  Background\n  2 shells\n  ❯ ⏺ sleep 901   running\n    ⏺ sleep 900   running\n  ↑/↓ to navigate · x to stop · enter to view · esc to close',
+        models='────────\n  Select model\n  Switch between models.\n  ❯ 1. Default (recommended) ✔\n    2. Opus\n  Enter to confirm · Esc to cancel',
+        question_one='────────\n ☐ Pick\n Which one?\n ❯ 1. One\n   2. Two\n   3. Type something.\n Enter to select · ↑/↓ to navigate · Esc to cancel',
         search='  ❯ 4s ago   first message\n  ⌕ Filter history…\n  ↑/↓ to navigate · ctrl+s to change scope · enter to use · esc to cancel')
 
     def view_of(self, name, *words):
@@ -332,7 +334,7 @@ os.read(0, 1)
         self.assertTrue(self.view_of('stashed', '').stashed())
         self.assertFalse(self.view_of('history').stashed())
 
-    def clear(self, *steps, keys=True, question=False):
+    def clear(self, *steps, keys=True, question=False, close=False):
         """_attach_clear against screens that follow each other, one for each key. Returns its answer, the keys and the seconds."""
         now, pressed, steps = [0.0], [], [self.view_of(*s) for s in steps]
         view = steps.pop(0)
@@ -345,7 +347,7 @@ os.read(0, 1)
             if steps:
                 view.rows = steps.pop(0).rows
         with mock.patch.object(self.sb, '_attach_question', return_value=question):
-            why = self.sb._attach_clear('sid', 'hello', view, wait, write, keys, clock=lambda: now[0])
+            why = self.sb._attach_clear('sid', 'hello', view, wait, write, keys, clock=lambda: now[0], close=close)
         return why, pressed, now[0]
 
     def test_a_draft_or_another_page_makes_room_for_a_message(self):
@@ -366,6 +368,18 @@ os.read(0, 1)
         self.assertEqual(self.clear(('stashed', 'another draft'))[:2], ('draft', []))  # Claude Code keeps only one
         self.assertEqual(self.clear(('history',), keys=False)[:2], ('draft', []))  # Ctrl+S does something else there
         self.assertEqual(self.clear(('history',))[:2], ('draft', [b'\x13']))  # it did nothing
+
+    def test_a_menu_left_open_may_be_closed_but_never_a_question(self):
+        esc, on = b'\x1b', ('stashed', '')
+        for name in ('shells', 'search', 'models'):
+            self.assertEqual(self.clear((name,), on, close=True)[:2], (None, [esc]))
+            why, pressed, took = self.clear((name,), close=True)  # it did nothing: once is enough
+            self.assertEqual((why, pressed), ('menu', [esc]))
+            self.assertLess(took, self.sb.ATTACH_PASTE)
+        self.assertEqual(self.clear(('shells',), ('history',), on, close=True)[:2], (None, [esc, b'\x13']))
+        for name in ('permission', 'question', 'question_one'):
+            self.assertEqual(self.clear((name,), close=True)[:2], ('menu', []))
+        self.assertEqual(self.clear(('shells',), close=True, question=True)[:2], ('menu', []))
 
     def test_enter_for_the_list_of_agents_looks_again_first(self):
         # (a permission that opened in that instant must not be answered)
@@ -471,6 +485,27 @@ os.read(0, 1)
                 self.assertEqual((result, len(out)), (expected, writes))
                 self.assertEqual(out.count(b'\r'), int(result == 'unclear'))
 
+    def test_on_windows_the_open_view_comes_back_after_a_message_was_typed_into_its_chat(self):
+        sb, runs = self.sb, []
+
+        def closes(*a, **kw):  # the first time by a message, then by the person
+            runs.append(a)
+            if len(runs) == 1:
+                sb._view_mark('c03ef0d9', time.time())
+                threading.Timer(0.3, sb._view_mark, ['c03ef0d9'], {'end': time.time() + 0.3}).start()
+            else:
+                sb._view_mark('c03ef0d9', time.time() - 20, time.time() - 10)
+            return mock.Mock(returncode=7)
+        with mock.patch.object(sb, 'IS_WIN', True), mock.patch.object(sb, 'attach_argv', return_value=['claude']), \
+                mock.patch.object(sb, 'attach_env', return_value={}), mock.patch.object(sb, 'codex_run_get', return_value=None):
+            self.assertEqual(sb.run_term('term c03ef0d9', isatty=lambda: True, run=closes), 7)
+        self.assertEqual(len(runs), 2)
+        now = [1000.0]
+        step = lambda s: now.__setitem__(0, now[0] + s)
+        sb._view_mark('c03ef0d9', 990.0)  # the one that typed was ended by something else and never said it was over
+        self.assertFalse(sb._view_taken('c03ef0d9', step, lambda: now[0]))
+        self.assertFalse(sb._view_taken('0badc0de', step, lambda: now[0]))
+
     def test_busy_rpc_attaches_to_a_busy_background_chat_also_with_a_view_open(self):
         sid = 'aaaaaaaa-1111-2222-3333-444444444444'
         row = dict(sessionId=sid, kind='background', status='busy', id='c03ef0d9', account='work')
@@ -497,6 +532,15 @@ os.read(0, 1)
                 self.assertNotIn('Hello', run.call_args.args[0])
                 self.assertEqual(json.loads(run.call_args.kwargs['input'])[2], 'Hello')
             env.assert_called_with('work')
+            state = self.sb.paths()['state']
+            for p in state.glob('*.agreed'):
+                p.unlink()
+            for reply, left in ((b'why draft 9 rows, a\nlater\n', False), (b'enter\nsent\n', True)):  # past the cold chat guard, once
+                run.return_value.stdout = reply
+                self.sb.rpc(dict(req, text='Hello  there\nagain'), 100, agents=[row])
+                self.assertEqual(bool(list(state.glob('*.agreed'))), left)
+            tagged = '\n<pasted_content id="1">Hello there\nagain</pasted_content>\n'
+            self.assertEqual([self.sb.agreed_take(tagged, time.time()) for _ in range(2)], [True, False])
             for state in ('done', 'blocked', 'failed'):  # blocked: its last answer ended in a question
                 self.assertEqual(self.sb.rpc(req, 100, agents=[dict(row, status='idle', state=state)])['delivery'], 'sent')
 

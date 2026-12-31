@@ -1,4 +1,5 @@
 """Exercise ConPTY and the private job on Windows with no installed agent or account."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -25,6 +26,49 @@ class TerminalInput(unittest.TestCase):
                 write.assert_has_calls([mock.call(7, data), mock.call(7, data[2:])])
                 with self.assertRaises(BrokenPipeError):
                     sb._win_codex_input(7, data)
+
+
+class WindowsScreen(unittest.TestCase):
+    """What the host tells the helper of the terminal (_WinCodexNow). The order of the parts is what ConPTY sent for the real Codex."""
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.sb = fresh_sb(Path(self.temp.name))
+        self.now, line = self.sb._WinCodexNow(20, 8), '\u2500' * 20
+        # a full row goes on in the next one without a line end
+        self.put(f'\x1b[?25l\x1b[2J\x1b[4;1H\x1b[38;2;128;128;2m{line}\x1b[m\x1b[1m\u203a\x1b[22m \x1b[2mAsk\x1b[22m\x1b[K\r\n{line}  \x1b[1m?\x1b[22m keys\x1b[K'
+                 '\x1b[5;3H\x1b[?25h')
+
+    def put(self, text):
+        self.now.put(text.encode())
+
+    def look(self):
+        d = json.loads(self.now.answer(b'L', None))
+        return self.sb._CodexView(d['screen'], d['x'], d['y'], d['cursor'])
+
+    def test_the_box_and_the_hint_in_it_are_read(self):
+        view = self.look()
+        self.assertEqual((view.box, view.at), ('', (2, 4)))
+        self.put('mine\x1b[K')
+        self.assertEqual(self.look().box, 'mine')
+        self.put('\x1b[?25l')
+        self.assertIsNone(self.look().box)
+
+    def test_a_key_goes_in_only_where_the_cursor_was_seen(self):
+        got = []
+        at = lambda x, y: b'P' + bytes([x, 0, y, 0])  # noqa: E731
+        self.assertEqual(self.now.answer(at(2, 4) + b'\r', got.append), b'1')
+        self.assertEqual(self.now.answer(at(3, 4) + b'\r', got.append), b'0')
+        self.put('\x1b[?25l')
+        self.assertEqual(self.now.answer(at(2, 4) + b'\r', got.append), b'0')
+        self.assertEqual(got, [b'\r'])
+
+    def test_rows_scroll_inside_a_region_and_letters_split_between_reads(self):
+        now = self.sb._WinCodexNow(10, 4)
+        for part in (b'a\r\nb\r\nc\r\nd\x1b[1;', b'3r\x1b[3;1H\n\xe2\x80', b'\xa2\x1b[1;1H\x1bM'):
+            now.put(part)
+            now.answer(b'L', None)
+        self.assertEqual(json.loads(now.answer(b'L', None))['screen'].split('\n'), ['', 'b', 'c', 'd'])
 
 
 @unittest.skipUnless(sys.platform == 'win32', 'Windows pseudoconsole')

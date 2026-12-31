@@ -22,7 +22,7 @@ Choose the icon on a chat card to change it. The server shares the choice with o
 
 Send a message as usual. If the background chat has an empty text box and no other terminal attached, Switchboard sends the message to Claude Code without stopping the reply. Claude Code decides when to read it.
 
-If the helper can’t use the text box, the message stays in the usual queue. If delivery is unconfirmed, check the chat before sending again. Switchboard won’t type the message a second time.
+If the helper can’t use the text box, the message stays in the usual queue. An idle chat isn’t restarted while somebody types there, or while a draft or a question is open. If something else is in the way for a minute, Switchboard closes a list that was left open, or restarts the chat with the message. If delivery is unconfirmed, check the chat before sending again. Switchboard won’t type the message a second time. If your home computer doesn’t answer for 15 seconds, the app says so and keeps trying.
 
 ## Send when awake and idle
 

@@ -2845,13 +2845,20 @@ def pass_take(sid, now):
 
 def _agreed(prompt):
     import hashlib
-    return hashlib.sha256(prompt.strip().encode()).hexdigest()[:24]
+    return hashlib.sha256(' '.join(PASTE_TAG_RE.sub('', prompt).split()).encode()).hexdigest()[:24]  # (Claude Code wraps a long paste)
 
 
 def agreed_put(prompt, jid, now):
     """A person agreed that this message goes to its chat however cold and big that one is: the guard lets it through, once.
     By its text, since a chat that is resumed gets its id only then."""
     (paths()['state'] / f'{_agreed(prompt)}-{jid}.agreed').write_text(str(now), encoding='utf-8')
+
+
+def agreed_drop(prompt, jid):
+    try:
+        (paths()['state'] / f'{_agreed(prompt)}-{jid}.agreed').unlink()
+    except OSError:
+        pass
 
 
 def agreed_take(prompt, now):
@@ -15781,10 +15788,12 @@ def rpc(req, now, agents=None, seen=None):
                     seen['list_ms'] = round((time.monotonic() - t) * 1000)
                     return rows
             check_message_pictures(req, now)
+            if isinstance(req.get('still'), (int, float)):
+                still_at_limit(find_session(sid)[0], req['still'])
             if _talk_mid(req.get('voice_mid')):
                 talk_typed(sid, req['voice_mid'], now)
             said = {}
-            return dict(ok=True, delivery=_busy_send(sid, req.get('text'), get_agents, said), **said)
+            return dict(ok=True, delivery=_busy_send(sid, req.get('text'), get_agents, said, req.get('close_menu') is True), **said)
         if verb in ('start', 'resume', 'say', 'answer', 'fresh'):
             check_message_pictures(req, now)
         if verb == 'voice_plan':
@@ -16306,6 +16315,13 @@ class _AttachScreen:
             return ('list', picked) if picked is not None else ('other', '')
         return ('agent', draft) if draft or picked is None else ('list', picked)
 
+    def menu(self):
+        """Whether 'other' is a list the person opened and left open: background commands, the history, the models. Escape closes
+        those and does nothing else. In a permission or a question it would be an answer."""
+        rows = '\n'.join(self.rows)
+        return bool(re.search(r'esc to close\b|\u2315 |^\s*Select model\s*$', rows, re.M | re.I)) and not re.search(
+            r'^\s*(\u276f\s*)?1\. (\[.\] )?Yes\b|Do you want|^\s*Submit\s*$', rows, re.M | re.I)
+
     def agent_open(self):
         return any(re.fullmatch(r'(❯ )?[◯○] main(\s.*)?', r.strip()) for r in self.rows[self.frame()[1]:])
 
@@ -16506,15 +16522,15 @@ def _stash_key():
     return not any(k in keys for k in ('chat:stash', 'ctrl+s', 'toggletranscript', 'ctrl+o'))
 
 
-def _attach_clear(sid, text, view, wait, write, keys=True, clock=time.monotonic):
+def _attach_clear(sid, text, view, wait, write, keys=True, clock=time.monotonic, close=False):
     """Makes room in the chat's box for a message, with keys that harm nothing should the screen change just before them:
     a draft is put away by Claude Code itself (Ctrl+S, it comes back after the message), an open agent or the list of
     agents is left for the chat, the long transcript is closed. Never Enter, but on `main` in the list of agents. Never a key
-    into a menu or a question. Somebody at the keyboard comes first: nothing is pressed until the screen was still for a second.
+    into a menu or a question, but Escape into a menu that `close` allows (view.menu). Somebody at the keyboard comes first: nothing is pressed until the screen was still for a second.
     Returns why it can't go in now, or None."""
     until = clock() + ATTACH_CLEAR
     was, since, pressed, moves = None, clock(), None, 0
-    seen = None
+    seen, closed = None, False
     while clock() < until and moves < 30:
         seen = view.look()
         if seen is None or seen == ('other', '') and not any(r.strip() for r in view.rows):
@@ -16531,8 +16547,11 @@ def _attach_clear(sid, text, view, wait, write, keys=True, clock=time.monotonic)
             wait(0.1)
             continue
         if kind == 'other':
-            if still > 4:
-                return 'menu'
+            if still > (2 if closed else 4):
+                if closed or not close or not view.menu() or _attach_question(sid):
+                    return 'menu'
+                write(b'\x1b')
+                closed, since = True, now
             wait(0.1)
             continue
         # The arrows' own steps follow each other. Whatever a person left there has to have been left.
@@ -16630,7 +16649,7 @@ def _attach_worker():
     """Disposable process. Its lifetime bounds even a blocked terminal write.
     Only this viewer is detached. Never send Ctrl+C, Escape or /exit."""
     import queue, select
-    sid, bg, text, path = json.load(sys.stdin)
+    sid, bg, text, path, *close = json.load(sys.stdin)
     argv = attach_argv(bg)
     child = None
     if IS_WIN:
@@ -16712,7 +16731,7 @@ def _attach_worker():
     try:
         pump.start()
         send = lambda b: _win_codex_input(writer, b)
-        why = _attach_clear(sid, text, view, wait, send, _stash_key())
+        why = _attach_clear(sid, text, view, wait, send, _stash_key(), close=close == [True])
         if why:
             print('why', why, view.marks(), flush=True)
             return 'later'
@@ -16720,7 +16739,8 @@ def _attach_worker():
             outcome = _attach_submit(sid, text, transcript, screen, send,
                                      lambda: (entered.append(1), print('enter', flush=True)))
         if outcome == 'later':
-            print('why', 'question' if _attach_question(sid) else 'echo', view.marks(), flush=True)
+            # (with a draft put away there, a restart of the chat would lose it)
+            print('why', 'question' if _attach_question(sid) else 'draft' if view.stashed() else 'echo', view.marks(), flush=True)
         # Claude Code gives a draft back by itself, but not one for the shell, nor when the message didn't go.
         if view.put_away and outcome != 'unclear':
             until = time.monotonic() + 1
@@ -16743,8 +16763,8 @@ def _attach_worker():
                 child.wait()
 
 
-def _busy_send(sid, text, get_agents, said=None):
-    """said: a dict that gets `why` when the answer is 'later': draft, typing, question, menu, transcript, agent, shell, echo
+def _busy_send(sid, text, get_agents, said=None, close=False):
+    """close: the message waited a minute for a menu that a person left open in a chat that isn't replying, so it may be closed. said: a dict that gets `why` when the answer is 'later': draft, typing, question, menu, transcript, agent, shell, echo
     or nobox by the chat's screen, else lock, list, slow or start. The server has the words for them."""
     def later(why, marks=''):
         if said is not None:
@@ -16753,13 +16773,18 @@ def _busy_send(sid, text, get_agents, said=None):
         return 'later'
     if not isinstance(text, str) or not text.strip() or len(text) > 20000 or re.search(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]', text):
         return 'queue'
+    codex = codex_find(sid)
     first = re.match(r'[\s\u200b-\u200f\u2060\ufe00-\ufe0f\ufeff]*(\S*)', text)[1]
-    if first.startswith('!') or (first.startswith('/') and '/' not in first[1:]):
+    if not codex and (first.startswith('!') or (first.startswith('/') and '/' not in first[1:])):
         return 'queue'  # a menu would open over the box (the path of an attached file opens none)
     lock = paths()['state'] / ('attach-' + sid + '.lock')
     if not lock_take(lock, time.time(), 60):
         return later('lock')
     try:
+        if codex:
+            why = {}
+            outcome = _codex_send(codex, text, why)
+            return later(why.get('why', 'nobox')) if outcome == 'later' else outcome
         begun = time.monotonic()
         agents = get_agents()
         if not agents_known(agents):
@@ -16778,30 +16803,65 @@ def _busy_send(sid, text, get_agents, said=None):
         # and a menu in its place is seen on the screen. Blocked in the middle of a reply is a permission prompt.
         if _attach_question(sid):
             return later('question')
-        if a.get('status') not in ('busy', 'idle') or a.get('state') == 'blocked' and a.get('status') != 'idle':
+        # (a list a person opened can count as waiting)
+        if a.get('status') != 'idle' and not (close and a.get('status') == 'waiting') and (a.get('status') != 'busy' or a.get('state') == 'blocked'):
             return later('menu')  # only at this moment
         path, _ = find_session(sid)
         env = attach_env(a.get('account') or bg_account(bg))
         env['TERM'] = 'xterm-256color'
+        # Nobody is at that chat to answer the cold chat guard: a held message would be neither sent nor waiting.
+        pass_id = os.urandom(6).hex()
+        agreed_put(text, pass_id, time.time())
         # Other views of the chat share its text box. An empty box is what counts, not whether one is open.
+        if IS_WIN:
+            _view_mark(bg, time.time())
         try:
             run = subprocess.run([sys.executable, str(Path(__file__).resolve()), 'busy-attach'],
-                                 input=json.dumps([sid, bg, text, str(path)]).encode(), cwd=str(Path.home()), env=env,
+                                 input=json.dumps([sid, bg, text, str(path), close]).encode(), cwd=str(Path.home()), env=env,
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=ATTACH_END)
             lines = run.stdout.splitlines()
         except subprocess.TimeoutExpired:
             return 'unclear'  # some platforms lose even flushed output on timeout
         except OSError:
+            agreed_drop(text, pass_id)
             return later('start')
+        finally:
+            if IS_WIN:
+                _view_mark(bg, end=time.time())
         if b'enter' in lines:
             return 'sent' if lines[-1] == b'sent' else 'unclear'
         why = next((x.decode('utf-8', 'replace').split(' ', 2)[1:] for x in lines if x.startswith(b'why ')), ['start'])
         if lines[-1:] not in ([b'queue'], [b'later']):
             return 'unclear'
+        agreed_drop(text, pass_id)
         later(*why)
         return lines[-1].decode()
     finally:
         lock_drop(lock)
+
+
+def _view_mark(bg, at=None, end=None):
+    p = paths()['state'] / f'typed-{bg}.json'
+    try:
+        _jput(p, {'at': at or _jdict(p).get('at'), 'end': end})
+    except OSError:
+        pass
+
+
+def _view_taken(bg, sleep=time.sleep, clock=time.time):
+    """Windows: a chat has one view there, so a message typed into it (_busy_send) closes the one the person has open.
+    True when that is why it closed just now, once the message is in: the person's view can come back."""
+    closed = clock()
+    while True:
+        rec = _jdict(paths()['state'] / f'typed-{bg}.json')
+        at, end = rec.get('at'), rec.get('end')
+        if not isinstance(at, (int, float)) or not at <= closed <= (end or at + ATTACH_END) + 2:
+            return False
+        if end:
+            return True
+        sleep(0.1)
+        if clock() > at + ATTACH_END + 5:
+            return False
 
 
 TERM_LEFT = 100  # the person left the chat (exit, /exit, the left arrow): the apps close its tab
@@ -16936,7 +16996,11 @@ def run_term(cmd, isatty=None, run=None, execve=None, watch=None):
         log(f'term attach {arg}')
     try:
         if IS_WIN:
-            return (run or subprocess.run)(argv, env=env, cwd=str(Path.home())).returncode
+            while True:
+                code = (run or subprocess.run)(argv, env=env, cwd=str(Path.home())).returncode
+                if login or not _view_taken(arg):
+                    return code
+                log(f'term attach {arg} again: a message was typed into that chat')
         try:
             os.chdir(Path.home())
         except OSError:
@@ -23126,12 +23190,12 @@ def agents_and_styles():
     return {'agents': agents, 'styles': styles}
 
 
-AGENT_FEATURES = ('busy_send', 'idle_send', 'list_changes', 'keep_awake', 'places', 'setup', 'flags', 'ping', 'cleanup', 'browse', 'rename', 'summary', 'files', 'upload', 'busy', 'relaunch', 'tail', 'compact', 'mcp', 'root_dirs',
+AGENT_FEATURES = ('busy_send', 'idle_send', 'codex_send', 'list_changes', 'keep_awake', 'places', 'setup', 'flags', 'ping', 'cleanup', 'browse', 'rename', 'summary', 'files', 'upload', 'busy', 'relaunch', 'tail', 'compact', 'mcp', 'root_dirs',
                   'library', 'budget_stop', 'tools_auto', 'computer_use', 'stop_if_idle', 'wake_check',
                   'account_usage', 'agy_refresh', 'compact_at', 'projects', 'spend', 'transcript', 'subagents',
                   'stop_notes', 'proc_by', 'sched_check', 'accounts', 'codex', 'settings_flags', 'fork', 'codex_fork', 'codex_restart_approval', 'endpoints',
                    'answer', 'any_name', 'codex_history', 'codex_fresh', 'start_id', 'search', 'changes', 'chat_evidence', 'workspace_snap', 'remote_run', 'project_prep', 'prep_copy', 'prep_accounts', 'wait_awake', 'acp_wait_awake', 'antigravity', 'agent_setup', 'options_part', 'acp_report', 'handover', 'model_once', 'move_whole', 'chat_rules', 'sub_chats', 'sleep_check', 'user_todo', 'voice_mode', 'voice_turn', 'voice_playback', 'voice_interrupt', 'master_pinned', 'master_checks', 'worker_followup', CLAUDE_ANSWERS, 'agy_answers', 'agy_asks', AGY_FREE, SUB_FREE, 'sign_in_far', 'transcript_find', 'codex_default', 'shared_files', 'share_prefs', 'prep_names', 'project_notes', 'worker_cleanup', 'voice_lookup', 'carry_guard',
-                  'agy_pick', *(('codex_windows',) if IS_WIN else (AGENT_OC, AGENT_COP)))  # the server checks before it uses one. (agy_pick: a model for an Antigravity chat)
+                  'busy_still', 'agy_pick', *(('codex_windows',) if IS_WIN else (AGENT_OC, AGENT_COP)))  # the server checks before it uses one. (agy_pick: a model for an Antigravity chat)
 
 
 def rpc_feat(verb, req, now, get_agents):
@@ -24228,7 +24292,7 @@ MCP_TOOLS = [
      'description': 'Send a follow-up or an answer to a chat this chat started with start_chat or run_on. You can answer any '
                     'question of your sub-chat, including one passed on to the user or a permission prompt (your text tells it '
                     'no, do this instead, never a yes). Decide yourself whenever you can; passing a question to the user is '
-                    'the last resort. Not for any other chat.',
+                    'the last resort. It may still be working: Claude Code reads the message during its reply. Not for any other chat.',
      'inputSchema': {'type': 'object', 'required': ['id', 'text'], 'additionalProperties': False, 'properties': {
          'id': {'type': 'string', 'description': 'The id start_chat or run_on returned (d-...).'},
          'text': {'type': 'string', 'description': 'The message.'}}},
@@ -27639,10 +27703,10 @@ def own_window(s):
 SB_EVENTS = {'UserPromptSubmit': 10, 'SessionStart': 120, 'SessionEnd': 10, 'Stop': 10, 'Notification': 10}
 
 
-def _cmd(python, sb_path, verb, bare=True):
+def _cmd(python, sb_path, verb):
     q = lambda x: f'"{x}"' if ' ' in x and '"' not in x else x  # a home folder with a space in its name
     exe = q(python)
-    if IS_WIN and bare and re.match(r'"[A-Za-z]:[\\/]', exe):
+    if IS_WIN and re.match(r'"[A-Za-z]:[\\/]', exe):
         # PowerShell takes a line that starts with a quote for text, not a program. C:/"a b/python.exe" runs in it,
         # in cmd and in Git Bash.
         exe = exe[1:4].replace(chr(92), '/') + '"' + exe[4:].replace(chr(92), '/')
@@ -27650,14 +27714,8 @@ def _cmd(python, sb_path, verb, bare=True):
 
 
 # Without its file, Python ends with 2, and a hook that ends with 2 blocks the message (onFailure doesn't cover that). So a hook left
-# behind by somebody who deleted Switchboard's folder does nothing. On Windows the same line may be read by Git Bash, PowerShell or cmd,
-# so there Python looks itself. The chat's own folder is never where it imports from.
-HOOK_BOOT = ("import sys; sys.argv = sys.argv[1:]; f = sys.argv[0]; d = f.rpartition('/')[0]; "
-             "sys.path[:] = [d] + [p for p in sys.path if p and p != d]; import os, runpy; "
-             "os.path.isfile(f) and runpy.run_path(f, run_name='__main__')")
-
-
-# Also in link.rs. Isolated mode excludes both the working directory and PYTHONPATH.
+# behind by somebody who deleted Switchboard's folder does nothing: Python looks itself. Also in link.rs. Isolated mode excludes both the
+# working directory and PYTHONPATH.
 FAST_BOOT = "import sys,os; sys.argv=sys.argv[1:]; __file__=os.path.abspath(sys.argv[0]); os.path.isfile(__file__) or sys.exit(); _source=open(__file__,'rb').read(); exec(compile(_source.partition(b'# end switchboard boot v1')[0],__file__,'exec'))"
 
 
@@ -27667,15 +27725,10 @@ def _fast_cmd(python, sb_path, verb):
 
 
 def _hook_cmd(python, sb_path, verb):
-    if verb != 'codex-hook':
+    if verb != 'codex-hook' or IS_WIN:  # (Windows: Codex waits for the hook at every message, and compiling sb.py takes seconds there)
         return _fast_cmd(python, sb_path, verb)
-    bare = False  # Codex runs it with cmd, and a new spelling would have to be trusted again there
-    run = _cmd(python, sb_path, verb, bare)
-    if not IS_WIN:
-        path = _cmd('', sb_path, '').strip()
-        return f'[ ! -f {path} ] || exec {run}'
-    exe = _cmd(python, '', '', bare).strip()
-    return f'{exe} -c "{HOOK_BOOT}"{run[len(exe):]}'
+    path = _cmd('', sb_path, '').strip()  # (left as it is: a changed command has to be trusted again in every Codex folder)
+    return f'[ ! -f {path} ] || exec {_cmd(python, sb_path, verb)}'
 
 
 def _sb_hook(cmd):
@@ -29254,17 +29307,23 @@ def voice_plan_rpc(req):
         return json.loads(conn.recv_bytes(1000000))
 
 
-def _codex_untrusted(res, cmd, key=''):
+def _codex_untrusted(res, cmd, run_only=False):
     """Switchboard's own hooks in a hooks/list answer that Codex doesn't trust yet, as its hooks.state wants them. Its own is
-    only exactly `cmd`, the command it wrote just before, and only from where `key` says: a command that merely names sb.py
-    can do anything."""
+    only exactly `cmd`, the command it wrote just before: a command that merely names sb.py can do anything. run_only: and only
+    one that came with this run's own options (_codex_run_hook)."""
     hooks = [h for d in res.get('data') or [] if isinstance(d, dict) for h in d.get('hooks') or [] if isinstance(h, dict)]
     return {h['key']: {'trusted_hash': h['currentHash']} for h in hooks
             if h.get('command') == cmd and h.get('trustStatus') in ('untrusted', 'modified')
-            and isinstance(h.get('key'), str) and h['key'].startswith(key) and isinstance(h.get('currentHash'), str)}
+            and isinstance(h.get('key'), str) and isinstance(h.get('currentHash'), str) and (not run_only or _codex_run_hook(h))}
 
 
-CODEX_RUN_KEY = '/<session-flags>/'  # how Codex names a hook that came with -c, and not from a file
+def _codex_run_hook(h):
+    """Did this hook come with -c, the way codex_own_flags gives it, and not from a file? Codex names those by a made-up path
+    that is fixed in its code (synthetic_layer_path, always C: on Windows), then the event and the place in the list, which is
+    0:0 for ours. The whole name has to fit: a file gets its own path there. Windows allows no < in a file name, on a Mac or
+    Linux only root could make such a folder, and Codex says beside it what kind of place the hook is from."""
+    at = 'C:\\<session-flags>\\config.toml' if IS_WIN else '/<session-flags>/config.toml'
+    return bool(re.fullmatch(re.escape(at) + ':[a-z_]+:0:0', h['key'])) and h.get('source', 'sessionFlags') == 'sessionFlags'
 
 
 def codex_own_flags(a, cwd, server=None):
@@ -29283,7 +29342,7 @@ def codex_own_flags(a, cwd, server=None):
         out += ['-c', f'projects={{{q(str(_codex_trust_root(cwd)))}={{trust_level="trusted"}}}}']
     try:
         with (server or CodexAppServer)(a['home'], timeout=10, flags=out) as c:
-            want = _codex_untrusted(c.call('hooks/list', {'cwds': [str(codex_dir())]}) or {}, cmd, CODEX_RUN_KEY)
+            want = _codex_untrusted(c.call('hooks/list', {'cwds': [str(codex_dir())]}) or {}, cmd, run_only=True)
         if want:
             out += ['-c', 'hooks.state={' + ','.join(f'{q(k)}={{trusted_hash={q(v["trusted_hash"])}}}' for k, v in want.items()) + '}']
     except Exception as e:  # the chat still starts: Codex asks about them in its own terminal
@@ -29308,6 +29367,26 @@ def codex_trust_hooks(home, server=None, cmd=None):
             c.call('config/batchWrite', {'edits': [{'keyPath': 'hooks.state', 'value': want, 'mergeStrategy': 'upsert'}],
                                          'filePath': None, 'expectedVersion': None, 'reloadUserConfig': True})
         return len(want)
+
+
+def codex_set_hooks(home, cmd, server=None):
+    """Switchboard's hooks in an added account's hooks.json, instead of an older helper's, and trusted. Returns how many were,
+    None when Codex couldn't be asked. On Windows the file is put back then: the older command is trusted and still works, and
+    the next chat tries again (_codex_launch_check). Otherwise Codex would ask the person about the new one."""
+    p = Path(home) / 'hooks.json'
+    try:
+        old = p.read_bytes()
+    except FileNotFoundError:
+        old = None
+    codex_write_hooks(home, cmd)
+    try:
+        return codex_trust_hooks(home, server, cmd)
+    except Exception as e:
+        log(f'codex: trusting the hooks in {p.parent.name} failed ({type(e).__name__}: {str(e)[:120]})')
+        if IS_WIN and old is None:
+            p.unlink()
+        elif IS_WIN:
+            _write_then_replace(p, old)
 
 
 def codex_trust_folder(home, folder, server=None):
@@ -29405,13 +29484,11 @@ def codex_install_home(home, auth='plan', sb_path=None, python=None, server=None
             pass
     codex_write_config(home, auth)
     cmd = _codex_hook_cmd(sb_path, python)
-    codex_write_hooks(home, cmd)
     n = 0
     if codex_exe() or server:
-        try:
-            n = codex_trust_hooks(home, server, cmd)
-        except Exception as e:
-            log(f'codex: trusting the hooks in {home.name} failed ({type(e).__name__}: {str(e)[:120]})')
+        n = codex_set_hooks(home, cmd, server) or 0
+    elif not IS_WIN:  # (Windows: the first chat does it, when there is a Codex to trust them)
+        codex_write_hooks(home, cmd)
     return {'hooks': n}
 
 
@@ -29937,6 +30014,174 @@ class _WinCodexScreen:
             done.set()
 
 
+class _WinCodexNow:
+    """What the terminal shows now, for the helper's own messages (_CodexWinTerm): letters, which of them are dim, the cursor."""
+    ESCAPE = re.compile(r'\x1b(?:\[([0-?]*)([ -/]*)([@-~])|[\]P_^X][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]+[0-~]|([0-OQ-WYZ\\`-~]))')
+
+    def __init__(self, cols=200, lines=50):
+        import codecs
+        self.decode = codecs.getincrementaldecoder('utf-8')('replace')
+        self.cols, self.lines, self.left, self.waiting = cols, lines, '', []
+        self.lock = threading.Lock()
+        self.cells = [self.blank() for _ in range(lines)]
+        self.x = self.y = self.top = 0
+        self.end, self.saved, self.cursor, self.dim, self.drawing = lines - 1, (0, 0), True, False, False
+
+    def blank(self):
+        return [(' ', False)] * self.cols
+
+    def put(self, chunk):  # read when somebody looks, or when much has come
+        with self.lock:
+            self.waiting.append(chunk)
+            if len(self.waiting) > 64:
+                self.read()
+
+    def resize(self, cols, lines):
+        with self.lock:
+            self.read()
+            self.cells = [(r + [(' ', False)] * cols)[:cols] for r in self.cells[max(0, self.y - lines + 1):][:lines]]
+            self.y = min(self.y, lines - 1)
+            self.cols, self.lines, self.top, self.end, self.x = cols, lines, 0, lines - 1, min(self.x, cols - 1)
+            self.cells += [self.blank() for _ in range(lines - len(self.cells))]
+
+    def answer(self, msg, write):
+        """b'L': the screen as JSON. b'P', where the cursor must be, keys: pressed only if it is there (b'1', else b'0')."""
+        end = time.monotonic() + 0.3
+        while True:  # (Codex hides the cursor while it draws)
+            with self.lock:
+                self.read()
+                if self.cursor and not self.drawing and not self.left or time.monotonic() > end:
+                    break
+            time.sleep(0.005)
+        with self.lock:
+            self.read()
+            if msg[:1] == b'L':
+                rows = [''.join(f'\x1b[2m{c}\x1b[0m' if d and c.strip() else c for c, d in row).rstrip() for row in self.cells]
+                return json.dumps(dict(x=self.x, y=self.y, cursor=self.cursor, screen='\n'.join(rows))).encode()
+            there = self.cursor and (self.x, self.y) == (int.from_bytes(msg[1:3], 'little'), int.from_bytes(msg[3:5], 'little'))
+        if there:
+            write(msg[5:])
+        return b'1' if there else b'0'
+
+    def read(self):
+        import unicodedata
+        s = self.left + self.decode.decode(b''.join(self.waiting))
+        self.left, self.waiting, i = '', [], 0
+        while i < len(s):
+            ch = s[i]
+            if ch == '\x1b':
+                m = self.ESCAPE.match(s, i)
+                if not m and len(s) - i < 4096:
+                    self.left = s[i:]
+                    return
+                i = m.end() if m else i + 1
+                if m and m[3] and not m[2]:
+                    self.control(m[1], m[3])
+                elif m and m[4]:
+                    self.short(m[4])
+                continue
+            i += 1
+            if ch == '\r':
+                self.x = 0
+            elif ch == '\n':
+                self.down()
+            elif ch == '\b':
+                self.x = max(0, self.x - 1)
+            elif ch == '\t':
+                self.x = min(self.cols - 1, (self.x // 8 + 1) * 8)
+            elif ch >= ' ' and ch != '\x7f' and not unicodedata.combining(ch) and ch not in '\u200d\ufe0e\ufe0f':
+                wide = 2 if unicodedata.east_asian_width(ch) in ('F', 'W') else 1
+                if self.x + wide > self.cols:
+                    self.x = 0
+                    self.down()
+                self.cells[self.y][self.x:self.x + wide] = [(ch, self.dim), ('', self.dim)][:wide]
+                self.x += wide
+
+    def shift(self, top, end, n):
+        """The rows top..end go up by n, or down."""
+        part = self.cells[top:end + 1]
+        k = min(abs(n), len(part))
+        new = [self.blank() for _ in range(k)]
+        self.cells[top:end + 1] = part[k:] + new if n > 0 else new + part[:len(part) - k]
+
+    def down(self):
+        if self.y == self.end:
+            self.shift(self.top, self.end, 1)
+        else:
+            self.y = min(self.y + 1, self.lines - 1)
+
+    def short(self, op):
+        if op == '7':
+            self.saved = self.x, self.y
+        elif op == '8':
+            self.x, self.y = self.saved
+        elif op == 'M' and self.y == self.top:
+            self.shift(self.top, self.end, -1)
+        elif op == 'M':
+            self.y = max(0, self.y - 1)
+        elif op in 'DE':
+            self.down()
+            self.x = 0 if op == 'E' else self.x
+
+    def control(self, args, op):
+        if args[:1] in ('?', '>', '<', '='):
+            if op in 'hl' and args[:1] == '?':
+                modes = args[1:].split(';')
+                if '25' in modes:
+                    self.cursor = op == 'h'
+                if '2026' in modes:
+                    self.drawing = op == 'h'
+                if '1049' in modes or '1047' in modes:
+                    self.cells, self.x, self.y = [self.blank() for _ in range(self.lines)], 0, 0
+            return
+        parts = [int(p) if p.isdigit() else 0 for p in re.split('[;:]', args)]
+        n = parts[0] or 1
+        row, none = self.cells[self.y], (' ', False)
+        if op == 'm':
+            i = 0
+            while i < len(parts):
+                if parts[i] in (38, 48, 58):  # a color: the numbers in it are no styles
+                    i += 3 if parts[i + 1:i + 2] == [5] else 5
+                    continue
+                self.dim = parts[i] == 2 or self.dim and parts[i] not in (0, 22)
+                i += 1
+        elif op in 'Hf':
+            self.y, self.x = n - 1, (parts[1] or 1) - 1 if len(parts) > 1 else 0
+        elif op in 'G`':
+            self.x = n - 1
+        elif op == 'd':
+            self.y = n - 1
+        elif op in 'ABCDEF':
+            self.y += n if op in 'BE' else -n if op in 'AF' else 0
+            self.x = 0 if op in 'EF' else self.x + (n if op == 'C' else -n if op == 'D' else 0)
+        elif op == 'X':
+            row[self.x:self.x + n] = [none] * len(row[self.x:self.x + n])
+        elif op == 'P':
+            self.cells[self.y] = (row[:self.x] + row[self.x + n:] + [none] * n)[:self.cols]
+        elif op == '@':
+            self.cells[self.y] = (row[:self.x] + [none] * n + row[self.x:])[:self.cols]
+        elif op in 'JK':
+            at = min(self.x, self.cols - 1)
+            self.cells[self.y] = (row[:at] + [none] * (self.cols - at) if parts[0] == 0
+                                  else [none] * (at + 1) + row[at + 1:] if parts[0] == 1 else self.blank())
+            if op == 'J' and parts[0] < 3:
+                for i in range(self.y + 1 if parts[0] == 0 else 0, self.y if parts[0] == 1 else self.lines):
+                    self.cells[i] = self.blank()
+        elif op == 'r':
+            self.top, self.end = n - 1, min(self.lines, (parts[1] if len(parts) > 1 else 0) or self.lines) - 1
+            self.x = self.y = 0
+        elif op in 'ST':
+            self.shift(self.top, self.end, n if op == 'S' else -n)
+        elif op in 'LM' and self.top <= self.y <= self.end:
+            self.shift(self.y, self.end, n if op == 'M' else -n)
+        elif op == 's':
+            self.saved = self.x, self.y
+        elif op == 'u':
+            self.x, self.y = self.saved
+        if op not in 'mXJK':  # (behind a full row the cursor waits at its end, and the next letter goes on the next row)
+            self.x, self.y = max(0, min(self.cols - 1, self.x)), max(0, min(self.lines - 1, self.y))
+
+
 def _win_codex_accept(listener, viewer):
     from multiprocessing import AuthenticationError
     while True:
@@ -29976,22 +30221,34 @@ def _win_codex_host(run):
         listener = Listener(_win_codex_pipe(run), family='AF_PIPE', authkey=key)
         reader, writer, resize, wait = _win_codex_console([sys.executable, str(Path(__file__).resolve()), 'codex-run', run])
         launched = True
-        screen = _WinCodexScreen()
+        screen, shown = _WinCodexScreen(), _WinCodexNow()
         writing = threading.Lock()
 
         def drain():
             while chunk := os.read(reader, 65536):
                 screen.put(chunk)
+                shown.put(chunk)
 
         def viewer(conn):
-            done = threading.Event()
+            done, follows, asks = threading.Event(), False, False
             with conn:
-                threading.Thread(target=screen.follow, args=(conn, done), daemon=True).start()
                 try:
                     while not done.is_set():
-                        msg = conn.recv_bytes(65537)
+                        # (a terminal program says its size first, the helper's _CodexWinTerm asks: nothing else may reach that one)
+                        msg = conn.recv_bytes(100000) if follows or asks or conn.poll(0.3) else b''
+                        if msg[:1] in (b'L', b'P'):
+                            asks = True
+                            with writing:
+                                conn.send_bytes(shown.answer(msg, lambda data: _win_codex_input(writer, data)))
+                            continue
+                        if not follows:
+                            follows = True
+                            threading.Thread(target=screen.follow, args=(conn, done), daemon=True).start()
                         if msg[:1] == b'R' and len(msg) == 5:
-                            resize(int.from_bytes(msg[1:3], 'little'), int.from_bytes(msg[3:], 'little'))
+                            size = int.from_bytes(msg[1:3], 'little'), int.from_bytes(msg[3:], 'little')
+                            resize(*size)
+                            if all(0 < n <= 2000 for n in size):
+                                shown.resize(*size)
                         elif msg[:1] == b'I':
                             with writing:
                                 _win_codex_input(writer, msg[1:])
@@ -30002,7 +30259,7 @@ def _win_codex_host(run):
 
         threading.Thread(target=drain, daemon=True).start()
         threading.Thread(target=_win_codex_accept, args=(listener, viewer), daemon=True).start()
-        codex_run_update(run, {'win_ready': True, 'win_owner': owner, 'win_pipe': key.hex()})
+        codex_run_update(run, {'win_ready': True, 'win_owner': owner, 'win_pipe': key.hex(), 'win_look': True})
         rc = wait()
         codex_run_update(run, {'ended': time.time(), 'status': 'stopped', 'win_pipe': None, 'rc': rc})
         return rc
@@ -30440,15 +30697,17 @@ def _codex_launch_check(rec, now):
     if IS_WIN:
         _win_codex_check()
         if a and not codex_is_own(a):
-            # Earlier Windows helpers did not add hooks. Preserve other hooks.
-            cmd = _codex_hook_cmd()
+            # Earlier Windows helpers did not add hooks, or added a slower command. Preserve other hooks.
+            cmd, path = _codex_hook_cmd(), Path(a['home']) / 'hooks.json'
+            there = path.exists()
             try:
-                path = Path(a['home']) / 'hooks.json'
-                if not path.exists():
-                    codex_write_hooks(a['home'], cmd)
-                    codex_trust_hooks(a['home'])
-            except Exception:
-                raise ValueError("Couldn't set up this account's Codex hooks. Check hooks.json and try again.") from None
+                old = json.loads(path.read_text(encoding='utf-8')) if there else {}
+                if codex_hooks_doc(old, cmd) != old and codex_set_hooks(a['home'], cmd) is None:
+                    raise OSError('not trusted')
+            except Exception as e:
+                if not there:
+                    raise ValueError("Couldn't set up this account's Codex hooks. Check hooks.json and try again.") from None
+                log(f'codex: the hooks of {path.parent.name} stay as they were ({type(e).__name__}: {str(e)[:120]})')
     if a.get('auth') != 'api_key' and codex_signed_out(rec.get('account'), now):  # resume and fork too
         raise ValueError(CODEX_SIGNED_OUT.format(name=a.get('name') or rec.get('account')))
     codex_flags(rec.get('opts') or {})  # options that don't go together are refused here
@@ -38193,6 +38452,12 @@ def shared_context(agent, cwd, home=None):
 # ---- the list
 
 def codex_status_now(r, mtime=None, info=None):
+    """_codex_status_said, and a chat that waited for a permission works again once its terminal shows the text box."""
+    status = _codex_status_said(r, mtime, info)
+    return 'busy' if status == 'waiting' and codex_prompt_gone(r) else status
+
+
+def _codex_status_said(r, mtime=None, info=None):
     """A run's status from its hooks, except where its transcript has gone on since the last one: a turn that ended is
     idle (Codex sends no Stop when it ends in an error, seen live: a 401 from the API), a chat that waited for a
     permission is working again once a tool has answered and none is left waiting (no hook says it was granted), and one
@@ -38264,6 +38529,317 @@ def codex_box_empty(screen):
         elif last is not None:
             last += row
     return None if last is None else all(d for _, d in last)
+
+
+# ---- a message typed into a running Codex chat's own box
+# Codex takes Enter during a turn as an addition to that turn: it ends the text it is writing or lets a command go on in the
+# background, or it lists the message over the box until the next step ("Messages to be submitted after next tool call").
+CODEX_KEPT = ('Messages to be submitted', 'Queued follow-up')  # over the box: messages Codex has and passes on by itself
+CODEX_IMAGE_RE = re.compile(r'\[Image #\d+\]')
+_CODEX_STYLE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|[\x0e\x0f]')
+
+# the line under a question or a menu
+_CODEX_MENU = re.compile(r'enter to (submit answer)|enter to|\benter \w+ \u00b7 esc |esc to (?:cancel|close|go back)', re.I)
+
+
+class _CodexView:
+    """One look at a Codex chat's screen. box: the text in its text box, '' when nothing is typed, None when the cursor isn't
+    in it: a permission, a menu, a search, a page of its own, or a screen that is still being drawn."""
+    def __init__(self, screen, x, y, cursor=True, scrolled=False):
+        raw = screen.split('\n')
+        self.rows = rows = [_CODEX_STYLE.sub('', r).rstrip() for r in raw]
+        self.at, self.scrolled, self.box, self.shell = (x, y), scrolled, None, False
+        line = lambda i: rows[i].startswith('\u2500' * 4)  # noqa: E731
+        self.top = next((i for i in range(min(y, len(rows)) - 1, -1, -1) if line(i)), None)
+        end = next((i for i in range(y + 1, len(rows)) if line(i)), None)
+        if not cursor or scrolled or self.top is None or end is None:
+            return
+        first = rows[self.top + 1][:1]
+        # (the same rows as in sb-core/term/textbox.rs: under the box are hints and a status line, never a choice)
+        below = [r for r in rows[end + 1:] if r]
+        if first not in (CODEX_BOX, '!') or len(below) > 5 or any(
+                not r.startswith(' ') or _CODEX_MENU.search(r) for r in below):
+            return
+        self.shell = first == '!'
+        self.box = '\n'.join([rows[self.top + 1][1:], *rows[self.top + 2:end]]).strip()
+        if not self.shell and codex_box_empty('\n'.join(raw[:end])):
+            self.box = ''
+
+    def kept(self):
+        """The messages Codex lists over its box, without their spaces."""
+        out, on = [], False
+        for r in self.rows[:self.top or 0]:
+            if r.lstrip('\u2022 ').startswith(CODEX_KEPT):
+                on = True
+            elif on and r.startswith('  \u21b3'):
+                out.append(_squash(r[3:]))
+            elif on and out and r.startswith('    '):
+                out[-1] += _squash(r)
+            elif r and not r.startswith('  '):
+                on = False
+        return out
+
+
+    def said(self, text):
+        """How often the page over the box shows this as a message of the person's. Codex puts it there as it takes it,
+        and in the file only when the prompt hooks are through, which can take seconds."""
+        return _squash('\n'.join(self.rows[:self.top or 0])).count(CODEX_BOX + _squash(text))
+
+
+def _squash(text):
+    return ''.join(_drawn(text).split())
+
+
+class _CodexTmux:
+    """The terminal of a running Codex chat. A key goes in only while the cursor is where the last look saw it, and tmux itself
+    checks that at the moment it presses it, so a permission that came in between never gets one."""
+    settle = 0
+
+    def __init__(self, run):
+        self.at = f'sb-{run}'
+
+    def ask(self, *args, data=None):
+        try:
+            r = subprocess.run(codex_tmux(*args), input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5,
+                               **({} if data else {'stdin': subprocess.DEVNULL}))
+            return r.stdout.decode('utf-8', 'replace') if r.returncode == 0 else None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+
+    def look(self):
+        got = self.ask('display-message', '-p', '-t', self.at, '#{cursor_x} #{cursor_y} #{cursor_flag} #{pane_in_mode}',
+                       ';', 'capture-pane', '-p', '-e', '-t', self.at)
+        head, _, screen = (got or '').partition('\n')
+        if not re.fullmatch(r'\d+ \d+ \d \d+', head):
+            return None
+        x, y, cursor, mode = map(int, head.split())
+        if mode:  # somebody scrolled back: keys would go to tmux
+            self.ask('send-keys', '-t', self.at, '-X', 'cancel')
+        return _CodexView(screen, x, y, bool(cursor), bool(mode))
+
+    def _if_there(self, view, do):
+        same = '#{&&:#{&&:#{==:#{cursor_x},%d},#{==:#{cursor_y},%d}},#{==:#{cursor_flag}#{pane_in_mode},10}}' % view.at
+        return self.ask('if-shell', '-F', '-t', self.at, same, do + ' ; display-message -p yes', 'display-message -p no') == 'yes\n'
+
+    def press(self, view, key):
+        return self._if_there(view, f'send-keys -t {self.at} {key}')
+
+    def paste(self, view, text):
+        if self.ask('load-buffer', '-b', self.at, '-', data=text.encode('utf-8')) is None:
+            return False
+        return self._if_there(view, f'paste-buffer -p -d -b {self.at} -t {self.at}')
+
+
+class _CodexWinTerm:
+    """The same for Windows, where the chat's own host has the terminal (_win_codex_host) and does the check."""
+    KEYS = {'Enter': b'\r', 'C-c': b'\x03', 'BSpace': b'\x7f', 'Up': b'\x1b[A'}
+    settle = 0.4  # Codex on Windows takes an Enter right behind fast typing for a part of a paste
+
+    def __init__(self, rec):
+        self.rec, self.conn = rec, None
+
+    def ask(self, msg):
+        from multiprocessing import AuthenticationError
+        from multiprocessing.connection import Client
+        try:
+            if not self.conn:
+                self.conn = Client(_win_codex_pipe(self.rec['run']), family='AF_PIPE', authkey=bytes.fromhex(self.rec['win_pipe']))
+            self.conn.send_bytes(msg)
+            return self.conn.recv_bytes() if self.conn.poll(5) else None
+        except (OSError, EOFError, KeyError, ValueError, TypeError, AuthenticationError):
+            return None
+
+    def look(self):
+        try:
+            d = json.loads(self.ask(b'L') or b'')
+            return _CodexView(d['screen'], d['x'], d['y'], d['cursor'])
+        except (ValueError, KeyError, TypeError):
+            return None
+
+    def _if_there(self, view, data):
+        return self.ask(b'P' + b''.join(n.to_bytes(2, 'little') for n in view.at) + data) == b'1'
+
+    def press(self, view, key):
+        return self._if_there(view, self.KEYS[key])
+
+    def paste(self, view, text):
+        return self._if_there(view, b'\x1b[200~' + text.replace('\n', '\r').encode('utf-8') + b'\x1b[201~')
+
+
+def _codex_term(rec):
+    """The terminal of a chat that runs here, or None: a chat of a Windows host from before it could be asked."""
+    if IS_WIN:
+        return _CodexWinTerm(rec) if rec.get('win_look') and rec.get('win_pipe') else None
+    return _CodexTmux(rec['run'])
+
+
+def codex_prompt_gone(r):
+    """Whether the terminal of a chat that waited for a permission shows its text box again: nothing says that it was granted
+    until the command is over."""
+    if r.get('ext') or not r.get('run') or r.get('ended') or time.time() - (r.get('hook_at') or 0) < 5:
+        return False
+    term = _codex_term(r)
+    view = term and term.look()
+    return bool(view) and view.box is not None
+
+
+def _codex_ours(shown, text):
+    """Whether the box holds this message. Codex folds a long paste into a chip and scrolls a tall one."""
+    m = re.fullmatch(r'\[Pasted Content (\d+) chars\]', shown)
+    if m:
+        return abs(int(m[1]) - len(text)) <= 2
+    up = '\u2191'  # at the end of the first row while there is more above it
+    a, b = (_squash(x).replace(up, '') for x in (shown, text))
+    return bool(a) and (a == b or up in shown and b.endswith(a)) or bool(_codex_image(text) and CODEX_IMAGE_RE.fullmatch(shown))
+
+
+def _codex_image(text):
+    """A message that is only the path of one picture: Codex takes the picture itself."""
+    return re.fullmatch(r'(?:/|~/|[A-Za-z]:\\)[^\n]*\.(?:png|jpe?g|gif|webp)', text.strip(), re.I)
+
+
+def _codex_said(raw, text, since):
+    """Whether this line of the chat's file is this message. Codex can join messages it had kept into one."""
+    got = codex_line(raw)
+    if not got or got[0] != 'event_msg' or (got[2] or since) < since:
+        return False
+    p = got[1]
+    item = p.get('item') if p.get('type') == 'item_completed' else None
+    if isinstance(item, dict) and item.get('type') == 'UserMessage':
+        said = _codex_text(item)
+        pictures = any(isinstance(x, dict) and 'image' in str(x.get('type')) for x in item.get('content') or [])
+    elif p.get('type') == 'user_message' and isinstance(p.get('message'), str):
+        said, pictures = p['message'], bool(p.get('images') or p.get('local_images'))
+    else:
+        return False
+    return _squash(said) == _squash(text) or f'\n{text.strip()}\n' in f'\n{said.strip()}\n' or bool(
+        pictures and _codex_image(text) and (not said.strip() or CODEX_IMAGE_RE.fullmatch(said.strip())))
+
+
+def _codex_make_room(term, text, young, clock=time.monotonic, sleep=time.sleep):
+    """(why not, view, draft): a view with an empty box, or with this message in it from a try before. A draft goes into
+    Codex's own history with Ctrl+C, and only once it has stood still for a second; _codex_give_back brings it back."""
+    begun = clock()
+    was, since, pressed, draft, view = None, begun, None, None, None
+    while clock() - begun < ATTACH_CLEAR:
+        view = term.look()
+        if view is None:
+            return 'slow', None, draft
+        now = clock()
+        seen = (view.box, view.shell, view.box is None and view.scrolled)
+        if seen != was:
+            was, since = seen, now
+        if view.box is None:
+            hint = next(filter(None, map(_CODEX_MENU.search, [r for r in view.rows if r][-6:])), None)
+            if now - since > (1.5 if hint or not young else ATTACH_CLEAR):
+                if hint:
+                    return ('question' if hint[1] else 'menu'), None, draft
+                break
+        elif not view.shell and (view.box == '' or _codex_ours(view.box, text)):
+            return None, view, draft
+        elif pressed == seen and now - since > 2.5:
+            return ('shell' if view.shell else 'draft'), None, draft  # the key does nothing here
+        elif pressed != seen and now - since >= 1:
+            if term.press(view, 'C-c' if view.box else 'BSpace'):
+                pressed, draft = seen, (view.box, view.shell) if view.box else draft
+        sleep(0.05)
+    if was and was[0] is not None:
+        return 'typing', None, draft
+    return ('nobox' if young or not view or not any(view.rows) else 'menu'), None, draft
+
+
+def _codex_give_back(term, text, draft, clock=time.monotonic, sleep=time.sleep):
+    """The draft that made room, back into the box: it is the one before this message in Codex's history."""
+    def until(want):
+        end = clock() + 1
+        while clock() < end:
+            view = term.look()
+            if view is None or view.box is not None and want(view):
+                return view
+            sleep(0.03)
+    view = until(lambda v: v.box == '' and not v.shell)
+    if view and term.press(view, 'Up'):
+        view = until(lambda v: _codex_ours(v.box, text))
+        if view and term.press(view, 'Up'):
+            return bool(until(lambda v: (v.box, v.shell) == draft))
+    return False
+
+
+def _codex_type(rec, term, text, said, clock=time.monotonic, sleep=time.sleep):
+    """'sent', 'later' (Enter was not pressed) or 'unclear' (it was, and nothing shows the message): never a second try."""
+    young = rec.get('status') == 'starting' or time.time() - (rec.get('created') or 0) < 20
+    why, view, draft = _codex_make_room(term, text, young, clock, sleep)
+    if why:
+        said['why'] = why
+        return 'later'
+    if not view.box:
+        # A space in front keeps / and ! from being a command, one behind closes the lists that @ and $ open. Codex cuts both off.
+        put = text if _codex_image(text) else (' ' if text.lstrip()[:1] in ('/', '!') else '') + text.strip() + ' '
+        if not term.paste(view, put):
+            said['why'] = 'typing'
+            return 'later'
+        sleep(term.settle)
+    begun, since = clock(), time.time() - 1
+    while True:
+        view = term.look()
+        ours = view is not None and not view.shell and view.box and _codex_ours(view.box, text)
+        if ours:
+            kept, was_said, path, size = view.kept(), view.said(text), rec.get('transcript'), 0
+            try:
+                size = os.path.getsize(path) if path else 0
+            except OSError:
+                pass
+            if term.press(view, 'Enter'):
+                break
+        if clock() - begun > 3:
+            said['why'] = 'echo' if view is None or not view.box or ours else 'typing'
+            return 'later'
+        sleep(0.03)
+    entered, pending, outcome = clock(), b'', 'unclear'
+    while outcome == 'unclear' and clock() - entered < 14:  # (a prompt hook runs first, and some take seconds)
+        now = codex_run_get(rec['run']) or rec
+        if now.get('transcript') != path:  # the chat's first message, or /new just before
+            path, size, pending = now.get('transcript'), 0, b''
+        try:
+            with open(path or '', 'rb') as f:
+                f.seek(size)
+                got = f.read()
+            size += len(got)
+            *lines, pending = (pending + got).split(b'\n')
+        except OSError:
+            lines = []
+        if any(_codex_said(x, text, since) for x in lines):
+            outcome = 'sent'
+            break
+        view = term.look()
+        if view:
+            mine = _squash(text)
+            has = lambda rows: sum(k == mine or CODEX_IMAGE_RE.fullmatch(k) is not None and bool(_codex_image(text))  # noqa: E731
+                                   or len(k) > 5 and k[-1] == '\u2026' and mine.startswith(k[:-1]) for k in rows)
+            if has(view.kept()) > has(kept) or view.said(text) > was_said:
+                outcome = 'sent'
+                break
+        sleep(0.05)
+    if draft and outcome == 'sent':
+        _codex_give_back(term, text, draft, clock, sleep)
+    return outcome
+
+
+def _codex_send(rec, text, said):
+    """_busy_send for a Codex chat. 'queue': it doesn't run here, so it starts with the message."""
+    if rec.get('ext') or rec.get('ended') or not rec.get('run'):
+        return 'queue'
+    alive = codex_alive()
+    if isinstance(alive, _NoRuns):
+        said['why'] = 'slow'
+        return 'later'
+    if rec['run'] not in alive:
+        return 'queue'
+    if codex_status_now(rec) == 'waiting':
+        said['why'] = 'question'
+        return 'later'
+    term = _codex_term(rec)
+    return _codex_type(rec, term, text, said) if term else 'queue'
 
 
 _TOML_STR = r'"(?:[^"\\]|\\.)*"|\'[^\']*\''
@@ -38698,6 +39274,7 @@ def rpc_codex(verb, req, now, rec, alive=None, runner=None):
         theirs = bool(rec.get('ext')) and codex_ext_busy(rec, now)
         busy = theirs or running and codex_status_now(rec) in ('busy', 'waiting')
         return {'ok': True, 'live': busy, 'subagents': [], 'commands': [], 'replying': busy, 'pending': [], 'lasting': [],
+                **({'status': codex_status_now(rec)} if running else {}),
                 'summary': ('Codex is still replying in a terminal on that computer.' if theirs else 'Codex is still replying.') if busy else ''}
     if verb == 'subagents':  # Codex keeps no transcripts of its own helpers
         return {'ok': True, 'sid': sid, 'agents': [], 'counts': dict.fromkeys(('running', 'finished', 'failed', 'stopped'), 0),

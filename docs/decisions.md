@@ -719,3 +719,10 @@ usage that will expire unused protects nothing.
 - 2026-12-29. Keep published history intact. Correct obsolete documentation links in the current files.
   Preserve required license and attribution notices. Review any proposed change to older revisions separately
   before agreeing to it. Keep the revision inventory out of public documents.
+- 2026-12-31. Which Codex hooks Switchboard trusts on the person's own `~/.codex`: only the ones it gives on the command
+  line of that run. Three things must fit. The command is exactly the one just given. The name Codex lists is the made-up
+  path for command-line options (`/<session-flags>/config.toml`, on Windows `C:\<session-flags>\config.toml`), an event and
+  `0:0`, from start to end. The source Codex lists is `sessionFlags`. A file, a project folder or a config somebody else
+  controls can't widen this: Codex names a hook from a file by that file's own path, with the source `user` or `project`,
+  Windows allows no `<` in a file name, and on a Mac or Linux only root can make a folder in `/`. The hash is the one Codex
+  gives for that hook, and it's passed for this run only. Nothing is written to `~/.codex`.

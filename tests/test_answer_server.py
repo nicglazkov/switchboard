@@ -483,6 +483,47 @@ class AnswerServerTest(unittest.TestCase):
         self.assertEqual([r['text'] for r in self.m.got('busy_send')], ['Turn 1', 'Turn 2', 'Turn 3'])
         self.assertFalse(self.m.got('resume') or self.m.got('stop'))
 
+    def carried(self, app, origin='chat', mid='message-c', text='From a chat'):
+        """A message that Switchboard carries for another chat, with a clock that runs on its own while it waits."""
+        now = [time.time()]
+        app.clock = app.fleet.clock = lambda: now[0]
+        began = now[0]
+        app.sleep = lambda s: now.__setitem__(0, now[0] + (1 if now[0] - began < 200 else 60))
+        body = dict(machine='desk', sid=SID, text=text, when='idle', id=mid)
+        job = (app.post('/api/message', dict(body, wake=True), APP) if origin == 'app' else app.message(body, origin, None))['job']
+        return dict(self.wait(app, job)), now[0] - began
+
+    def test_a_message_from_another_chat_goes_into_the_running_chat(self):
+        for origin in ('chat', 'subchat'):
+            for busy in (dict(status='idle', live=True, commands=['sleep 9999']), dict(status='idle', live=True, subagents=['Look']),
+                         dict(status='busy', live=True, replying=True)):
+                with self.subTest(origin=origin, busy=busy):
+                    app = self.idle_chat('sent')
+                    self.m.row['status'] = busy['status']
+                    app.fleet.poll()
+                    self.m.said['busy'] = dict(dict(replying=False, commands=[], subagents=[], pending=[]), **busy)
+                    done, took = self.carried(app, origin)
+                    self.assertEqual((done['state'], done.get('sid')), ('done', SID), done.get('error'))
+                    self.assertLess(took, 5)
+                    self.assertEqual([r['text'] for r in self.m.got('busy_send')], ['From a chat'])
+                    self.assertFalse(self.m.got('resume') or self.m.got('stop') or self.m.got('answer'))
+
+    def test_messages_from_other_chats_each_go_in_and_say_why_when_they_cannot(self):
+        app = self.idle_chat('sent')
+        self.m.said['busy'] = dict(replying=False, commands=['sleep 9999'], subagents=[], pending=[], live=True, status='idle')
+        jobs = [app.message(dict(machine='desk', sid=SID, text=f'Part {i}', when='idle', id=f'message-{i}'), 'subchat', None)['job'] for i in (1, 2)]
+        self.assertEqual([self.wait(app, j)['state'] for j in jobs], ['done', 'done'])
+        self.assertEqual([r['text'] for r in self.m.got('busy_send')], ['Part 1', 'Part 2'])
+        app = self.idle_chat('later')
+        self.m.said['busy'] = dict(replying=False, commands=['sleep 9999'], subagents=[], pending=[], live=True, status='idle')
+        self.m.said['busy_send'] = dict(delivery='later', why='draft')
+        done, took = self.carried(app, mid='message-3')
+        self.assertEqual(done['state'], 'error')
+        self.assertIn(server.ATTACH_WHY['draft'], done['error'])
+        self.assertIn('after 4 hours, so the message was not sent', done['error'])
+        self.assertLess(took, server.CHILD_WAIT + 60)
+        self.assertFalse(self.m.got('resume') or self.m.got('stop'))
+
     def test_a_spoken_message_stays_in_the_same_running_chat(self):
         app = self.idle_chat('sent')
         job = app.post('/api/message', dict(machine='desk', sid=SID, text='Next', id='message-a', wake=True, voice=True), APP)['job']
@@ -493,11 +534,123 @@ class AnswerServerTest(unittest.TestCase):
         self.assertFalse(self.m.got('resume') or self.m.got('stop'))
 
     def test_an_idle_chat_that_cannot_take_the_text_still_gets_the_message(self):
-        for refused in ('later', 'queue'):
-            app = self.idle_chat(refused)
+        for refused, why in (('later', 'echo'), ('later', None), ('queue', None), ('later', 'menu')):
+            with self.subTest(refused=refused, why=why):
+                app = self.idle_chat(refused)
+                self.m.said['busy_send'] = dict(delivery=refused, **({'why': why} if why else {}))
+                done, took = self.carried(app, 'app')
+                self.assertEqual(done['state'], 'done')
+                self.assertTrue(server.BOX_PATIENCE <= took < server.BOX_PATIENCE + 60, took)
+                self.assertGreater(len(self.m.got('busy_send')), 4)
+                self.assertEqual([bool(r.get('close_menu')) for r in self.m.got('busy_send')][-2:], [False, why == 'menu'])
+                self.assertEqual(len(self.m.got('resume')), 1)
+
+    def test_an_idle_chat_with_a_persons_words_in_its_box_is_never_restarted(self):
+        for why in server.BOX_KEEPS:
+            with self.subTest(why=why):
+                app = self.idle_chat('later')
+                self.m.said['busy_send'] = dict(delivery='later', why=why)
+                now, notes = [time.time()], set()
+                began = now[0]
+                app.clock = app.fleet.clock = lambda: now[0]
+
+                def sleep(s):
+                    now[0] += 1 if now[0] - began < 100 else 600
+                    notes.update(j.get('note') for j in app.jobs.values())
+                    if now[0] - began > 5 * 3600:
+                        self.m.said['busy_send'] = dict(delivery='sent')
+                app.sleep = sleep
+                job = app.post('/api/message', dict(machine='desk', sid=SID, text='Next', id='message-a', wake=True), APP)['job']
+                self.assertEqual(self.wait(app, job)['state'], 'done')
+                self.assertIn(server.ATTACH_WHY[why], notes)
+                self.assertFalse(self.m.got('resume') or self.m.got('stop'))
+                app = self.idle_chat('later')
+                self.m.said['busy_send'] = dict(delivery='later', why=why)
+                done, took = self.carried(app)  # another chat's: its sender hears why in the end
+                self.assertIn(server.ATTACH_WHY[why], done['error'])
+                self.assertFalse(self.m.got('resume') or self.m.got('stop'))
+
+    def test_a_chat_that_falls_asleep_while_its_box_is_waited_for_starts_with_the_message(self):
+        app = self.idle_chat('later')
+        self.m.said['busy_send'] = dict(delivery='later', why='draft')
+        now = [time.time()]
+        app.clock = app.fleet.clock = lambda: now[0]
+        began = now[0]
+
+        def sleep(s):
+            now[0] += max(s, 1)
+            if now[0] - began > 20:
+                self.m.row['status'] = 'stopped'
+                self.m.said['busy'] = dict(status='stopped', replying=False, live=False)
+        app.sleep = sleep
+        job = app.post('/api/message', dict(machine='desk', sid=SID, text='Next', id='message-a', wake=True), APP)['job']
+        self.assertEqual(self.wait(app, job)['state'], 'done')
+        self.assertEqual(len(self.m.got('resume')), 1)
+        self.assertLess(now[0] - began, 120)
+
+    def test_spoken_and_queued_words_wait_as_long_as_typed_ones(self):
+        for origin in ('voice', 'queue'):
+            with self.subTest(origin=origin):
+                app = self.idle_chat('later')
+                self.m.features.append('busy_still')
+                app.fleet.poll()
+                self.m.said['busy'] = dict(replying=False, commands=['sleep 9999'], subagents=[], pending=[], live=True, status='idle')
+                self.m.said['busy_send'] = dict(delivery='later', why='draft')
+                now = [time.time()]
+                began = now[0]
+                app.clock = app.fleet.clock = lambda: now[0]
+
+                def sleep(s):
+                    now[0] += 600
+                    if now[0] - began > server.CHILD_WAIT + 3600:
+                        self.m.said['busy_send'] = dict(delivery='sent')
+                app.sleep = sleep
+                body = dict(machine='desk', sid=SID, text='Next')
+                job = (app.post('/api/message', dict(body, id='message-a', wake=True, voice=True), APP) if origin == 'voice' else app.message(
+                    dict(body, when='idle'), origin, None, queue=dict(jid='s-000000000001', start_id='0' * 12, still=None)))['job']
+                self.assertEqual(self.wait(app, job)['state'], 'done')
+
+    def codex_chat(self, status, delivery, why=None, feature=True):
+        app = self.chat(status=status, agent='codex')
+        self.m.features += ['busy_send', 'idle_send', *(['codex_send'] if feature else [])]
+        app.fleet.poll()
+        self.m.said['busy'] = dict(status=status, replying=status == 'busy', live=status == 'busy')
+        self.m.said['busy_send'] = dict(delivery=delivery, **({'why': why} if why else {}))
+        return app
+
+    def test_messages_go_into_a_running_codex_chat_without_a_restart(self):
+        for status in ('busy', 'idle'):
+            for when in ({}, {'when': 'now'}):
+                app = self.codex_chat(status, 'sent')
+                for n in ('1', '2', '3'):
+                    job = app.post('/api/message', dict(machine='desk', sid=SID, text='Turn ' + n, id='message-' + n, wake=True, **when), APP)['job']
+                    self.assertEqual(self.wait(app, job)['state'], 'done')
+                self.assertEqual([r['text'] for r in self.m.got('busy_send')], ['Turn 1', 'Turn 2', 'Turn 3'])
+                self.assertFalse(self.m.got('resume') or self.m.got('stop'))
+
+    def test_an_older_helper_or_a_codex_chat_that_sleeps_starts_with_the_message(self):
+        for feature, asked in ((False, 0), (True, 1)):
+            app = self.codex_chat('idle', 'queue', feature=feature)
             job = app.post('/api/message', dict(machine='desk', sid=SID, text='Next', id='message-a', wake=True), APP)['job']
             self.assertEqual(self.wait(app, job)['state'], 'done')
-            self.assertEqual((len(self.m.got('busy_send')), len(self.m.got('resume'))), (1, 1))
+            self.assertEqual((len(self.m.got('busy_send')), len(self.m.got('resume'))), (asked, 1))
+
+    def test_an_idle_codex_chat_is_not_restarted_while_its_box_is_in_use(self):
+        for why, restarts in (('typing', 0), ('menu', 1)):
+            app = self.codex_chat('idle', 'later', why)
+            now, notes = [time.time()], []
+            app.clock = lambda now=now: now[0]
+
+            def again(jid, *args):
+                notes.append(app.jobs[jid]['note'])
+                now[0] += 40
+                if why == 'typing' and len(notes) == 3:
+                    self.m.said['busy_send'] = dict(delivery='sent')
+            app._wait_on = again
+            job = app.post('/api/message', dict(machine='desk', sid=SID, text='Next', id='message-a', wake=True), APP)['job']
+            self.assertEqual(self.wait(app, job)['state'], 'done')
+            self.assertEqual(len(self.m.got('resume')), restarts)
+            self.assertEqual(notes[0], server.ATTACH_WHY[why])
 
     def test_a_refused_message_says_why_and_is_tried_again_soon(self):
         for why, words in (('draft', "Waiting for a draft in the chat's terminal to be sent or cleared."),
@@ -530,6 +683,7 @@ class AnswerServerTest(unittest.TestCase):
         app.poll_every = 3
         self.m.row['status'] = 'waiting'
         self.m.said['busy'] = dict(status='waiting', replying=False, live=False)
+        self.m.said['busy_send'] = dict(delivery='later', why='question')
         if seen:
             app.fleet.poll()
         start, lists = now[0], len(self.m.got('list'))
@@ -538,13 +692,14 @@ class AnswerServerTest(unittest.TestCase):
             now[0] += s
             if shut[0] is None and now[0] - start >= closes:
                 early.extend(self.m.got('busy_send') + self.m.got('resume'))
+                self.m.said['busy_send'] = dict(delivery='sent')
                 shut[0] = now[0]
                 self.m.row['status'] = says
                 self.m.said['busy'] = dict(status=says, replying=says == 'busy', live=says == 'busy')
         app.sleep = sleep
         job = app.post('/api/message', dict(machine='desk', sid=SID, text='Next', id='message-a', wake=True), APP)['job']
         self.assertEqual(self.wait(app, job)['state'], 'done')
-        self.assertEqual((len(self.m.got('busy_send')), len(self.m.got('resume'))), (1, 0))
+        self.assertEqual((len(self.m.got('busy_send')) - len(early), len(self.m.got('resume'))), (1, 0))
         return now[0] - shut[0], len(self.m.got('list')) - lists, early
 
     def test_a_message_goes_in_soon_after_a_menu_is_closed(self):
@@ -559,7 +714,29 @@ class AnswerServerTest(unittest.TestCase):
         took, lists, early = self.menu_wait(True, 3 * 3600)
         self.assertLess(took, 61)
         self.assertLess(lists, 520)
-        self.assertFalse(early)
+        self.assertTrue(0 < len(early) < 20 and all(r.get('close_menu') for r in early), 'a look every ten minutes, which never answers')
+
+    def test_a_list_of_running_commands_left_open_is_closed_but_not_during_a_reply(self):
+        for replying in (False, True):
+            app = self.idle_chat('later')
+            now = [time.time()]
+            app.clock = app.fleet.clock = lambda: now[0]
+            self.m.row['status'] = 'busy'
+            self.m.said['busy'] = dict(status='busy', live=True, replying=replying, commands=['sleep 900'])
+            self.m.said['busy_send'] = dict(delivery='later', why='menu')
+            app.fleet.poll()
+            begun = now[0]
+
+            def again(jid, *args):
+                now[0] += 10
+                if any(r.get('close_menu') for r in self.m.got('busy_send')) or now[0] - begun > 400:
+                    self.m.said['busy_send'] = dict(delivery='sent')
+                    app.jobs[jid]['attach_at'] = 0
+            app._wait_on = again
+            job = app.post('/api/message', dict(machine='desk', sid=SID, text='Next', id='message-a', wake=True), APP)['job']
+            self.assertEqual(self.wait(app, job)['state'], 'done')
+            self.assertEqual(any(r.get('close_menu') for r in self.m.got('busy_send')), not replying)
+            self.assertFalse(self.m.got('resume'))
 
     def test_a_change_in_the_chat_tries_a_refused_message_at_once(self):
         app = self.busy_chat()

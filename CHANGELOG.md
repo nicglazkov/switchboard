@@ -3,6 +3,23 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.60 (2026-12-31)
+
+### Changed
+
+- A message to a Codex chat goes into the running chat within seconds, also while Codex works. Before, it waited until the whole reply was over.
+- Messages between chats arrive while the other chat works. Before, they waited for its background work, and after four hours they failed.
+- If the home computer doesn’t answer, the desktop app says so after 15 seconds. Before, the message only said “Sending”.
+- A chat that wrote a message that couldn’t be delivered is told why, and gets its text back.
+
+### Fixed
+
+- A message no longer restarts a waiting Claude chat because of a draft in its terminal. The draft stays.
+- A menu that was left open in a chat’s terminal no longer holds a message back for more than about a minute and a half.
+- A message to a long chat that had been quiet for a while is sent. Before, it could end with “Not sure it arrived”.
+- Windows: Codex gets a message about four seconds sooner, and new Codex chats no longer stop at “Hooks need review” because of Switchboard.
+- Windows: The open terminal of a chat comes back by itself after you send a message.
+
 ## 0.9.59 (2026-12-30)
 
 ### Changed

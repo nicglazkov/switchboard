@@ -213,10 +213,14 @@ It isn't hidden like a sent task, and the apps can show it under its parent. Old
   Code, Codex, Antigravity, OpenCode and GitHub Copilot via Switchboard's MCP server). When a sub-chat finishes, fails,
   stops unexpectedly or asks something, Switchboard also delivers that up to the parent chat automatically so the parent
   never has to poll `check()`. Each update arrives once even across restarts, is skipped if the parent already read it
-  with `check()`, wakes an idle or sleeping parent, waits for a working parent to finish its reply, batches updates that
+  with `check()`, wakes a sleeping parent, reaches a working Claude Code or Codex parent during its reply (other agents get
+  it when the reply ends) without stopping its subagents or commands, waits while a question is open, batches updates that
   arrive close together into one message, marks the text as from the sub-chat and not from the user, never lets a parent
-  answer a permission prompt by accident, and pauses automatic wakeups if two chats loop back and forth.
-- **Follow-ups**: the parent can send it another message once it has reported. It can't write to your other chats.
+  answer a permission prompt by accident, and pauses automatic wakeups if two chats loop back and forth. If Switchboard can't confirm that an update
+  arrived, it never sends it again: the parent is told so, with how it began, in its next message or after a minute.
+- **Follow-ups**: the parent can send a working Claude Code or Codex chat another message at any time, and other agents once they've
+  reported. If a message can't go in after 15 minutes, the parent is told why, and Switchboard keeps trying for 4 hours. If it never
+  arrives, the parent gets the reason and the text back. It can't write to your other chats.
 - **Switched to another agent**: when you switch one of these chats, its parent reads and writes to the chat that took over,
   and is told which agent answers now. If Switchboard can't tell for sure which chat took over, nothing is sent and the
   parent is told why.

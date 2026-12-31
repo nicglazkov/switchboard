@@ -211,7 +211,7 @@ class InstallTest(unittest.TestCase):
                 self.assertTrue(self.sb._hook_cmd(path, f, 'hook').startswith(want + '-I -c "import sys'))
                 self.assertEqual(self.sb._cmd(path, f, 'statusline'), want + '"C:/Users/Example User/sb.py" statusline')
             self.assertTrue(self.sb._sb_hook(self.sb._hook_cmd(exe, f, 'hook')))
-            self.assertTrue(self.sb._hook_cmd(exe, f, 'codex-hook').startswith(f'"{exe}" -c "import sys'))
+            self.assertEqual(self.sb._hook_cmd(exe, f, 'codex-hook'), self.sb._fast_cmd(exe, f, 'codex-hook'))
             self.assertEqual(self.sb._cmd('python', 'C:/sb.py', 'hook'), 'python C:/sb.py hook')
 
     def test_a_hook_whose_file_is_gone_lets_the_message_through(self):
@@ -233,8 +233,6 @@ class InstallTest(unittest.TestCase):
             for index, shell in enumerate(shells):
                 with self.subTest(shell=index, windows=win):
                     for verb, cmd in cmds.items():
-                        if verb == 'codex-hook' and index and os.name == 'nt':
-                            continue  # Codex uses cmd
                         def run():
                             return shell(cmd, cwd=chat, input='said', capture_output=True, text=True, timeout=60)
                         f.unlink(missing_ok=True)

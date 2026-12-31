@@ -2866,7 +2866,7 @@ class Dispatch:
     LINKS, topic = ORIGIN_LINKS, staticmethod(quick_topic)
     # what a task's record keeps of one turn of its chat: a message to it starts over (subchats.tell)
     PER_TURN = ASK_KEYS + ('report', 'report_end', 'note', 'unread', 'blind', 'error', 'failed_at', 'unsure', 'done_at', 'read_at', 'stopped', 'stop_after', 'stop_tries',
-                           'answered', 'without', 'launched', 'old', 'before', 'unsent', 'stop')
+                           'answered', 'without', 'launched', 'old', 'before', 'unsent', 'undelivered', 'stop')
 
     def __init__(self, app, auto, http_error):
         self.app, self.auto, self.HttpError = app, auto, http_error
@@ -3097,6 +3097,12 @@ class Dispatch:
                 rec.update(state='working', launched=now)
             else:
                 why = 'Switchboard was interrupted while it sent it.' if j.get('error') == LOST else j.get('error') or 'It gave no reason.'
+                text = next((x.get('text') for x in (j.get('plan') or {}).get('said') or () if isinstance(x, dict)), None)
+                rec['undelivered'] = {'why': ('It may have arrived. Ask the user before you send it again. ' if unsure else '') + why,
+                                      'text': text.partition('\n\n')[2] or text if isinstance(text, str) else None}
+                if was.get('state') == 'working':  # it still does what it was told before
+                    rec.update(state='working', launched=now, unsent=True, unsure=unsure)
+                    return
                 rec.update(state='failed', done_at=now, unsure=unsure, unsent=True, error=('The message may not have reached that chat. Ask the user before you '
                            'send it again. ' if unsure else 'The message did not reach that chat. ') + why)
                 rec.pop('stop', None)
@@ -3622,6 +3628,8 @@ class Dispatch:
             raise self.HttpError(404, 'No task with that id. Ids are kept for a week.')
         if src is not None:
             self._reader(did, src)
+        if self.subs and (src or {}).get('sid'):
+            self.subs.checked[did] = app.clock()
         if rec.get('sub') and self.subs:
             try:
                 self.subs.follow(did)  # the person may have switched it to another agent
@@ -3709,6 +3717,13 @@ class Dispatch:
                            ('Answer it yourself with tell_chat whenever you can; passing it on to the user with pass_on is only a last resort.' if rec.get('sub') else
                             'The user sees the question in Needs you, and you can still answer it with tell_chat.' if rec.get('passed_on') else
                             "Answer it yourself with tell_chat whenever you can. Only as a last resort, if only the user can decide, call check with pass_on."))
+        if rec.get('undelivered'):
+            out['note'] = ' '.join(x for x in (out.get('note'), subchats_mod.undelivered(rec)) if x)
+        elif rec['state'] == 'starting' and rec.get('tell'):
+            with app.jobs_lock:
+                j = app.jobs.get(rec.get('job')) or {}
+                if j.get('step') == 'waiting' and j.get('note'):
+                    out['note'] = f"Your message has not arrived yet. {j['note']}"
         if rec.get('stop') and rec['state'] not in ENDED:
             out.update(stopping=True, note=self.sent.stopping_note(rec))
         if rec.get('switched'):

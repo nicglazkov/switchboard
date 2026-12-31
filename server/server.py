@@ -10,6 +10,7 @@ from urllib.request import urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import board_stream  # noqa: E402
+import carryon as carryon_mod  # noqa: E402
 import chatnames  # noqa: E402
 import durable  # noqa: E402
 import fleet as fleet_mod  # noqa: E402
@@ -165,6 +166,9 @@ ATTACH_WHY = {  # by the `why` of the helper's busy_send
     **dict.fromkeys(('echo', 'nobox', 'lock', 'start', 'slow'), "The chat's terminal wasn't ready. Trying again."),
     'list': 'Waiting for a complete chat list from this computer.',
 }
+BOX_PATIENCE = 60  # an idle chat whose box can't take a message is restarted with it only after this many seconds of tries
+# ... and never while the box holds words of a person's, or a question: a restart would throw them away
+BOX_KEEPS = ('draft', 'typing', 'question', 'shell', 'agent')
 WAIT_SOON = 15  # and as often as a job is polled for this many seconds after the chat said something ended
 # A menu in the chat's terminal closes without a word from Claude Code: only its list tells. While a message waits for one,
 # the list is asked for this often, for the first ten minutes (an ask costs that computer a third of a second of work).
@@ -2159,8 +2163,13 @@ class App:
         said = {'text': text, 'id': mid, 'by': self._who(body, origin, peer)}
         if personal:
             said['personal'] = True
-            if not wait_awake and (s.get('agent') or 'claude') == 'claude' and when == 'idle':
+            if not wait_awake and ((s.get('agent') or 'claude') == 'claude' and when == 'idle' or s.get('agent') == 'codex'):
                 said['busy_send'] = True
+        elif origin in ('chat', 'subchat') and not wait_awake and when == 'idle' and (s.get('agent') or 'claude') == 'claude':
+            # From another chat: into the running chat too, and it waits its turn like a person's (docs/features/chats-sent-by-claude.md).
+            said.update(busy_send=True, owned_send=True)
+        elif queue and (s.get('agent') or 'claude') == 'claude' and 'busy_still' in features:
+            said['busy_send'] = True  # after its limit: a command left running there must not hold it back
         if durable and body.get('wake') is True and when == 'idle':
             said['owned_send'] = True
         if durable and waiting and can_answer:
@@ -2892,16 +2901,32 @@ class App:
     def _idle_send(self, name):
         return 'idle_send' in ((self.fleet.state.get(name) or {}).get('features') or [])
 
-    def _send_during_turn(self, jid, name, sid):
+    def _menu_left(self, jid, name, sid, b):
+        """Whether a list a person left open (/model, or the commands that still run) has been in the way for a minute, in a Claude chat
+        that isn't replying and asks nothing we know of. The helper closes such a list, never a question. Not again for ten minutes."""
+        row = next((r for r in (self.fleet.state.get(name) or {}).get('sessions') or [] if r.get('sid') == sid), {})
+        with self.jobs_lock:
+            job = self.jobs[jid]
+            listed = b['live'] and not b.get('replying') and not b.get('subagents') and job.get('attach_why') == 'menu'
+            if not ('waiting' in (b.get('status'), row.get('status')) or listed) or row.get('asks') or (row.get('agent') or 'claude') != 'claude':
+                job.pop('menu_from', None)
+                return False
+            now = self.clock()
+            if now - job.setdefault('menu_from', now) < BOX_PATIENCE:
+                return False
+            job.update(menu_from=now + 540, attach_at=now)
+            return True
+
+    def _send_during_turn(self, jid, name, sid, menu=False):
         machine = self.fleet.state.get(name) or {}
         row = next((r for r in machine.get('sessions') or [] if r.get('sid') == sid), {})
-        if ('busy_send' not in (machine.get('features') or []) or not machine.get('online')
-                or row.get('kind') != 'background' or (row.get('agent') or 'claude') != 'claude'
-                or row.get('asks') or row.get('waiting') or row.get('status') == 'waiting'):
+        need = {'claude': 'busy_send', 'codex': 'codex_send'}.get(row.get('agent') or 'claude')
+        if (need not in (machine.get('features') or []) or not machine.get('online') or row.get('kind') != 'background'
+                or row.get('asks') or not menu and (row.get('waiting') or row.get('status') == 'waiting')):
             return False
         with self.overlay_lock:
             latest = self.overlay.get((name, sid)) or {}
-            if (latest.get('status') == 'waiting' and self.clock() - latest['at'] <= OVERLAY_FOR
+            if (not menu and latest.get('status') == 'waiting' and self.clock() - latest['at'] <= OVERLAY_FOR
                     and latest['at'] >= (machine.get('asked') or 0)):
                 return False
         with self.jobs_lock:
@@ -2913,6 +2938,10 @@ class App:
                     or not turns[0].get('busy_send') or turns[0].get('answer_first')
                     or self.clock() < (job.get('attach_at') or 0)):
                 return False
+        self.feat.subs.still(name, plan)  # one from a chat: it may have waited since it was allowed
+        with self.jobs_lock:
+            if job.get('cancel') or job.get('go'):
+                return False
             # Own the attempt before leaving the lock. Restart must not resume an uncertain paste.
             job.update(started=True, out=self.clock())
             plan['tried_attach'] = True
@@ -2923,11 +2952,17 @@ class App:
             req = dict(verb='busy_send', sid=sid, text=turns[0]['text'])
             if turns[0].get('voice'):
                 req['voice_mid'] = turns[0]['id']
+            if plan['req'].get('still') is not None:
+                req['still'] = plan['req']['still']
+            if menu or job.get('attach_close'):
+                req['close_menu'] = True
         why = None
         try:
             result = self._call(name, req)
             outcome, why = result.get('delivery'), result.get('why')
         except HttpError as e:
+            if carryon_mod.WENT_ON in str(e):
+                raise
             outcome = 'unclear' if e.maybe_delivered or '(timed out)' in str(e) else 'later'
         if outcome == 'sent':
             return True
@@ -2945,9 +2980,24 @@ class App:
                 job['plan'].pop('tried_attach', None)
                 job['attach_tries'] = tries = job.get('attach_tries', 0) + 1
                 job['attach_at'] = self.clock() + ATTACH_AGAIN[min(tries, len(ATTACH_AGAIN)) - 1]
-                job['attach_why'] = why if isinstance(why, str) else None
+                job['attach_why'] = why = why if isinstance(why, str) else None
+                over = why not in BOX_KEEPS and self.clock() - job.setdefault('attach_from', self.clock()) >= BOX_PATIENCE
+                if over and why == 'menu' and not job.get('attach_close'):  # a menu left open: closing it is less than a restart
+                    over, job['attach_close'], job['attach_at'] = False, True, self.clock() + 1
+                job['attach_over'] = over or need == 'codex_send' and outcome == 'queue'  # it doesn't run there: it starts with the message
         self._set(jid, started=False, out=None)
         return False
+
+    def _box_wait(self, jid, name, sid, b):
+        """Whether an idle, running chat whose box refused a message is still to be waited for. A restart also delivers it, but
+        throws away what a person typed there."""
+        job, m = self.jobs.get(jid, {}), self.fleet.state.get(name) or {}
+        plan = job.get('plan') or {}
+        row = next((r for r in m.get('sessions') or [] if r.get('sid') == sid), {})
+        resting = ('idle', 'starting') if row.get('agent') == 'codex' else ('idle',)
+        return bool(b.get('status') in resting and job.get('kind') == 'message' and job.get('attach_at') and not job.get('attach_over')
+                    and not plan.get('tried_attach') and not plan.get('changes') and len(plan.get('said') or ()) == 1
+                    and row.get('kind') == 'background' and m.get('online') and self._idle_send(name))
 
     def _wait_idle(self, jid, name, sid, lasting_ok=False):
         """Waits until nothing in the chat would be cut off: no reply, subagent, background command or undelivered
@@ -3046,19 +3096,27 @@ class App:
                 b = dict(b, live=True, lasting=[], replying=True, summary='This chat is asking something. Answer it first.')
             # A busy report can be newer than the board snapshot. An idle chat gets the message in its own text box too,
             # whether or not a command still runs in it: a restart gives it a new id, ends its commands and makes the
-            # Claude app say a session started, for every message. Refused there, the restart below still delivers it.
+            # Claude app say a session started, for every message. Refused there for a minute, the restart below delivers it (_box_wait).
             if (try_attach and (was != 'busy' or not b['live']) and not b.get('unknown')
                     and (b['live'] and b.get('status') == 'busy' or b.get('status') == 'idle' and self._idle_send(name))
                     and self._send_during_turn(jid, name, sid)):
                 return True
+            if try_attach and not b.get('unknown') and self._menu_left(jid, name, sid, b) and self._send_during_turn(jid, name, sid, menu=True):
+                return True
+            if b['live'] and job.get('attach_from'):
+                with self.jobs_lock:
+                    job.pop('attach_from', None)  # the minute is for an idle chat
+            elif not b['live'] and self._box_wait(jid, name, sid, b):
+                b = dict(b, live=True, replying=True)
             if not b['live'] or (lasting_ok and self._stays_up(b)):
                 if self._go(jid, order) is False:
                     continue
                 return
-            personal = any(x.get('personal') for x in (job.get('plan') or {}).get('said', [])) and not guarded
+            personal = any(map(self._patient, (job.get('plan') or {}).get('said', []))) and not guarded
+            carried = not personal and any(x.get('busy_send') for x in (job.get('plan') or {}).get('said', []))
             if b.get('unknown'):
                 blind = self.clock() if blind is None else blind
-                if not personal and self.clock() - blind > RELAUNCH_WAIT:
+                if not personal and not carried and self.clock() - blind > RELAUNCH_WAIT:
                     raise HttpError(409, f"{self._label(name)} hasn't answered for 15 minutes, so nothing changed. "
                                          "Try again when it's back.")
             else:
@@ -3066,28 +3124,12 @@ class App:
                 cmds = (self.clock() if cmds is None else cmds) if self._only_commands(b) else None
             if lasting_ok and blind is None and cmds is not None and self.clock() - cmds > LASTING_WAIT:
                 return self._go(jid)  # it never ended: a command that stays up
-            limit = RELAUNCH_WAIT if only_reply and blind is None else CHILD_WAIT
+            limit = RELAUNCH_WAIT if only_reply and blind is None and not carried else CHILD_WAIT
             # A long turn is not a failure to deliver a personal message.
             if personal and not waiting_approval:
                 limit += max(0, self.clock() - start)
-            if self.clock() - start > limit:
-                if hold:
-                    raise HttpError(409, f'{hold} The wait ended after 15 minutes. Nothing was sent.')
-                raise HttpError(409, ('Claude was still replying after 15 minutes' if only_reply else
-                                      f"{b['summary'] or 'Its work was still running.'} That was still true after 4 hours")
-                                + ", so nothing changed. Try again when it's done, or pick Now.")
-            if personal and not waiting_approval:
-                ends = ''
-            elif blind is not None:
-                ends = 'It waits up to 15 minutes for an answer.'
-            elif only_reply:
-                ends = 'It waits up to 15 minutes.'
-            elif lasting_ok and cmds is not None:
-                ends = 'If that never ends (a dev server, a watcher), it starts anyway after 30 minutes.'
-            else:
-                ends = 'It waits up to 4 hours.'
             reason = b.get('summary') or ''
-            if personal:
+            if personal or carried:
                 if hold:
                     reason = hold
                 elif blind is not None:
@@ -3098,12 +3140,35 @@ class App:
                         reason = ATTACH_WHY.get(job.get('attach_why'), 'Waiting for the terminal input to be clear.')
                     else:
                         reason = 'Waiting for the current reply.' if only_reply else 'Waiting for work in this chat to finish.'
+            if self.clock() - start > limit:
+                if carried:
+                    raise HttpError(409, f'{reason} That was still true after 4 hours, so the message was not sent.')
+                if hold:
+                    raise HttpError(409, f'{hold} The wait ended after 15 minutes. Nothing was sent.')
+                raise HttpError(409, ('Claude was still replying after 15 minutes' if only_reply else
+                                      f"{b['summary'] or 'Its work was still running.'} That was still true after 4 hours")
+                                + ", so nothing changed. Try again when it's done, or pick Now.")
+            if personal and not waiting_approval:
+                ends = ''
+            elif blind is not None and not carried:
+                ends = 'It waits up to 15 minutes for an answer.'
+            elif only_reply and not carried:
+                ends = 'It waits up to 15 minutes.'
+            elif lasting_ok and cmds is not None:
+                ends = 'If that never ends (a dev server, a watcher), it starts anyway after 30 minutes.'
+            else:
+                ends = 'It waits up to 4 hours.'
             note = f"{reason} {ends}".strip()
             self._set(jid, state='queued', step='waiting', note=note, wait_to=start + limit, wait_cmds=cmds, terminal_hold=terminal_hold,
-                      reconnecting=personal and blind is not None)
+                      reconnecting=(personal or carried) and blind is not None)
             self._wait_on(jid, name, sid, asked, ended, was,
                           prior if waiting_approval else predecessor or b.get('starting_job'),
                           job.get('kind') == 'message' and 'waiting' in (was, b.get('status')))
+
+    @staticmethod
+    def _patient(said):
+        """The person's own words, typed, spoken or queued: they wait for as long as it takes."""
+        return bool(said.get('personal') or said.get('voice') or (said.get('by') or {}).get('app') == 'queue')
 
     def _row_status(self, name, sid):
         rows = (self.fleet.state.get(name) or {}).get('sessions') or []
@@ -4501,9 +4566,10 @@ class App:
                 continue
             if (status != durable.RECOVERED and j.get('kind') == 'message' and j.get('out', True) is None and not j.get('cancel')
                     and not j.get('inner') and 0 <= now - num(j.get('created')) < 86400
-                    and any(isinstance(x, dict) and x.get('personal') for x in ((j.get('plan') or {}).get('said') or []))):
+                    and any(isinstance(x, dict) and self._patient(x) for x in ((j.get('plan') or {}).get('said') or []))):
                 j['started'] = False
-                j.pop('attach_at', None)
+                for k in ('attach_at', 'attach_from', 'attach_over', 'attach_close'):
+                    j.pop(k, None)
                 plan = j['plan']
                 plan.pop('tried_attach', None)  # Enter was never pressed
                 # Older versions put the deferred job ahead of an ordinary send.
@@ -4769,12 +4835,13 @@ class App:
                 continue
             incoming = (plan or {}).get('said') or []
             earlier = j['plan'].get('said') or []
-            if kind == j['kind'] == 'message' and incoming and incoming[0].get('personal') and not plan.get('wait_awake'):
+            if (kind == j['kind'] == 'message' and incoming and not plan.get('wait_awake')
+                    and (incoming[0].get('personal') or incoming[0].get('owned_send'))):
                 if (j['plan'].get('wait_awake') and not j.get('started')
                         and j.get('out') is None and not j.get('inner')):
                     plan.setdefault('passes', []).append(jid)
                     continue
-                # Each phone send owns a receipt, including while its predecessor is already launching.
+                # Each send of a person or a chat owns a receipt, including while its predecessor is already launching.
                 plan.setdefault('after_messages', []).append(jid)
                 continue
             if (kind == 'message' and incoming and incoming[0].get('owned_send') and plan.get('wait_idle')
@@ -5183,7 +5250,7 @@ class App:
             else:
                 req = dict(plan['req'])
                 turns = plan.get('said') or []
-                if req.get('verb') == 'resume' and any(x.get('personal') for x in turns):
+                if req.get('verb') == 'resume' and any(x.get('personal') or x.get('owned_send') for x in turns):
                     req['agreed'] = True
                 if req.get('verb') == 'say' and len(turns) == 1 and turns[0].get('owned_send'):
                     req['personal_message'] = True

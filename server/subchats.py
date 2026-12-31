@@ -22,8 +22,8 @@ By default, Switchboard puts no extra permission limits on sub-chats:
   prompt, nor a question the person was asked;
 - a sub-chat can write up to its parent at any time with `tell_parent(text)`, and when a sub-chat finishes, fails or asks
   something, the parent gets that automatically as a message (tracked durably in subup.json): once only across restarts,
-  skipped when the parent already read it with check(), waking an idle or sleeping parent, waiting for a working parent to
-  finish its reply, batching close events into one message, clearly marked as from the sub-chat and not from the person,
+  skipped when the parent already read it with check(), waking an idle or sleeping parent, typed into a working Claude parent
+  while it replies (another agent's reply ends first), batching close events into one message, clearly marked as from the sub-chat and not from the person,
   and guarded against ping-pong loops."""
 import hashlib, json, os, re, threading, time
 from collections import Counter
@@ -70,6 +70,9 @@ NOTE = ('Another chat on {a} started you with the task above. The user did not t
         'If you want to message the parent chat before finishing and you have the tell_parent tool, you can call tell_parent(text) at any time. '
         'Do the work, then ' + REPORT)
 SAID = 'This message is from the chat that started you. The user did not type it.\n\n{text}'
+UP_UNSURE_S = 60.0      # word of a delivery nobody could confirm goes with the next message up, or alone after this
+UP_CHECKING = 8.0       # a parent that looked with check() this recently reads the report itself
+TELL_LATE = 900         # a message to a sub-chat that waits this long: its sender is told why
 UP_BATCH_S = 2.0        # seconds close upward events wait so they arrive as one message
 UP_KEEP = 35 * 86400    # how long delivered/read upward event ids are remembered (longer than Dispatch SUB_KEEP)
 UP_DONE_MAX = 5000      # cap on remembered upward event ids
@@ -224,6 +227,13 @@ def codex_extras(row):
             + ([['--profile', str(o['profile'])]] if o.get('profile') else []))
 
 
+def undelivered(rec, why=True):
+    """What the sender of a message that never arrived is told: the reason, and its own words, to send again."""
+    u = rec.get('undelivered') or {}
+    said = f"This was the message:\n{u['text']}" if u.get('text') else ''
+    return ' '.join(x for x in (f"Your last message did not arrive. {u.get('why')}" if why and u else '', said) if x)
+
+
 def digest(x):
     return hashlib.sha256(json.dumps(x, sort_keys=True).encode()).hexdigest()
 
@@ -299,6 +309,7 @@ class SubChats:
         self.app, self.dispatch, self.HttpError, self.log = app, dispatch, http_error, log
         self.folder_reads = {}
         self.going = threading.Lock()  # serialize admission against starts
+        self.checked = {}  # {id: when its parent last looked with check()}
         self.telling = {}  # one preflight and delivery at a time per task
         self.lock = threading.Lock()   # the links. Nothing else is locked while it is held
         # {"machine/sid" (or "machine/bg:<id>", until its chat has an id): {'machine', 'sid', 'by', 'id'?, 'at'}}
@@ -2033,7 +2044,7 @@ class SubChats:
         if rec.get('stop'):
             raise self.HttpError(409, "It's being stopped, so nothing was sent.")
         told = {'note': self.switch_note(rec)} if rec.get('switched') else {}
-        state, lost = rec['state'], rec['state'] == 'failed' and bool(rec.get('unsent'))
+        state, lost = rec['state'], bool(rec.get('unsent')) and (rec['state'] == 'failed' or bool(rec.get('undelivered')))
         if lost and rec.get('unsure') and last.get('text') == said and (
                 (mid and mid == last.get('id')) or self.app.clock() - last['at'] < SAY_SAME):
             raise self.HttpError(409, 'Nobody knows whether this message arrived. Ask the user to look at that chat before you send it again.')
@@ -2047,7 +2058,7 @@ class SubChats:
         if not rec.get('sid'):
             raise self.HttpError(409, "It hasn't started yet. Call check first." if state == 'starting' else
                                  f"It didn't start, so there is nobody to tell. {rec.get('error') or ''}".strip())
-        if state in ('starting', 'working'):
+        if state == 'starting' or state == 'working' and not self._takes_now(rec['machine'], rec['sid']):
             raise self.HttpError(409, 'It is still working. Wait for its report with check, then tell it more.')
         home, up = self._live(body.get('from'))
         with self.lock:
@@ -2099,7 +2110,7 @@ class SubChats:
                     new['past_tells'][last['id']] = True
                 new.update(state='starting', job=None, told=(was.get('told') or 0) + 1,
                            tell={'id': mid, 'text': said, 'at': self.app.clock(), 'from': {'machine': home, 'sid': up['sid']}}, old=old,
-                           before={k: was.get(k) for k in ('sid', 'url')})
+                           before={k: was.get(k) for k in ('sid', 'url', *(('state',) if state == 'working' else ()))})
                 with d.mem.change(d._held):
                     d.d[did] = new
                 d.arriving[did] = threading.Event()
@@ -2139,6 +2150,16 @@ class SubChats:
         self.mark_read(did, was)
         return {'ok': True, 'id': did, 'state': 'working', **told}
 
+    def _takes_now(self, name, sid, m=None, row=None):
+        """Whether a message goes into this chat while it works: Claude Code or Codex in the background, not asking anything. Its
+        helper types it into the chat's own box, never into a menu or a question, and the program queues it itself."""
+        m = m or self.app.fleet.state.get(name) or {}
+        row = row or next((s for s in m.get('sessions') or () if s.get('sid') == sid), {})
+        need = {CLAUDE: 'busy_send', CODEX: 'codex_send'}.get(row.get('agent') or CLAUDE)
+        return bool(m.get('online') and {need, 'idle_send'} <= set(m.get('features') or ()) and row.get('kind') == 'background'
+                    and row.get('status') in ('busy', 'idle')
+                    and not (row.get('asks') or row.get('waiting')))
+
     def _say(self, rec, text, mid, agreed=None):
         name, sid = rec['machine'], rec['sid']
         if rec.get('agent') != CODEX:
@@ -2146,9 +2167,13 @@ class SubChats:
         _, s = self.app._session(name, sid, look=True)
         if s.get('kind') == 'interactive' and s.get('status') not in (None, 'stopped'):
             raise self.HttpError(409, f'The user has this chat open in a terminal on {self.app._label(name)}, so only they can write to it now.')
-        # Codex is resumed with the message as its next prompt, once it is quiet
+        return self._to_codex(name, sid, text, mid, 'chat', rec.get('name'))
+
+    def _to_codex(self, name, sid, text, mid, by, title):
+        """Into the running chat, as a person's message goes. One that sleeps, or has an older helper, starts with it once it is quiet."""
         return self.app._submit('message', name, {'req': {'verb': 'resume', 'sid': sid, 'relaunch': True, 'prompt': text}, 'wait_idle': True,
-                                                  'said': [{'text': text, 'id': mid, 'by': {'app': 'chat'}}]}, rec.get('name') or 'Codex chat')
+                                                  'said': [{'text': text, 'id': mid, 'by': {'app': by}, 'busy_send': True, 'owned_send': True}]},
+                                title or 'Codex chat')
 
     # ---- upward delivery: tell_parent(text) and automatic reports/failures/questions to the parent chat
     def _take_up(self, d, status):
@@ -2304,7 +2329,7 @@ class SubChats:
             kept = []
             for it in self.up_pending:
                 if it.get('job') is None and (it['eid'] == eid or (
-                        it.get('did') == did and it['eid'].startswith('ev:') and (it.get('turn') or 0) <= turn)):
+                        it.get('did') == did and it['eid'].startswith(('ev:', 'un:ev:')) and (it.get('turn') or 0) <= turn)):
                     self.up_done[it['eid']] = now
                     changed = True
                 else:
@@ -2471,9 +2496,17 @@ class SubChats:
         now = self.app.clock()
         baseline = self.up_baseline
         add = []
+        with self.app.jobs_lock:
+            waits = {jid: (j.get('wait_from'), j.get('note')) for jid, j in self.app.jobs.items()
+                     if j.get('kind') == 'message' and j.get('step') == 'waiting' and j.get('state') not in ('done', 'error')}
         for did, rec in recs:
             state = rec.get('state')
-            if state in ('done', 'failed', 'stopped'):
+            since, why = waits.get(rec.get('job')) or (None, None)
+            late = state == 'starting' and rec.get('tell') and since and now - since >= TELL_LATE
+            if late or rec.get('undelivered') and state == 'working':
+                kind, ev_at = 'late' if late else 'undelivered', now
+                body = f"{why or ''} Switchboard keeps trying." if late else undelivered(rec)
+            elif state in ('done', 'failed', 'stopped'):
                 if rec.get('read_at'):
                     continue
                 if state == 'stopped' and rec.get('stop_by') == 'chat':
@@ -2482,7 +2515,7 @@ class SubChats:
                 if state == 'done':
                     body = rec.get('report') or rec.get('note') or 'Finished without writing a report.'
                 elif state == 'failed':
-                    body = rec.get('error') or 'Failed without an error message.'
+                    body = ' '.join(x for x in (rec.get('error') or 'Failed without an error message.', undelivered(rec, False)) if x)
                 else:
                     body = '\n\n'.join(x for x in (rec.get('note'), rec.get('report')) if x) or 'Stopped before finishing.'
                 ev_at = rec.get('done_at') or rec.get('created') or 0
@@ -2498,7 +2531,7 @@ class SubChats:
                 continue
             if baseline > 0 and ev_at and ev_at <= baseline:
                 continue
-            eid = self._event_id(did, rec)
+            eid = f"ev:{did}:{rec.get('told') or 0}:{kind}" if kind in ('late', 'undelivered') else self._event_id(did, rec)
             if not eid or eid in (rec.get('up_delivered') or ()):
                 continue
             up = {'machine': rec['from']['machine'], 'sid': rec['from']['sid']}
@@ -2581,6 +2614,11 @@ class SubChats:
                     self.up_done[it['eid']] = now
                     if it.get('did'):
                         delivered.append((it['did'], it['eid']))
+                    if state != 'done' and it.get('kind') not in ('loop_warn', 'unsure'):
+                        # Never the same text again, only word of it.
+                        kept.append(dict({k: it.get(k) for k in ('did', 'turn', 'blocked', 'parent', 'child', 'text')}, eid='un:' + it['eid'],
+                                         kind='unsure', what=it.get('kind'), at=now, batch_until=now, job=None, mid=None, tries=0,
+                                         next_at=now + UP_UNSURE_S))
                     if state == 'done' and it.get('kind') != 'loop_warn':
                         parent_root = self._tree_root(it['parent'], parents)
                         ckey = ck(it['child']['machine'], it['child'].get('sid') or it['child'].get('id') or 'sub')
@@ -2680,12 +2718,21 @@ class SubChats:
         body = it.get('text') or ''
         kind = it['kind']
         did = c.get('id')
+        if kind == 'unsure':
+            how = '' if it.get('what') == 'message' or not did else f' If you did not get it, call check("{did}").'
+            again = f' If you did not get it, ask with tell_chat("{did}", ...).' if did and not how else ''
+            return (f'{who} wrote to you, and Switchboard could not confirm that it arrived. It is not sent again. It began with: '
+                    f'"{clip(body, 160)}"{how}{again}')
         if kind == 'message':
             lead, tail = f'{who} sent you a message:\n', ''
         elif kind == 'done':
             lead, tail = f'{who} finished:\n', ''
         elif kind == 'failed':
             lead, tail = f'{who} failed: ', ''
+        elif kind == 'late':
+            lead, tail = f"{who} hasn't received your last message yet: ", ''
+        elif kind == 'undelivered':
+            lead, tail = f"{who} goes on with its earlier work. ", ''
         elif kind == 'stopped':
             lead, tail = f'{who} stopped before finishing:\n', ''
         elif kind == 'asked_report':
@@ -2738,9 +2785,7 @@ class SubChats:
             return {'ok': False, 'need': 'waiting'}
         if row.get('agent') != CODEX:
             return self.app.message({'machine': name, 'sid': sid, 'text': text, 'when': 'idle', 'id': mid}, 'subchat', None)
-        return self.app._submit('message', name, {'req': {'verb': 'resume', 'sid': sid, 'relaunch': True, 'prompt': text}, 'wait_idle': True,
-                                                  'said': [{'text': text, 'id': mid, 'by': {'app': 'subchat'}}]},
-                                row.get('title') or 'Codex chat')
+        return self._to_codex(name, sid, text, mid, 'subchat', row.get('title'))
 
     def deliver_up(self):
         """Deliver ready upward events to their parents: batched, exactly once, waking idle/sleeping parents and waiting on busy ones."""
@@ -2756,7 +2801,7 @@ class SubChats:
                 if not pending:
                     return
             # Drop stale unsent question events whose task moved past that exact question occurrence
-            ask_dids = {it['did'] for it in pending if it.get('job') is None and it.get('did') and it.get('kind') in ('asked_report', 'asked_person')}
+            ask_dids = {it['did'] for it in pending if it.get('job') is None and it.get('did') and it.get('kind') in ('asked_report', 'asked_person', 'late')}
             if ask_dids:
                 with self.dispatch.lock:
                     if not self.dispatch._open():
@@ -2764,8 +2809,12 @@ class SubChats:
                     cur_recs = {did: dict(self.dispatch.d[did]) for did in ask_dids if did in self.dispatch.d}
                 stale = set()
                 for it in pending:
-                    if it.get('job') is None and it.get('did') in ask_dids and it.get('kind') in ('asked_report', 'asked_person'):
+                    if it.get('job') is None and it.get('did') in ask_dids and it.get('kind') in ('asked_report', 'asked_person', 'late'):
                         rec = cur_recs.get(it['did'])
+                        if it['kind'] == 'late':
+                            if not rec or rec.get('state') != 'starting' or (rec.get('told') or 0) != it.get('turn'):
+                                stale.add(it['eid'])  # it arrived meanwhile
+                            continue
                         if (rec is None or rec.get('state') != 'asked' or rec.get('asked_read_at')
                                 or self._event_id(it['did'], rec) != it['eid']):
                             stale.add(it['eid'])
@@ -2798,10 +2847,14 @@ class SubChats:
                     # Active jobs are also checked by thread in active_wakes.
                     if not it.get('stalled'):
                         inflight.add(head)
-                elif (it.get('next_at') or 0) <= now:
+                elif (it.get('next_at') or 0) <= now or it['kind'] == 'unsure' and not it.get('tries'):
                     by_head.setdefault(head, []).append(it)
             for head, items in by_head.items():
                 if head in replaced or head in inflight or (set(self._line(head, parents)) & active_wakes):
+                    continue
+                if all(it['kind'] == 'unsure' and it['next_at'] > now for it in items):
+                    alone = min(it['next_at'] for it in items) - now
+                    soonest = alone if soonest is None else min(soonest, alone)
                     continue
                 m, row, _ = rows.get(head, (None, None, None))
                 if m is None or not m.get('online') or m.get('agents_ok') is False or row is None:
@@ -2809,8 +2862,14 @@ class SubChats:
                 status = row.get('status')
                 if self._reports_held(head, row):
                     continue
-                if status in ('busy', 'waiting'):
-                    continue  # working parent gets it when reply ends; waiting parent is never interrupted
+                if status == 'waiting' or status == 'busy' and not self._takes_now(m['name'], row['sid'], m, row):
+                    continue  # a question is never interrupted, and an agent that can't take it during its reply gets it after
+                if status == 'busy':
+                    # A parent in the middle of check() is about to read the report there.
+                    looked = max((self.checked.get(it.get('did')) or 0 for it in items), default=0) + UP_CHECKING
+                    if now < looked:
+                        soonest = looked - now if soonest is None else min(soonest, looked - now)
+                        continue
                 if row.get('kind') == 'interactive' and status in RUNS:
                     eids = {it['eid'] for it in items}
                     with self.up_lock:
