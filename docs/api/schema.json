@@ -2326,6 +2326,25 @@
       },
       "observed": true
     },
+    "POST /api/trace": {
+      "version": 1,
+      "body": {
+        "now": "float",
+        "lines": [
+          {
+            "at": "float",
+            "id": "str",
+            "step": "str",
+            "what": "str"
+          }
+        ]
+      },
+      "response": {
+        "ok": "bool",
+        "took": "int"
+      },
+      "observed": true
+    },
     "POST /api/updates/later": {
       "version": 1,
       "body": {
@@ -2955,6 +2974,9 @@
     ],
     "/api/todo/send": [
       "features.py"
+    ],
+    "/api/trace": [
+      "server.py"
     ],
     "/api/transcript/<id>/<sid>": [
       "server.py"
@@ -3842,6 +3864,10 @@
     "POST /api/library/delete": {
       "ok": "bool",
       "tool": "str"
+    },
+    "POST /api/trace": {
+      "ok": "bool",
+      "took": "int"
     },
     "GET /api/remote_run/<run>": {
       "done": "bool",

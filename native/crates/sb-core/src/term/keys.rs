@@ -246,15 +246,51 @@ pub fn is_command(text: &str) -> bool {
     text.trim_start_matches(unseen).starts_with('!')
 }
 
+/// Where a picture's name in `text` ends: `.png` with nothing of a word behind it.
+fn picture_ends(text: &str) -> Vec<usize> {
+    let low = text.to_ascii_lowercase();
+    let mut ends: Vec<usize> = [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+        .iter()
+        .flat_map(|k| low.match_indices(k).map(|(at, k)| at + k.len()))
+        .filter(|end| !low[*end..].starts_with(|c: char| c.is_alphanumeric()))
+        .collect();
+    ends.sort_unstable();
+    ends
+}
+
+/// Claude Code looks up a paste that ends in a picture's name on the disk, and drops a Return that comes meanwhile: the
+/// message stays in its box (#1112). Cut before the last letter of each such name, no part of it is one, and all of
+/// it still goes in with one write. The parts stay short, or Claude Code would fold one up and break the name.
+fn parts(text: &str) -> Vec<&str> {
+    let ends = picture_ends(text);
+    let last = text.trim_end().trim_end_matches(['\'', '"']).len();
+    if ends.last() != Some(&last) {
+        return vec![text];
+    }
+    let (mut parts, mut from) = (Vec::new(), 0);
+    for cut in ends.iter().map(|end| end - 1).chain([text.len()]) {
+        let mut rest = &text[from..cut];
+        while let Some((at, _)) = rest.char_indices().nth(600) {
+            parts.push(&rest[..at]);
+            rest = &rest[at..];
+        }
+        parts.push(rest);
+        from = cut;
+    }
+    // (it would fold these too, and sends a message with other lines in it as it is)
+    if parts.iter().any(|p| p.trim_end().lines().count() > 3) { vec![text] } else { parts }
+}
+
 /// A single input for a live chat. No control keys or shell commands from the message box.
-pub fn chat_input(text: &str) -> Option<Vec<u8>> {
+pub fn chat_input(text: &str, codex: bool) -> Option<Vec<u8>> {
     if text.trim().is_empty()
         || is_command(text.trim_start())
         || text.chars().any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
     {
         return None;
     }
-    let mut bytes = paste(text, true);
+    let parts = if codex { vec![text] } else { parts(text) };
+    let mut bytes: Vec<u8> = parts.iter().flat_map(|p| paste(p, true)).collect();
     bytes.push(b'\r');
     Some(bytes)
 }
@@ -421,11 +457,27 @@ mod tests {
 
     #[test]
     fn a_chat_message_is_one_paste_with_one_return() {
-        assert_eq!(chat_input("one\ntwo").unwrap(), b"\x1b[200~one\rtwo\x1b[201~\r");
-        assert!(chat_input("/help").is_some());
+        assert_eq!(chat_input("one\ntwo", false).unwrap(), b"\x1b[200~one\rtwo\x1b[201~\r");
+        assert!(chat_input("/help", false).is_some());
         for text in ["", " !command", "\u{200b}!command", "\x1b[201~", "a\x03"] {
-            assert!(chat_input(text).is_none());
+            assert!(chat_input(text, false).is_none());
         }
+    }
+
+    #[test]
+    fn claude_code_never_sees_a_whole_picture_name_in_a_paste() {
+        // (each tried with Claude Code 2.1.358: whole, the Return is lost)
+        let goes = |t: &str| String::from_utf8(chat_input(t, false).unwrap()).unwrap();
+        let cut = |parts: &[&str]| parts.iter().map(|p| format!("\x1b[200~{p}\x1b[201~")).collect::<String>() + "\r";
+        assert_eq!(goes("/up/a.png"), cut(&["/up/a.pn", "g"]));
+        assert_eq!(goes("what is in Photo.JPEG "), cut(&["what is in Photo.JPE", "G "]));
+        assert_eq!(goes("/a.png\n'/b c.webp'"), cut(&["/a.pn", "g\r'/b c.web", "p'"]));
+        let long = format!("{}é.png", "ä".repeat(700));
+        assert_eq!(goes(&long), cut(&[&"ä".repeat(600), &format!("{}é.pn", "ä".repeat(100)), "g"]));
+        for whole in ["/a.png look", "a.pngs", "png", "/a.pdf", "a\nb\nc\nd\nphoto.png"] {
+            assert_eq!(goes(whole), cut(&[&whole.replace('\n', "\r")]));
+        }
+        assert_eq!(chat_input("/a.png", true).unwrap(), b"\x1b[200~/a.png\x1b[201~\r", "Codex takes it whole");
     }
 
     #[test]

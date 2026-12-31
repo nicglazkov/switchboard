@@ -505,6 +505,7 @@ class Server(unittest.TestCase):
     def test_multibyte_http_limit_is_route_specific(self):
         app = mock.Mock()
         app.once.side_effect = lambda rid, run, *args: run()
+        app.trace.request.side_effect = lambda path, tap, run: run()
         handler = server_mod.make_handler(app)
         h = object.__new__(handler)
         data = json.dumps({'text': '字' * 350000}, ensure_ascii=False).encode()

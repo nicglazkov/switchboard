@@ -202,6 +202,9 @@ pub struct ApiTranscript {
     pub left_out: Option<bool>,
     #[serde(default, deserialize_with = "lenient_opt")]
     pub working: Option<bool>,
+    /// Typed since `after` while Claude works: the chat has it, and says it once its turn comes.
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub queued: Vec<ApiItem>,
 }
 
 /// One message, tool call, result or note. `k` says which.
@@ -501,6 +504,66 @@ pub struct Sending {
     pub seen: bool,
     confirmed: bool,
     echo: Option<String>,
+    /// Where the chat ended just before this was typed into its terminal. The same words from there on are this message.
+    pub from: Option<u64>,
+}
+
+/// The helper's mark for a middle it left out.
+const CUT: &str = "\n[...]\n";
+
+/// Whether this message of the chat is the one that was sent. Claude Code writes a paste of several lines down apart
+/// from what was typed, and tabs as spaces, so blanks count as one.
+pub fn holds(item: &ApiItem, sent: &str) -> bool {
+    let plain = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (typed, paste) = (item.text.as_deref().unwrap_or("").trim(), item.paste.as_deref().unwrap_or("").trim());
+    let said = match (typed.is_empty(), paste.is_empty()) {
+        (false, true) => typed,
+        (true, false) => paste,
+        _ => return false,
+    };
+    let sent = plain(sent);
+    match said.split_once(CUT) {
+        _ if plain(said) == sent => true,
+        Some((a, b)) => {
+            let (a, b) = (plain(a), plain(b));
+            sent.len() > a.len() + b.len() && sent.starts_with(&a) && sent.ends_with(&b)
+        }
+        None => false,
+    }
+}
+
+/// Looks for a message typed into a chat's terminal in what the chat wrote since. A terminal gives no receipt, and the
+/// hub's answer says only that the bytes got there: the chat's own words are the proof.
+#[derive(Debug, Clone)]
+pub struct Arrival {
+    text: String,
+    from: u64,
+    /// Where to read on.
+    pub after: u64,
+    /// Earlier messages with the same words that the chat doesn't show yet: those come first.
+    pub earlier: usize,
+}
+
+impl Arrival {
+    pub fn new(text: &str, from: u64) -> Self {
+        Self { text: text.into(), from, after: from, earlier: 0 }
+    }
+
+    /// Whether it is in this slice. None: this is another file by now, and nobody can tell from it.
+    pub fn look(&mut self, t: &ApiTranscript) -> Option<bool> {
+        if t.reset || t.end < self.after {
+            return None;
+        }
+        self.after = t.end;
+        let from = self.from;
+        let mine = |i: &&ApiItem| {
+            i.request_id.as_deref().is_none_or(str::is_empty) && i.o.is_some_and(|o| o >= from) && holds(i, &self.text)
+        };
+        let shown = t.items.iter().filter(|i| i.k == "user").filter(mine).count();
+        let found = shown > self.earlier || t.queued.iter().any(|i| mine(&i));
+        self.earlier = self.earlier.saturating_sub(shown);
+        Some(found)
+    }
 }
 
 /// How long a message in doubt may go again under its id. A chat's computer knows an id for a day.
@@ -520,6 +583,9 @@ pub struct Unsent {
     pub text: String,
     /// When it first went out.
     pub at: f64,
+    /// `Sending::from`, for one that was typed into a terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<u64>,
     /// It was refused while no page was open to say so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
@@ -667,6 +733,10 @@ impl Page {
             return;
         }
         let fresh = asked.is_none() || t.reset;
+        if t.reset {
+            // (another file: its places say nothing about a message typed before)
+            self.out.iter_mut().for_each(|s| s.from = None);
+        }
         let mut rebuild = false;
         let new = if fresh {
             // A replacement transcript may no longer contain the terminal echo.
@@ -709,14 +779,21 @@ impl Page {
                 if let Some(id) = request {
                     return s.id == id && (i.k == "user" || text.ends_with(&format!("Not sent: {}", s.text)));
                 }
-                !fresh
-                    && !s.seen
-                    && (s.state != SendState::Unsure || (s.id.starts_with("tty-") && i.k == "user"))
-                    && match i.k.as_str() {
-                        "user" => s.text == text,
-                        _ => text.ends_with(&format!("Not sent: {}", s.text)),
-                    }
+                Self::proves(s, i, fresh)
+                    || !fresh
+                        && !s.seen
+                        && (s.state != SendState::Unsure || (s.id.starts_with("tty-") && i.k == "user"))
+                        && match i.k.as_str() {
+                            "user" => holds(i, &s.text),
+                            _ => text.ends_with(&format!("Not sent: {}", s.text)),
+                        }
             });
+            if let Some(at) = at
+                && Self::proves(&self.out[at], i, fresh)
+            {
+                self.out.remove(at);
+                continue;
+            }
             if let Some(index) = at
                 && i.k == "user"
                 && request.is_none()
@@ -739,6 +816,30 @@ impl Page {
                 None => {}
             }
         }
+        for i in t.queued.iter().filter(|_| !fresh) {
+            if let Some(s) = self.out.iter_mut().find(|s| s.state != SendState::Taken && Self::proves(s, i, fresh)) {
+                s.state = SendState::Taken;
+                s.seen = false;
+            }
+        }
+    }
+
+    /// The chat wrote these words after this was typed into its terminal: it arrived.
+    fn proves(s: &Sending, i: &ApiItem, fresh: bool) -> bool {
+        !fresh
+            && matches!(i.k.as_str(), "user" | "queued")
+            && i.request_id.as_deref().is_none_or(str::is_empty)
+            && s.from.zip(i.o).is_some_and(|(from, o)| o >= from)
+            && holds(i, &s.text)
+    }
+
+    /// This was typed into the chat's terminal, and `from` is where the chat ended before. What to look for now.
+    pub fn typed_from(&mut self, id: &str, from: u64) -> Option<Arrival> {
+        let at = self.out.iter().position(|s| s.id == id)?;
+        self.out[at].from = Some(from);
+        let text = self.out[at].text.clone();
+        let earlier = self.out[..at].iter().filter(|s| s.text == text).count();
+        Some(Arrival { earlier, ..Arrival::new(&text, from) })
     }
 
     /// Older messages, read back from `asked`.
@@ -809,6 +910,7 @@ impl Page {
             seen: false,
             confirmed: false,
             echo: None,
+            from: None,
         };
         self.out.push(s.clone());
         Some(s)
@@ -824,6 +926,7 @@ impl Page {
                 seen: false,
                 confirmed: false,
                 echo: None,
+                from: None,
             });
         }
     }
@@ -860,6 +963,8 @@ impl Page {
                 self.out.remove(at);
             }
             Outcome::Done => self.out[at].state = SendState::Taken,
+            // (the chat has said so meanwhile)
+            Outcome::Unsure if self.out[at].from.is_some() && self.out[at].state == SendState::Taken => {}
             Outcome::Unsure => {
                 self.out[at].seen &= id.starts_with("tty-");
                 self.out[at].state = SendState::Unsure;
@@ -1223,6 +1328,86 @@ mod tests {
             assert!(!p.out()[0].seen);
             assert_eq!(p.forget().as_deref(), Some("go on"));
         }
+    }
+
+    #[test]
+    fn a_terminal_message_in_the_chat_settles_itself() {
+        let at = |o: u64, extra: serde_json::Value| {
+            let mut v = serde_json::json!({"k": "user", "id": o.to_string(), "o": o});
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            v
+        };
+        // while it is still being looked for, and after it was given up on
+        for doubt in [false, true] {
+            let mut p = page();
+            let s = p.terminal_send("go on").unwrap();
+            p.typed_from(&s.id, 50).unwrap();
+            if doubt {
+                p.sent(&s.id, Outcome::Unsure);
+            }
+            // the same words from before it was typed, other words, and another device's message say nothing
+            let other = [
+                at(45, serde_json::json!({"text": "go on"})),
+                at(55, serde_json::json!({"text": "go on then"})),
+                at(56, serde_json::json!({"text": "go on", "request_id": "from-a-phone"})),
+            ];
+            p.take(Some(40), slice(serde_json::json!({"end": 60, "items": other})));
+            assert!(!p.can_send());
+            p.take(
+                Some(60),
+                slice(serde_json::json!({"end": 70, "items": [at(60, serde_json::json!({"text": "go on"}))]})),
+            );
+            assert!(p.out().is_empty() && p.can_send());
+            assert_eq!(p.sent(&s.id, Outcome::Unsure), None, "a late end of the look changes nothing");
+            assert!(p.can_send());
+        }
+        // typed while Claude works: the chat has it, and shows it later
+        let mut p = page();
+        let s = p.terminal_send("and\n\tthis").unwrap();
+        p.typed_from(&s.id, 40).unwrap();
+        let waits = serde_json::json!({"k": "queued", "o": 40, "text": "", "paste": "and\n    this"});
+        p.take(Some(40), slice(serde_json::json!({"end": 60, "items": [], "queued": [waits]})));
+        p.sent(&s.id, Outcome::Unsure);
+        assert_eq!(p.out()[0].state, SendState::Taken);
+        assert!(p.can_send());
+        // the same again behind it, which doesn't get there: the first one's turn is not its proof
+        let b = p.terminal_send("and\n\tthis").unwrap();
+        let mut find = p.typed_from(&b.id, 60).unwrap();
+        assert_eq!(find.earlier, 1);
+        let first = slice(serde_json::json!({"end": 90, "items": [at(70, serde_json::json!({"text": "and this"}))]}));
+        assert_eq!(find.look(&first), Some(false));
+        p.take(Some(60), first);
+        p.sent(&b.id, Outcome::Unsure);
+        assert_eq!(p.out().iter().map(|s| (&s.id, s.state)).collect::<Vec<_>>(), [(&b.id, SendState::Unsure)]);
+        // the chat's file was replaced: nobody can tell any more, whatever is in it
+        p.take(Some(90), slice(serde_json::json!({"reset": true, "end": 95, "items": [at(92, serde_json::json!({"text": "and this"}))]})));
+        p.take(
+            Some(95),
+            slice(serde_json::json!({"end": 99, "items": [at(96, serde_json::json!({"text": "and this"}))]})),
+        );
+        assert!(!p.can_send() && p.send_again().is_none());
+    }
+
+    #[test]
+    fn looking_for_a_terminal_message() {
+        let mut find = Arrival::new("go on", 40);
+        let got = |end: u64, items: serde_json::Value| slice(serde_json::json!({"end": end, "items": items}));
+        assert_eq!(find.look(&got(60, serde_json::json!([{"k": "text", "o": 41, "text": "go on"}]))), Some(false));
+        assert_eq!(find.after, 60);
+        assert_eq!(
+            find.clone().look(&got(70, serde_json::json!([{"k": "user", "o": 61, "text": "go on"}]))),
+            Some(true)
+        );
+        let waits = serde_json::json!({"end": 70, "items": [], "queued": [{"k": "queued", "o": 61, "text": "go on"}]});
+        assert_eq!(find.clone().look(&slice(waits)), Some(true));
+        assert_eq!(find.look(&slice(serde_json::json!({"reset": true, "end": 90, "items": []}))), None);
+        // a long paste comes with its middle left out
+        let long: String = (0..900).map(|n| format!("line {n}\n")).collect();
+        let cut = format!("{}\n[...]\n{}", &long[..4000], &long[long.len() - 2000..]);
+        let said = |paste: &str| ApiItem { paste: Some(paste.into()), ..Default::default() };
+        assert!(holds(&said(&cut), &long) && holds(&said(long.trim()), &long));
+        assert!(!holds(&said(&cut), &long.replace("line 899", "line 898")));
+        assert!(!holds(&ApiItem::default(), "go on"));
     }
 
     #[test]

@@ -15767,7 +15767,7 @@ def storage_problem(exc):
     return None
 
 
-def rpc(req, now, agents=None):
+def rpc(req, now, agents=None, seen=None):
     try:
         if not isinstance(req, dict) or not isinstance(req.get('verb'), str):
             raise ValueError('request must be a JSON object with a verb')
@@ -15775,6 +15775,11 @@ def rpc(req, now, agents=None):
         get_agents = (lambda: norm_agents(agents)) if agents is not None else claude_agents
         if verb == 'busy_send':
             sid = _need_sid(req)
+            if seen is not None:
+                def get_agents():
+                    t, rows = time.monotonic(), claude_agents()
+                    seen['list_ms'] = round((time.monotonic() - t) * 1000)
+                    return rows
             check_message_pictures(req, now)
             if _talk_mid(req.get('voice_mid')):
                 talk_typed(sid, req['voice_mid'], now)
@@ -16392,6 +16397,78 @@ def _without_agents(below):
     return below[:at]
 
 
+TRACE_RE, TRACE_WORD = re.compile(r'(s-)?[0-9a-f]{8,32}'), re.compile(r'(s-)?[a-z0-9_]{1,40}')
+
+
+def trace_log(tap, step, **kw):
+    """One step of a message that the home server follows (server/taptrace.py), as a line in trace-<day>.jsonl beside
+    sb.log. Codes and numbers only: a value with a space, a capital or a slash is left out. 7 days of 2 MB. Never raises."""
+    try:
+        p = paths()['log'].with_name(time.strftime('trace-%Y%m%d.jsonl'))
+        if not p.exists():
+            for old in sorted(SB_HOME.glob('trace-*.jsonl'))[:-6]:
+                old.unlink()
+        row = {'at': round(time.time(), 3), 'id': tap, 'step': step}
+        row.update((k, v) for k, v in kw.items() if isinstance(v, (bool, int, float)) or isinstance(v, str) and TRACE_WORD.fullmatch(v))
+        if not p.exists() or p.stat().st_size < 2 * 1024 * 1024:
+            with open(p, 'a', encoding='ascii') as f:
+                f.write(json.dumps(row) + '\n')
+        return row
+    except Exception:
+        return None
+
+
+def traced(req, run):
+    """run(seen), one request to this helper. When the home server's trace id is in it, its steps are written down and
+    go back with the answer; `seen` then learns how long the list of chats took."""
+    tap = req.get('trace') if isinstance(req, dict) else None
+    if not (isinstance(tap, str) and TRACE_RE.fullmatch(tap)):
+        return run(None)
+    seen, begun = {'typed': SB_HOME / f'trace-{os.getpid()}.tmp'}, time.monotonic()
+    os.environ['SB_TRACE'] = f'{tap} {seen["typed"]}'  # for the process that types (busy-attach)
+    rows = [trace_log(tap, 'helper_got', verb=req.get('verb'))]
+    try:
+        r = run(seen)
+    finally:
+        os.environ.pop('SB_TRACE', None)
+    try:
+        typed = _jdict(seen['typed'])
+        if typed:
+            seen['typed'].unlink()
+            rows.append(typed)
+        rows.append(trace_log(tap, 'helper_done', verb=req.get('verb'), ms=round((time.monotonic() - begun) * 1000), ok=r.get('ok'),
+                              result=r.get('delivery'), why=r.get('why'), list_ms=seen.get('list_ms')))
+        return dict(r, trace=[x for x in rows if x])
+    except Exception:
+        return r
+
+
+def _trace_typing(run):
+    """_attach_worker(), noting what its screen reader saw in the text box: nothing, an empty box, or text."""
+    tap, _, out = os.environ.get('SB_TRACE', '').partition(' ')
+    if not tap:
+        return run()
+    t, saw, real, result = time.monotonic(), {}, _AttachScreen.box, 'error'
+
+    def box(self, *a, **k):
+        got = real(self, *a, **k)
+        saw['last'] = 'none' if got is None else 'text' if got else 'empty'
+        if got is not None and 'first' not in saw:
+            saw.update(first=saw['last'], box_ms=round((time.monotonic() - t) * 1000))
+        return got
+    _AttachScreen.box = box
+    try:
+        result = run()
+        return result
+    finally:
+        _AttachScreen.box = real
+        row = trace_log(tap, 'typed', ms=round((time.monotonic() - t) * 1000), result=result, **saw)
+        try:
+            Path(out).write_text(json.dumps(row), encoding='ascii')
+        except OSError:
+            pass
+
+
 def _attach_question(sid):
     unread = []
     return bool(gate_opens(time.time(), sid, unread) or unread)
@@ -16487,6 +16564,14 @@ def _attach_clear(sid, text, view, wait, write, keys=True, clock=time.monotonic)
     return 'typing' if seen and seen[0] in ('box', 'shell', 'agent') and seen[1] else 'nobox'
 
 
+def _picture_chips(text):
+    """How Claude Code's box shows a message that is only pictures (#1112): their paths become `[Image #3]`, one for each. Else None."""
+    n = len(re.findall(r'\.(?:png|jpe?g|gif|webp)[\'"]?(?=\s|$)', text, re.I))
+    if not n or not re.match(r'\s*[\'"]?(?:/|~|[A-Za-z]:\\)', text):
+        return None
+    return re.compile(r'\s*'.join([r'\[Image #\d+\]'] * n))
+
+
 def _attach_submit(sid, text, transcript, screen, write, entering, clock=time.monotonic):
     """'later': Enter was not pressed, so it may try again. After Enter it is 'sent' or 'unclear', never a second try."""
     shown = screen(5, initial=True)
@@ -16501,7 +16586,10 @@ def _attach_submit(sid, text, transcript, screen, write, entering, clock=time.mo
     # Claude folds long pastes into a numbered chip and wraps other lines.
     # This is our own paste into an empty box, so spaces don't count: a glyph drawn one cell wider must not
     # keep the message here for good.
-    if not shown or (''.join(_drawn(shown).split()) != ''.join(_drawn(text).split())
+    # Chips count only for the pictures we pasted ourselves just now: nobody can tell another picture's from ours.
+    chips = None if left or not shown else _picture_chips(text)
+    chips = shown if chips and chips.fullmatch(shown) else None
+    if not shown or (not chips and ''.join(_drawn(shown).split()) != ''.join(_drawn(text).split())
                      and not re.fullmatch(r'\[Pasted text #\d+[^\]]*\]', shown)):
         return 'later'
     if _attach_question(sid):
@@ -16513,6 +16601,9 @@ def _attach_submit(sid, text, transcript, screen, write, entering, clock=time.mo
     # occurrence of the same words, or a tool echo.
     until = clock() + 14  # a prompt hook runs first, and some take seconds
     pending = b''
+
+    def ours(words):
+        return text.strip() in (words.strip(), PASTE_TAG_RE.sub('', words).strip()) or chips and words.split() == chips.split()
     while True:
         lines = (pending + transcript.read(65536)).split(b'\n')
         pending = lines.pop()
@@ -16524,12 +16615,10 @@ def _attach_submit(sid, text, transcript, screen, write, entering, clock=time.mo
             if not isinstance(record, dict) or record.get('sessionId', sid) != sid:
                 continue
             if record.get('type') == 'user' and _is_real_user(record):
-                words = _text_of(_msg(record).get('content'))
-                if text.strip() in (words.strip(), PASTE_TAG_RE.sub('', words).strip()):
+                if ours(_text_of(_msg(record).get('content'))):
                     return 'sent'
             if record.get('type') == 'queue-operation' and record.get('operation') == 'enqueue':
-                words = str(record.get('content') or '')
-                if text.strip() in (words.strip(), PASTE_TAG_RE.sub('', words).strip()):
+                if ours(str(record.get('content') or '')):
                     return 'sent'
         if clock() >= until:
             return 'unclear'
@@ -21467,10 +21556,11 @@ def _chat_user(d, c):
     return it
 
 
-def chat_items(rows, agent=False, backs=None):
+def chat_items(rows, agent=False, backs=None, queued=False):
     """Transcript lines, each (where it starts in the file, the line), as the items a chat page draws. Each carries
     `o`, where its record starts. agent: the lines are a subagent's own transcript, where the report it hands back
-    reads as its last message. backs: the ids of those reports' calls are added to it."""
+    reads as its last message. backs: the ids of those reports' calls are added to it. queued: also a message that was
+    typed while Claude works and waits its turn (k 'queued'): the chat has it, and says it once its turn comes."""
     previous_model = None
     items, backs = [], set() if backs is None else backs
     for at, raw in rows:
@@ -21505,6 +21595,10 @@ def chat_items(rows, agent=False, backs=None):
                 it = _chat_user(dict(d, origin=None if agent else a.get('origin')), a.get('prompt'))
                 if it and it['k'] == 'user':
                     got.append(dict(it, mid=True))  # mid: the turn began before it
+        elif kind == 'queue-operation' and queued and d.get('operation') == 'enqueue' and isinstance(d.get('content'), str):
+            it = _chat_user({'type': 'user', 'message': {'role': 'user', 'content': d['content']}}, d['content'])
+            if it and it['k'] == 'user':
+                got.append(dict(it, k='queued'))
         elif kind == 'assistant':
             m = _msg(d)
             c = m.get('content')
@@ -21819,7 +21913,8 @@ def rpc_transcript(req):
     `end` are the next `before` and `after`, always where a line starts; `more` says there is older text; `reset` that
     this does not follow on from `after`; `working` is left out when what is new does not say. {subagent}: one of the
     chat's subagents (rpc_subagents) in place of the chat. {find}, with `before` or `after`: only what holds this text
-    (_chat_find); `left_out` says that some of a very long text wasn't looked through or sent."""
+    (_chat_find); `left_out` says that some of a very long text wasn't looked through or sent. `queued`, only with `after`: what was typed
+    since while Claude works, and waits its turn."""
     sid, sub, find = _need_sid(req), req.get('subagent'), req.get('find')
     if find is not None and not (isinstance(find, str) and find.strip() and len(find) <= CHAT_FIND_MAX):
         raise ValueError('bad text to find')
@@ -21831,7 +21926,7 @@ def rpc_transcript(req):
     acp = acp_need(sid) if sub is None else None
     tp, codex = (_acp_file(sid, 'jsonl'), None) if acp else find_chat(sid) if sub is None else (_find_agent(sid, sub), None)
     backs, style = set(), codex_head(tp)['style'] if codex else None
-    read = lambda rows: acp_items(rows) if acp else codex_items(rows, style) if codex else chat_items(rows, sub is not None, backs)  # noqa: E731
+    read = lambda rows: acp_items(rows) if acp else codex_items(rows, style) if codex else chat_items(rows, sub is not None, backs, after is not None and find is None)  # noqa: E731
 
     if acp or codex:
         rows_of = read
@@ -21912,7 +22007,11 @@ def rpc_transcript(req):
     if keep > 0:
         items, start = items[keep:], items[keep]['o']
         reset = reset or after is not None  # what was left out is read as older text, never skipped
+    waits = [i for i in items if i['k'] == 'queued']
+    items = [i for i in items if i['k'] != 'queued']
     out = {'ok': True, 'sid': sid, 'items': items, 'start': start, 'end': end, 'size': size, 'more': start > 0}
+    if waits:  # apart from the items: an app that doesn't know them shows nothing twice
+        out['queued'] = waits
     if reset:
         out['reset'] = True
     if follow:
@@ -46373,7 +46472,7 @@ def main(argv):
             chat_scope('codex' if cmd == 'codex-run' else 'keeper')
         if cmd == 'busy-attach':
             try:
-                outcome = _attach_worker()
+                outcome = _trace_typing(_attach_worker)
             except Exception:
                 outcome = 'queue'  # an earlier flushed Enter marker still wins
             print(outcome, flush=True)
@@ -46542,7 +46641,7 @@ def main(argv):
                 req = json.loads(sys.stdin.read() or '{}')
             except ValueError:
                 req = None
-            sys.stdout.write(json.dumps(rpc(req, time.time())))
+            sys.stdout.write(json.dumps(traced(req, lambda seen: rpc(req, time.time(), seen=seen))))
             return 0
     except Exception:
         log(f'{cmd} failed: {traceback.format_exc()}')

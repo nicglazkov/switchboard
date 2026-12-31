@@ -52,6 +52,22 @@ class TranscriptTest(RpcBase):
     def kinds(self, r):
         return [i['k'] for i in r['items']]
 
+    def test_a_message_that_waits_its_turn_is_said_apart(self):
+        first = [user('2026-10-01T00:00:01Z', 'Look', uuid='u1')]
+        end = self.write(first).stat().st_size
+        waits = lambda text: {'type': 'queue-operation', 'operation': 'enqueue', 'timestamp': '2026-10-01T00:00:02Z', 'sessionId': SID, 'content': text}
+        rows = first + [waits('go on'), waits('<pasted_content id="1a2b">\none\ntwo\n</pasted_content id="1a2b">'),
+                        waits('<task-notification>done</task-notification>'), {'type': 'queue-operation', 'operation': 'dequeue', 'sessionId': SID}]
+        self.write(rows)
+        for kw in ({}, {'follow': True}):
+            r = self.read(after=end, **kw)
+            self.assertEqual(r['items'], [])
+            self.assertEqual([(i['text'], i.get('paste')) for i in r['queued']], [('go on', None), ('', 'one\ntwo')])
+            self.assertEqual(r['queued'][0]['o'], end)
+        self.assertNotIn('queued', self.read())
+        self.write(rows + [user('2026-10-01T00:00:03Z', 'go on', uuid='u2')])
+        self.assertEqual([i['text'] for i in self.read(after=r['end'])['items']], ['go on'])
+
     def test_messages_tools_and_results_come_out_as_items(self):
         patch = [{'oldStart': 10, 'oldLines': 2, 'newStart': 10, 'newLines': 3, 'lines': [' keep', '-old', '+new', '+more']}]
         self.write([

@@ -46,6 +46,21 @@ pub type Release = (&'static str, &'static [Group]);
 /// "Android:", "Server:"). scripts/changelog.py writes CHANGELOG.md from this list.
 pub const RELEASES: &[Release] = &[
     (
+        "0.9.59",
+        &[
+            Changed(&[
+                "iPhone: The app says sooner that a message arrived, or why it has to wait.",
+                "iPhone: The first chat you open after starting the app shows its messages sooner.",
+            ]),
+            Fixed(&[
+                "A message that waited for a menu in the chat’s terminal goes in within seconds after the menu closes. Before, it could take a minute.",
+                "A message that is only a photo, or that ends in a photo’s file name, is sent. Before, it could stay in Claude Code’s text box.",
+                "After you send a message from the Chat page of an open terminal, the note “Not sure it arrived” goes away once Claude has it, and the next message can be sent.",
+                "iPhone: The top bar and open pages take on the new colors when the iPhone changes between light and dark.",
+            ]),
+        ],
+    ),
+    (
         "0.9.58",
         &[
             Added(&[

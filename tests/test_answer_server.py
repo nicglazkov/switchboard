@@ -521,6 +521,46 @@ class AnswerServerTest(unittest.TestCase):
                 self.assertEqual(self.wait(app, job)['state'], 'done')
                 self.assertLess(sum(waits), 6)
 
+    def menu_wait(self, seen, closes, says='idle'):
+        """A message to a chat with a menu open that nobody hears of but Claude Code's own list. seen: whether the last
+        list had it. Gives (seconds from its closing to the send, lists asked for, what was sent before it closed)."""
+        app = self.idle_chat('sent')
+        now, shut, early = [time.time()], [None], []
+        app.clock = app.fleet.clock = lambda: now[0]
+        app.poll_every = 3
+        self.m.row['status'] = 'waiting'
+        self.m.said['busy'] = dict(status='waiting', replying=False, live=False)
+        if seen:
+            app.fleet.poll()
+        start, lists = now[0], len(self.m.got('list'))
+
+        def sleep(s):
+            now[0] += s
+            if shut[0] is None and now[0] - start >= closes:
+                early.extend(self.m.got('busy_send') + self.m.got('resume'))
+                shut[0] = now[0]
+                self.m.row['status'] = says
+                self.m.said['busy'] = dict(status=says, replying=says == 'busy', live=says == 'busy')
+        app.sleep = sleep
+        job = app.post('/api/message', dict(machine='desk', sid=SID, text='Next', id='message-a', wake=True), APP)['job']
+        self.assertEqual(self.wait(app, job)['state'], 'done')
+        self.assertEqual((len(self.m.got('busy_send')), len(self.m.got('resume'))), (1, 0))
+        return now[0] - shut[0], len(self.m.got('list')) - lists, early
+
+    def test_a_message_goes_in_soon_after_a_menu_is_closed(self):
+        for seen in (True, False):
+            for says in ('idle', 'busy'):
+                with self.subTest(seen=seen, says=says):
+                    took, _, early = self.menu_wait(seen, 50, says)
+                    self.assertLess(took, 4)
+                    self.assertFalse(early, 'nothing goes in while the menu is open')
+
+    def test_a_menu_left_open_for_hours_is_not_asked_about_all_the_time(self):
+        took, lists, early = self.menu_wait(True, 3 * 3600)
+        self.assertLess(took, 61)
+        self.assertLess(lists, 520)
+        self.assertFalse(early)
+
     def test_a_change_in_the_chat_tries_a_refused_message_at_once(self):
         app = self.busy_chat()
         app.jobs['m'] = dict(kind='message', plan={}, attach_at=app.clock() + 1000)

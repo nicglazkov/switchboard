@@ -3599,10 +3599,18 @@ impl AppState {
         if self.settings.unsent.iter().all(|u| u.id != s.id) {
             let (id, text) = (s.id.clone(), s.text.clone());
             let chat = self.storage_key(&chat);
-            self.settings.unsent.push(talk::Unsent { chat, id, text, at: Self::now(), why: None });
+            self.settings.unsent.push(talk::Unsent { chat, id, text, at: Self::now(), from: None, why: None });
         }
         // A retry can still be in memory after the first write failed.
         self.track_settings()
+    }
+
+    /// Where the chat ended before message `id` was typed into its terminal: known again after the page or the app closes.
+    pub fn unsent_from(&mut self, id: &str, from: u64) {
+        if let Some(u) = self.settings.unsent.iter_mut().find(|u| u.id == id) {
+            u.from = Some(from);
+            self.save_settings();
+        }
     }
 
     /// How message `id` ended. A no waits here until the chat's page has said it.

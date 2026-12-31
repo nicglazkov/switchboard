@@ -427,6 +427,29 @@ os.read(0, 1)
             self.assertEqual(out, [b'\x1b[200~' + text.encode() + b'\x1b[201~'])
         self.assertTrue(self.sb._same_draft('नमसत', 'नमस्ते'))
 
+    def test_a_message_that_is_only_a_picture_goes_in(self):
+        """#1112: Claude Code shows a picture's path as [Image #1] in its box."""
+        def run(text, frames, said, questions=(False, False)):
+            out, old = [], io.BytesIO()
+
+            def write(b):
+                out.append(b)
+                if b == b'\r':
+                    old.write(json.dumps(dict(type='user', message=dict(content=[dict(type='text', text=said), dict(type='image')]))).encode() + b'\n')
+                    old.seek(0)
+            with mock.patch.object(self.sb, '_attach_question', side_effect=questions):
+                got = self.sb._attach_submit('sid', text, old, mock.Mock(side_effect=frames), write, lambda: None, clock=mock.Mock(side_effect=[0, 15]))
+            return got, out.count(b'\r')
+        two = '/up/a.png /up/b c.JPG'
+        self.assertEqual(run('/up/a.png', ['', '[Image #1]'], '[Image #1]'), ('sent', 1))
+        self.assertEqual(run(two, ['', '[Image #4] [Image #5]'], '[Image #4] [Image #5]'), ('sent', 1))
+        self.assertEqual(run('/up/a.png', ['', '[Image #2]'], '[Image #1]'), ('unclear', 1))  # another picture's
+        self.assertEqual(run('/up/a.png', ['', '[Image #1]'], '', [False, True]), ('later', 0))  # a question came
+        for text, shown in ((two, '[Image #4]'), ('/up/a.png', '[Image #1] [Image #2]'), ('/up/a.png', '[Image #1] and more'),
+                            ('look at a.png', '[Image #1]'), ('hello', '[Image #1]')):
+            self.assertEqual(run(text, ['', shown], ''), ('later', 0), (text, shown))
+        self.assertEqual(run('/up/a.png', ['[Image #1]'], ''), ('later', 0))  # somebody's own picture
+
     def test_a_tab_is_drawn_as_a_space(self):
         view = self.sb._AttachScreen()
         view.feed('\x1b[?2004h──────\r\n❯ two\tthree\r\n──────'.encode())

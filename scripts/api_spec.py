@@ -325,6 +325,10 @@ def _probe(tmp, http=None):
             dispatch._ask(dispatch.d['d-0123456789ab'], app.clock(), 'question', 'Which example?', 0)
         return app.post('/api/dispatch/d-0123456789ab/pass_on', EXAMPLES['dispatch/<did>/pass_on'])
 
+    def trace():
+        with patch.object(app.trace, 'on', return_value=True):  # its owner turns it on; without that it answers 404
+            return app.post('/api/trace', EXAMPLES['trace'], ua=desktop)
+
     def login():
         with patch.multiple(server.serverctl, mode=lambda: 'windows', stuck=lambda: False), \
                 patch.object(server.serverctl.winhome, 'login', return_value=True):
@@ -426,6 +430,7 @@ def _probe(tmp, http=None):
                  'library/import', 'library/defaults', 'library/attach', 'library/update', 'library/rollback', 'library/delete'):
         probes.append(('POST /api/' + name, lambda name=name: app.post('/api/' + name, EXAMPLES[name].copy(), ua='SwitchboardDesktop')))
     probes.extend([
+        ('POST /api/trace', trace),
         ('GET /api/remote_run/<run>', lambda: app.get('/api/remote_run/r-0123456789ab')),
         ('GET /api/remote_run/<run>/file', lambda: app.get('/api/remote_run/r-0123456789ab/file', dict(path=['example.txt']))),
         ('POST /api/remote_run/<run>/stop', lambda: app.post('/api/remote_run/r-0123456789ab/stop', {})),
@@ -547,6 +552,7 @@ EXAMPLES = {
     'start-receipt': dict(id='b'*32, start=dict(machine='studio', folder='example', prompt='Check tests')),
     'message': dict(CHAT, text='Check tests', id='message-01', when='idle'),
     'message_receipt': dict(CHAT, id='message-01'),
+    'trace': dict(now=1700000000.5, lines=[dict(at=1700000000.0, id='0123456789abcdef', step='tap', what='send')]),
     'answer': dict(CHAT, id='question-1', choice='deny'),
     'dispatch': {'from': CHAT, 'task': 'Check tests', 'machine': 'laptop', 'id': 'd-0123456789ab'},
     'action': dict(CHAT, verb='stop'), 'interrupt': CHAT, 'compact': CHAT, 'wake': CHAT,

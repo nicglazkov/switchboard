@@ -2053,7 +2053,7 @@ mod tests {
         let (tab, app, cx) = asleep_tab("claude", cx);
         app.update(cx, |a, _| {
             let (chat, id, text) = (a.storage_key("studio:a"), "m".into(), "deploy it".into());
-            a.settings.unsent.push(Unsent { chat, id, text, at: AppState::now(), why: None });
+            a.settings.unsent.push(Unsent { chat, id, text, at: AppState::now(), from: None, why: None });
         });
         tab.update(cx, |t, _| t.asleep.page = None); // (opened again)
         says(&tab, offers("whole", &["whole", "summary"]), cx);

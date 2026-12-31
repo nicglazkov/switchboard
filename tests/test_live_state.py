@@ -3,6 +3,7 @@ and size warning are decided; the agent only reports raw signals (its cache end,
 import json, sys, unittest
 from pathlib import Path
 from tempfile import mkdtemp
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import fleet, server  # noqa: E402
@@ -239,6 +240,13 @@ class ServerLiveTest(unittest.TestCase):
         self.now[0] = NOW + 20
         self.app.ping({'machine': 'desk', 'session_id': SID_A, 'why': 'wait', 'kind': 'permission_prompt'})
         self.assertEqual(self.row()[2]['activity'], 'needs')
+
+    def test_a_permission_question_is_asked_for_at_once(self):
+        """Its card waits for the list. The other pings gather for a moment, and share one ask."""
+        with mock.patch.object(self.app, '_poll_soon') as ask:
+            for why, kind, soon in (('wait', 'permission_prompt', True), ('prompt', None, False)):
+                self.app.ping({'machine': 'desk', 'session_id': SID_A, 'why': why, 'kind': kind})
+                self.assertEqual(ask.call_args.args[1] < 0.1, soon, why)
 
     def test_a_finished_turn_stays_finished_while_claudes_hooks_run(self):
         # Claude Code still says busy for a few seconds after the Stop hook

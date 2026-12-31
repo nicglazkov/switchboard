@@ -384,6 +384,7 @@ mod tests {
                 id: talk::new_id(),
                 text: "review".into(),
                 at: AppState::now(),
+                from: None,
                 why: None,
             });
             let sending = a.settings.unsent.last().unwrap().id.clone();

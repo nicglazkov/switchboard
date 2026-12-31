@@ -798,7 +798,7 @@ class Again(Windows):
         self.assertIn(f'Server folder: {folder}', out)
         command = folder / 'switchboard.ps1'
         self.assertTrue(command.is_file())
-        self.assertIn(f'powershell -File "{command}" start', out)
+        self.assertIn(f'powershell -NoProfile -ExecutionPolicy Bypass -File "{command}" start', out)
 
     def test_new_home_enables_keys_once_without_an_offer(self):
         for version in ('1.0.0', '2.0.0'):

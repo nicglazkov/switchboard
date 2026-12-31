@@ -116,6 +116,9 @@ const SLOW_LOOKS: u32 = 5;
 const CALM_LOOKS: u32 = 8;
 /// How many times a message's job is asked about before nobody can say what became of it.
 const JOB_LOOKS: u32 = 150;
+/// A message typed into the terminal is in the chat's file a moment later. A hook of the person's own can take longer.
+const TYPED_LOOKS: u32 = 25;
+const TYPED_EVERY: Duration = Duration::from_millis(600);
 const COLUMN: f32 = 760.;
 /// Said over a box with more than is written down (typed.rs), as soon as it has.
 const TOO_LONG: &str = "This draft is too long to save. Copy it somewhere safe before quitting Switchboard.";
@@ -368,6 +371,9 @@ impl ChatPage {
         }
         for u in p.app.read(cx).unsent(&p.chat()) {
             p.page.hold(&u.id, &u.text);
+            if let Some(from) = u.from {
+                p.page.typed_from(&u.id, from);
+            }
             p.mine.insert(u.id);
         }
         p.settle(cx);
@@ -450,8 +456,10 @@ impl ChatPage {
 
     // Read once per uncertain bubble, including after reopening the page. Never replay input.
     fn check_receipt(&mut self, id: &str, cx: &mut Context<Self>) {
-        if id.starts_with("tty-")
-            || !self.page.out().iter().any(|s| s.id == id && s.state == SendState::Unsure)
+        if id.starts_with("tty-") {
+            return self.check_typed(id, cx);
+        }
+        if !self.page.out().iter().any(|s| s.id == id && s.state == SendState::Unsure)
             || self.app.read(cx).delivering.contains(id)
             || !self.checked_receipts.insert(id.to_string())
         {
@@ -480,6 +488,95 @@ impl ChatPage {
             });
         })
         .detach();
+    }
+
+    /// The same for one typed into the terminal: only what the chat wrote since can tell. While the page is open, its
+    /// own reads go on looking.
+    fn check_typed(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(s) = self.page.out().iter().find(|s| s.id == id && s.state == SendState::Unsure) else { return };
+        let Some(from) = s.from else { return };
+        if self.app.read(cx).delivering.contains(id) || !self.checked_receipts.insert(id.to_string()) {
+            return;
+        }
+        let find = talk::Arrival::new(&s.text, from);
+        let (core, app, home) = (self.core.clone(), self.app.clone(), self.home.clone());
+        let (machine, sid, id) = (self.machine.clone(), self.sid.clone(), id.to_string());
+        cx.spawn(async move |this, cx| {
+            if !matches!(Self::arrived(core, machine, sid, find, 1, &app, &home, cx).await, Outcome::Done) {
+                return;
+            }
+            let _ = this.update(cx, |p, cx| {
+                if p.here(cx) && p.page.out().iter().any(|s| s.id == id && s.state == SendState::Unsure) {
+                    p.was_sent(&id, Outcome::Done, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// One look at what a chat wrote after `after`.
+    fn read_on(
+        core: &sb_core::Core,
+        machine: &str,
+        sid: &str,
+        after: Option<u64>,
+    ) -> Result<talk::ApiTranscript, CoreError> {
+        #[cfg(test)]
+        if let Some(r) = tests::READS.with_borrow_mut(|r| r.as_mut().map(|r| r(after))) {
+            return r;
+        }
+        core.transcript(machine, sid, after, None)
+    }
+
+    /// Where the chat ends now. None: nobody could say.
+    fn end_now(core: &sb_core::Core, machine: &str, sid: &str, mut after: Option<u64>) -> Option<u64> {
+        for _ in 0..20 {
+            match Self::read_on(core, machine, sid, after) {
+                Ok(t) if t.newer == Some(true) && after.is_none_or(|o| t.end > o) => after = Some(t.end),
+                Ok(t) => return Some(t.end),
+                // (a chat nobody has written to has no file yet)
+                Err(CoreError::Server { status: 400, message }) if message.starts_with("session not found") => {
+                    return Some(0);
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    /// Whether a message typed into the terminal got into the chat. Reads only: nothing is ever typed again.
+    #[allow(clippy::too_many_arguments)]
+    async fn arrived(
+        core: Arc<sb_core::Core>,
+        machine: String,
+        sid: String,
+        mut find: talk::Arrival,
+        looks: u32,
+        app: &Entity<AppState>,
+        home: &str,
+        cx: &mut gpui::AsyncApp,
+    ) -> Outcome {
+        let mut left = looks;
+        while left > 0 {
+            if !app.update(cx, |a, _| a.chat_home() == home) {
+                return Outcome::Unsure;
+            }
+            let (c, m, s, after) = (core.clone(), machine.clone(), sid.clone(), find.after);
+            let read = cx.background_executor().spawn(async move { Self::read_on(&c, &m, &s, Some(after)) }).await;
+            if let Ok(t) = read {
+                match find.look(&t) {
+                    Some(true) => return Outcome::Done,
+                    Some(false) if t.newer == Some(true) && t.end > after => continue,
+                    Some(false) => {}
+                    None => return Outcome::Unsure,
+                }
+            }
+            left -= 1;
+            if left > 0 {
+                cx.background_executor().timer(TYPED_EVERY).await;
+            }
+        }
+        Outcome::Unsure
     }
 
     /// What this page waited for and no longer does is not kept either.
@@ -629,6 +726,11 @@ impl ChatPage {
     /// A message is on its way (`only`: its computer hasn't taken it yet).
     pub fn sending(&self, only: bool) -> bool {
         self.page.out().iter().any(|s| s.state == SendState::Going || (!only && s.state == SendState::Taken))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn out_now(&self) -> Vec<SendState> {
+        self.page.out().iter().map(|s| s.state).collect()
     }
 
     /// Text from elsewhere (a file's path) goes into the box, after what is there.
@@ -839,7 +941,7 @@ impl ChatPage {
         let after = self.page.after();
         let (m, sid) = (self.machine.clone(), self.sid.clone());
         cx.spawn(async move |this, cx| {
-            let res = cx.background_executor().spawn(async move { core.transcript(&m, &sid, after, None) }).await;
+            let res = cx.background_executor().spawn(async move { Self::read_on(&core, &m, &sid, after) }).await;
             let _ = this.update(cx, |p, cx| {
                 p.reading = false;
                 let mut again = false;
@@ -1346,30 +1448,52 @@ impl ChatPage {
         if let Some(tab) = self.terminal.clone().filter(|_| s.id.starts_with("tty-") && !terminal_answer) {
             // Bind the send to the displayed prompt before waiting for the draft to reach disk.
             let owner = (cx.entity().entity_id(), self.terminal_epoch, self.agent);
+            let (core, home, after) = (self.core.clone(), self.home.clone(), self.page.after());
+            let (machine, sid) = (self.machine.clone(), self.sid.clone());
             cx.spawn(async move |this, cx| {
                 let ready = cx.background_executor().spawn(async move { crate::save::before_send(saved) }).await;
-                let mut written = false;
+                let (mut written, mut from) = (false, None);
                 if ready.is_ok()
                     && let Ok((epoch, check)) = tab.update(cx, |t, cx| t.chat_check(&chat, cx))
                 {
+                    // The chat's end just before the typing tells this message from the same words said earlier.
+                    let (c, m, id) = (core.clone(), machine.clone(), sid.clone());
+                    let end = cx.background_executor().spawn(async move { Self::end_now(&c, &m, &id, after) });
+                    let late = cx.background_executor().timer(Duration::from_secs(3));
+                    let end = smol::future::or(end, async move {
+                        late.await;
+                        None
+                    });
                     let timeout = cx.background_executor().timer(Duration::from_secs(5));
-                    let says = smol::future::or(check, async move {
+                    let check = smol::future::or(check, async move {
                         timeout.await;
                         None
-                    })
-                    .await;
+                    });
+                    let says;
+                    (says, from) = smol::future::zip(check, end).await;
                     if says == Some(false) {
                         written = tab
                             .update(cx, |t, cx| t.owns_input(owner, cx) && t.chat_input(&chat, epoch, &s.text, cx))
                             .unwrap_or(false);
                     }
                 }
-                // A hub acknowledgment says only that bytes reached the hub. Wait for the transcript.
+                // A hub acknowledgment says only that bytes reached the hub. The chat's own file has the word.
                 let how = if let Err(e) = ready {
                     Outcome::Refused(e.to_string())
                 } else if written {
-                    cx.background_executor().timer(Duration::from_secs(4)).await;
-                    Outcome::Unsure
+                    let find = from.and_then(|from| {
+                        app.update(cx, |a, _| a.unsent_from(&s.id, from));
+                        // (the page may be closed by now)
+                        let mine = this.update(cx, |p, _| p.page.typed_from(&s.id, from));
+                        mine.unwrap_or_else(|_| Some(talk::Arrival::new(&s.text, from)))
+                    });
+                    match find {
+                        Some(find) => Self::arrived(core, machine, sid, find, TYPED_LOOKS, &app, &home, cx).await,
+                        None => {
+                            cx.background_executor().timer(Duration::from_secs(4)).await;
+                            Outcome::Unsure
+                        }
+                    }
                 } else {
                     Outcome::Refused("Open Terminal to check the prompt.".into())
                 };
@@ -2904,9 +3028,15 @@ impl Render for ChatPage {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    pub(crate) type Reads = Box<dyn FnMut(Option<u64>) -> Result<talk::ApiTranscript, CoreError>>;
+    thread_local! {
+        /// Stands for the chat's file when a test types into its terminal.
+        pub(crate) static READS: RefCell<Option<Reads>> = const { RefCell::new(None) };
+    }
 
     #[test]
     fn menus_need_terminal_but_arguments_and_file_names_can_be_messages() {
@@ -3641,7 +3771,7 @@ mod tests {
         app.update(cx, |a, cx| {
             a.typed_put("studio:a", "", cx);
             let (chat, id, text) = (a.storage_key("studio:a"), "b".into(), "hello".into());
-            a.settings.unsent.push(talk::Unsent { chat, id, text, at: 1000., why: None });
+            a.settings.unsent.push(talk::Unsent { chat, id, text, at: 1000., from: None, why: None });
         });
         open(cx).update(cx, |p, cx| {
             p.send_again(cx);

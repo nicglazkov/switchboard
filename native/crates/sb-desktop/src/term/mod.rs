@@ -4265,7 +4265,7 @@ impl TermTab {
         {
             return false;
         }
-        let Some(bytes) = keys::chat_input(text) else { return false };
+        let Some(bytes) = keys::chat_input(text, self.is_codex(cx)) else { return false };
         self.take_size();
         self.send_paste(bytes)
     }
@@ -5801,6 +5801,75 @@ mod held_paste_tests {
             assert!(!t.owns_input(owner, cx));
         });
         assert!(sent(&rx).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_message_from_the_chat_page_settles_once_the_chat_has_it(cx: &mut TestAppContext) {
+        use crate::chatpage::tests::READS;
+        use sb_core::talk::SendState;
+        type Later = std::rc::Rc<std::cell::RefCell<serde_json::Value>>;
+        const BOX: &str = "\x1b[?2004h\x1b[2J\x1b[H* Done.\r\n────────────\r\n❯ \r\n────────────\r\n  ? for shortcuts";
+        let (tab, rx) = attached_chat(cx);
+        // the chat's file: its end now, and what comes after the message was typed
+        let file: Later = std::rc::Rc::new(std::cell::RefCell::new(serde_json::json!({"end": 40, "items": []})));
+        let reads = file.clone();
+        READS.set(Some(Box::new(move |_| Ok(serde_json::from_value(reads.borrow().clone()).unwrap()))));
+        let page = tab.update(cx, |t, cx| {
+            let key = t.key.clone().unwrap();
+            t.app.update(cx, |a, _| {
+                a.settings.chat_views.insert(key.clone());
+                a.snap.machines[0].sessions[0].requests.clear();
+            });
+            t.on_hub(t.epoch, vec![FromHub::Data(BOX.into())], cx);
+            t.view_choice = None;
+            t.sync_conversation(cx);
+            let page = t.visible_page().unwrap();
+            page.update(cx, |p, _| p.terminal_epoch = Some(t.epoch));
+            page
+        });
+        let app = tab.read_with(cx, |t, _| t.app.clone());
+        let send = |text: &str, cx: &mut TestAppContext| {
+            page.update(cx, |p, cx| {
+                p.add_text(text, cx);
+                p.send_now(cx);
+            });
+            crate::save::wait(std::time::Duration::from_secs(20));
+            cx.run_until_parked();
+        };
+        let state = |cx: &mut TestAppContext| page.read_with(cx, |p, _| p.out_now());
+        let pass = |s: u64, cx: &mut TestAppContext| {
+            cx.executor().advance_clock(std::time::Duration::from_secs(s));
+            cx.run_until_parked();
+        };
+        send("go on", cx);
+        assert_eq!(sent(&rx), "\x1b[200~go on\x1b[201~\r");
+        tab.update(cx, |t, cx| t.on_hub(t.epoch, vec![FromHub::Pasted], cx));
+        assert_eq!(state(cx), [SendState::Going]);
+        *file.borrow_mut() =
+            serde_json::json!({"end": 60, "items": [{"k": "user", "id": "u", "o": 40, "text": "go on"}]});
+        pass(2, cx);
+        assert!(!state(cx).contains(&SendState::Unsure) && !state(cx).contains(&SendState::Going));
+        assert!(app.read_with(cx, |a, _| a.settings.unsent.is_empty() && a.delivering.is_empty()));
+        assert!(page.read_with(cx, |p, cx| p.can_send(cx)), "the next message can go");
+        // this one never shows up: it stays in doubt, holds up the next one, and is typed once
+        *file.borrow_mut() = serde_json::json!({"end": 60, "items": []});
+        send("and now", cx);
+        assert_eq!(sent(&rx), "\x1b[200~and now\x1b[201~\r");
+        tab.update(cx, |t, cx| t.on_hub(t.epoch, vec![FromHub::Pasted], cx));
+        pass(60, cx);
+        assert_eq!(state(cx).last(), Some(&SendState::Unsure));
+        assert_eq!(app.read_with(cx, |a, _| a.settings.unsent[0].from), Some(60));
+        send("more", cx);
+        assert_eq!(sent(&rx), "");
+        // the tab was closed and is opened again, and by now the chat has it
+        *file.borrow_mut() =
+            serde_json::json!({"end": 80, "items": [{"k": "user", "id": "v", "o": 61, "text": "and now"}]});
+        let again = cx.new(|cx| crate::chatpage::ChatPage::new(app.clone(), "studio".into(), "a1".into(), cx));
+        pass(2, cx);
+        assert!(!again.read_with(cx, |p, _| p.out_now()).contains(&SendState::Unsure));
+        assert!(app.read_with(cx, |a, _| a.settings.unsent.is_empty()));
+        assert_eq!(sent(&rx), "");
+        READS.set(None);
     }
 
     #[gpui::test]

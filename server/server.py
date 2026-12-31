@@ -13,6 +13,7 @@ import board_stream  # noqa: E402
 import chatnames  # noqa: E402
 import durable  # noqa: E402
 import fleet as fleet_mod  # noqa: E402
+import taptrace  # noqa: E402
 import term as term_mod  # noqa: E402
 import relay_files  # noqa: E402
 import nodes as nodes_mod  # noqa: E402
@@ -165,6 +166,9 @@ ATTACH_WHY = {  # by the `why` of the helper's busy_send
     'list': 'Waiting for a complete chat list from this computer.',
 }
 WAIT_SOON = 15  # and as often as a job is polled for this many seconds after the chat said something ended
+# A menu in the chat's terminal closes without a word from Claude Code: only its list tells. While a message waits for one,
+# the list is asked for this often, for the first ten minutes (an ask costs that computer a third of a second of work).
+ASKING_POLL, ASKING_FOR = 2, 600
 RELAUNCH_WAIT = 15 * 60  # a relaunch that waits for Claude to finish its reply gives up after this
 CHILD_WAIT = 4 * 3600  # ... and one that waits for subagents or background commands, after this
 # A background command that is all a chat still runs, with Claude's turn over, for this long is one that stays up (a
@@ -610,6 +614,7 @@ class App:
         self._move_asks = {}
         # no copy is kept beside it: a copy is a step behind, and a launch that has since reached its computer would be
         # reported as one that never did
+        self.trace = taptrace.Trace(self.state_dir)  # off unless the owner turned it on
         self.jobs_mem = durable.Memory(self.state_dir / 'jobs.json', self._take_jobs, bak=False)
         self._jobs_new, self._carry = True, False  # what the jobs start is not started yet (jobs_open); main called carry_on
         self.start_receipt = threading.local()
@@ -1421,7 +1426,7 @@ class App:
 
     def _call(self, name, req, timeout=40):
         try:
-            r = self.fleet.call(name, req, timeout)
+            r = self.trace.call(name, req, lambda q: self.fleet.call(name, q, timeout))
         except fleet_mod.FleetError as e:
             err = HttpError(502, str(e))
             err.maybe_delivered = e.maybe_delivered  # no answer, but the machine may have acted on it (_reach)
@@ -3097,17 +3102,21 @@ class App:
             self._set(jid, state='queued', step='waiting', note=note, wait_to=start + limit, wait_cmds=cmds, terminal_hold=terminal_hold,
                       reconnecting=personal and blind is not None)
             self._wait_on(jid, name, sid, asked, ended, was,
-                          prior if waiting_approval else predecessor or b.get('starting_job'))
+                          prior if waiting_approval else predecessor or b.get('starting_job'),
+                          job.get('kind') == 'message' and 'waiting' in (was, b.get('status')))
 
     def _row_status(self, name, sid):
         rows = (self.fleet.state.get(name) or {}).get('sessions') or []
         return next((s.get('status') for s in rows if s.get('sid') == sid), None)
 
-    def _wait_on(self, jid, name, sid, asked, ended, was, prior=None):
+    def _wait_on(self, jid, name, sid, asked, ended, was, prior=None, asking=False):
         """Until the next check is worth making. Looking here every second costs its computer nothing: at a Cancel or
         a Now, at the chat's own word that a reply ended (ping), and at the list every action and the normal poll
         share. Then it asks a few times in a row, since the word can come a moment before Claude is done. Without
-        any of that it asks once a minute. Before, every waiting action asked for everything every 3 seconds."""
+        any of that it asks once a minute. Before, every waiting action asked for everything every 3 seconds.
+        asking: a message waits for a menu or a question in the chat's terminal to be closed. It goes on as soon as a
+        list made since then says the chat isn't waiting any more."""
+        begun = self.clock()
         slow = WAIT_CHECKS * self.poll_every
         could_attach = 'busy_send' in ((self.fleet.state.get(name) or {}).get('features') or [])
         could_idle = self._idle_send(name)
@@ -3130,6 +3139,19 @@ class App:
                     and (self.fleet.state.get(name) or {}).get('online')):
                 return
             owned = any(t.get('owned_send') for t in (j.get('plan') or {}).get('said', []))
+            if asking and not prior:
+                newest = max(machine.get('asked') or 0, self._list_asks.get(name) or 0)
+                if now - (j.get('wait_from') or begun) < ASKING_FOR and not 0 <= now - newest < min(self.poll_every, ASKING_POLL):
+                    with self.jobs_lock:
+                        self._list_asks[name] = now
+                    self.fleet.poll_one(name)
+                    machine = self.fleet.state.get(name) or {}
+                if (machine.get('asked') or 0) > asked and self._row_status(name, sid) not in ('waiting', None):
+                    with self.jobs_lock:
+                        j['check_soon'] = self.clock() + WAIT_SOON
+                        if j.get('attach_at'):
+                            j['attach_at'] = min(j['attach_at'], self.clock())
+                    return
             track = was == 'busy' or owned or j.get('attach_at') or (j.get('plan') or {}).get('wait_awake')
             current = self._row_status(name, sid) if track else was
             released = (owned and j.get('terminal_hold') and
@@ -3198,6 +3220,7 @@ class App:
         if not isinstance(why, str) or why not in PING_WHY or not isinstance(sid, str) or not SID_RE.fullmatch(sid):
             raise HttpError(400, 'bad ping')
         o = {}
+        self.trace.turn((name, sid), why)
         if why in ('prompt', 'stop'):
             self.guard.moved({'machine': name, 'session_id': sid})  # it went on: nothing is held there any more
         if why in ('stop', 'end'):
@@ -3239,7 +3262,8 @@ class App:
         if why == 'status' and body.get('model_changed') is True:
             self._poll_soon(name, 0.12)
         elif why != 'status':  # the status line changes all the time; its numbers need no confirming
-            self._poll_soon(name, 0.3)
+            # (a permission question is written down before its hook says so, and its card waits for this list)
+            self._poll_soon(name, 0.02 if o.get('status') == 'waiting' else 0.3)
         if why == 'stop':
             self._poll_soon(name, STOP_HOLDS, after=self._stop_polls)
         return {'ok': True}
@@ -4305,6 +4329,9 @@ class App:
             j.update(kw)
             # A job that waits for hours is looked at every few seconds.
             saved = self._jobs_save() if changed or self._jobs_unsaved else True
+            seen = dict(j) if changed & {'step', 'note'} else None
+        if seen:
+            self.trace.step(jid, seen)
         if moved:
             threading.Thread(target=self._live, args=(jid,), daemon=True).start()
         return saved
@@ -5094,6 +5121,7 @@ class App:
         return True
 
     def _drive(self, jid):
+        taptrace.here.job = jid
         while self._drive_once(jid):
             pass
 
@@ -5694,6 +5722,7 @@ class App:
             watched = now - j.get('watched', 0) <= WATCH_GRACE
             j = dict(j)
             self._jobs_save()
+        self.trace.done(jid, j, (j.get('machine'), j.get('sid')))
         if j.get('live'):
             threading.Thread(target=self._live, args=(jid,), daemon=True).start()
         if self.feat.later.finished(jid, j):
@@ -6210,6 +6239,14 @@ class App:
             return self.relaunch(body)
         if path == '/api/answer':
             return self.answer(body, origin, peer, ua)
+        if path == '/api/trace':  # a test build of the iPhone app: where the time of its taps went (taptrace.py)
+            self._by_person('chat' if self._non_person_sender(body, origin, ua) else origin)
+            if not self.trace.on():
+                raise HttpError(404, 'not recording')
+            took = self.trace.phone(body)
+            if took is None:
+                raise HttpError(400, 'bad lines')
+            return {'ok': True, 'took': took}
         if path == '/api/message_receipt':
             self._by_person('chat' if self._non_person_sender(body, origin, ua) else origin)
             return self.message_receipt(body)
@@ -6855,13 +6892,13 @@ def make_handler(app):
                 query = parse_qs(u.query, keep_blank_values=True)
                 return deliver(query, self._upload_body(query.get('machine', [''])[0], n))
             if path == '/api/upload':
-                return self._guarded(upload)
+                return self._guarded(lambda: app.trace.request(path, self.headers.get('X-Switchboard-Trace'), upload))
 
             def run():
                 if self.headers.get('X-Switchboard') != '1' or 'application/json' not in (self.headers.get('Content-Type') or ''):
                     raise HttpError(403, 'missing X-Switchboard header')
                 n = self._length()
-                if n > (5_000_000 if path == '/api/voice_mode' else 1_000_000):
+                if n > {'/api/voice_mode': 5_000_000, '/api/trace': taptrace.PHONE_MAX}.get(path, 1_000_000):
                     raise HttpError(413, 'too large')
                 try:
                     body = json.loads(self._body(n) or b'{}')
@@ -6887,7 +6924,7 @@ def make_handler(app):
                 return app.once(self.headers.get('X-Request-Id'), lambda: app.post(
                     path, body, self.headers.get('User-Agent') or '', self.headers.get('Host') or '',
                     self.client_address[0] if self.client_address else ''), path, body)
-            self._guarded(run)
+            self._guarded(lambda: app.trace.request(path, self.headers.get('X-Switchboard-Trace'), run))
     return H
 
 
