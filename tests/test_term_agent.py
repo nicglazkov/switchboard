@@ -279,6 +279,27 @@ os.read(0, 1)
         view.feed(b'\x1b[?2026l\r\n  Enter to confirm')
         self.assertIsNone(view.box())
 
+    def test_a_message_claude_suggests_is_no_draft(self):
+        # (the box of a real chat of 2.1.358: a message waited for it as for a person's draft, for as long as it was there)
+        line, under = '\x1b[0;38;2;136;136;136m' + '─' * 40, '\x1b[0;38;2;255;193;7m  ⏵⏵ auto mode on'
+        for box, seen in (('\x1b[2mGive me a status report.', ''), ('\x1b[2mFix it, then\r\n  run the tests', ''),
+                          ('\x1b[7mG\x1b[27;2mive me a status report.', ''), ('\x1b[38;5;2mmade up', 'made up'),
+                          ('\x1b[38;2;2;2;2mmade up', 'made up'), ('\x1b[7mm\x1b[27made up', 'made up'), ('\x1b[7mm\x1b[27m', 'm'),
+                          ('/model \x1b[2m[name]', '/model [name]'), ('\x1b[2mold\x1b[22m\x1b[3Gnew', 'new'),
+                          ('\x1b[2m[Pasted text #1 +3 lines]', '[Pasted text #1 +3 lines]')):
+            with self.subTest(box=box):
+                view = self.sb._AttachScreen()
+                raw = f'\x1b[?2004h\x1b[H\x1b[2J{line}\r\n\x1b[m❯\xa0{box}\r\n{line}\r\n{under}'.encode()
+                for byte in raw:
+                    view.feed(bytes([byte]))
+                self.assertEqual((view.box(), view.look()), (seen, ('box', seen)))
+        # as it scrolls, and over it what we pasted
+        view = self.sb._AttachScreen()
+        view.feed(f'\x1b[?2004h\x1b[47;1H{line}\r\n\x1b[m❯ \x1b[2mDo it\r\n{line}\r\n{under}\r\n  one more row'.encode())
+        self.assertEqual(view.box(), '')
+        view.feed('\x1b[47;3H\x1b[0mhello'.encode())
+        self.assertEqual(view.box('hello'), 'hello')
+
     def test_running_agents_under_the_box_do_not_hold_a_message(self):
         # (a real screen of 2.1.358: a message from the phone waited for as long as an agent ran)
         top = ('\x1b[?2004h\x1b[H\x1b[2J──────────── Photos ─\r\n❯ \r\n\r\n──────────────\r\n   warm 60m  Opus\r\n'

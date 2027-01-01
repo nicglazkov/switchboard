@@ -46,6 +46,12 @@ pub type Release = (&'static str, &'static [Group]);
 /// "Android:", "Server:"). scripts/changelog.py writes CHANGELOG.md from this list.
 pub const RELEASES: &[Release] = &[
     (
+        "0.9.61",
+        &[Fixed(&[
+            "A message is no longer held back because Claude Code suggests a next message in its empty text box. Switchboard took the suggestion for your draft.",
+        ])],
+    ),
+    (
         "0.9.60",
         &[
             Changed(&[

@@ -3,6 +3,12 @@
 Every user-visible change in each version of Switchboard, newest first. The app shows the same notes in
 About > What's new. Downloads are on the [releases page](https://github.com/nicglazkov/switchboard/releases).
 
+## 0.9.61 (2026-12-31)
+
+### Fixed
+
+- A message is no longer held back because Claude Code suggests a next message in its empty text box. Switchboard took the suggestion for your draft.
+
 ## 0.9.60 (2026-12-31)
 
 ### Changed

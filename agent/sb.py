@@ -16198,6 +16198,8 @@ class _AttachScreen:
         self.pending = ''
         self.paste = self.painting = False
         self.put_away = False  # _attach_clear put a draft away
+        # the columns of each row with a dim letter, and with one in swapped colors (the cursor)
+        self.faint, self.swapped, self.dim, self.inverse = [set() for _ in self.rows], [set() for _ in self.rows], False, False
 
     def feed(self, data):
         import unicodedata
@@ -16232,16 +16234,44 @@ class _AttachScreen:
                 line = self.rows[self.y].ljust(self.x)
                 cell = ch + (' ' if unicodedata.east_asian_width(ch) in ('F', 'W') else '')
                 self.rows[self.y] = line[:self.x] + cell + line[self.x + len(cell):]
+                for marks, on in ((self.faint[self.y], self.dim), (self.swapped[self.y], self.inverse)):
+                    (marks.add if on else marks.discard)(self.x)
                 self.x += len(cell)
 
     def down(self):
         if self.y == 49:
-            self.rows.pop(0)
-            self.rows.append('')
+            for rows, new in ((self.rows, ''), (self.faint, set()), (self.swapped, set())):
+                rows.pop(0)
+                rows.append(new)
         else:
             self.y += 1
 
+    def style(self, args):
+        parts, i = [int(p) if p.isdigit() else 0 for p in re.split('[;:]', args)], 0
+        while i < len(parts):
+            if parts[i] in (38, 48, 58):  # a color: the numbers in it are no styles
+                i += 3 if parts[i + 1:i + 2] == [5] else 5
+                continue
+            self.dim = parts[i] == 2 or self.dim and parts[i] not in (0, 22)
+            self.inverse = parts[i] == 7 or self.inverse and parts[i] not in (0, 27)
+            i += 1
+
+    def suggested(self, top, end, text):
+        """Whether the words in the box are Claude Code's own: it suggests a next message in an empty one, all of it dim but the
+        letter under the cursor. What a person types is never dim, and a paste's `[Pasted text #1]` never counts as a suggestion."""
+        if re.match(r'\[(Pasted text|Image) #', text):
+            return False
+        cells = [(y, x) for y in range(top, end) for x, c in enumerate(self.rows[y]) if not c.isspace()]
+        cells = cells[1:]  # the mark
+        if cells and cells[0][1] in self.swapped[cells[0][0]]:
+            cells = cells[1:]
+        return bool(cells) and all(x in self.faint[y] for y, x in cells)
+
     def control(self, args, op):
+        if op == 'm':
+            if args[:1] not in ('>', '?', '<', '='):
+                self.style(args)
+            return
         if op in 'hl':
             if args == '?2004':
                 self.paste = op == 'h'
@@ -16304,6 +16334,7 @@ class _AttachScreen:
         if not top:
             return 'other', ''
         draft, below = '\n'.join([rows[top][1:].strip(), *rows[top+1:end]]).strip(), [r for r in rows[end+1:] if r]
+        draft = '' if self.suggested(top, end, draft) else draft
         if rows[top][0] == '!':
             return ('shell', draft) if below and below[0].startswith('! for shell mode') else ('other', '')
         agents = [m for m in (re.fullmatch(r'(❯ )?([⏺●◯○]) (.+)', r) for r in below) if m]
@@ -16384,6 +16415,8 @@ class _AttachScreen:
                             if not (c == ' ' and j and unicodedata.east_asian_width(value[j-1]) in ('F', 'W')))
             if value == 'Press up to edit queued messages':
                 return ''  # Claude's own grey hint, not a draft
+            if not framed and not (pasted and _same_draft(value, pasted)) and self.suggested(i, end, value):
+                return ''
             # A numbered draft may be a choice. Only accept it as the exact
             # echo of the paste we just made into an empty prompt.
             if value.startswith('!') or (re.match(r'\d+[.)]', value) and not (pasted and _same_draft(value, pasted) or drafts and mode)):
